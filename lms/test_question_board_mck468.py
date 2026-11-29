@@ -371,7 +371,12 @@ class QuestionBoardFollowupTests(unittest.TestCase):
         self.assertIn("submit_ready", board)
         self.assertIn("dataset.questionSkip", board)
         self.assertIn("Skip for this question", board)
-        self.assertIn("mountSubmissionDashboard", slides)
+        # MCK-549: Submissions opens the shared step-through panel, which
+        # paints the stored board and posts feedback to the same board route.
+        panel = (LMS_DIR / "static" / "lesson_review_panel.js").read_text(encoding="utf-8")
+        self.assertIn("openSubmissions", slides)
+        self.assertIn("paintBoardView", panel)
+        self.assertIn("boards/", panel)
         self.assertIn("mountTeacherGrid", board)
 
 

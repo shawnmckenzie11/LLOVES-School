@@ -4305,6 +4305,207 @@ def shoot_mck547(base: str, state_path: Path, out_dir: Path, path: Path, widths:
     return written
 
 
+def prepare_mck548(path: Path) -> tuple[int, str]:
+    """Seed the MCK-547 runs, then one Explore run with answers (fake data only).
+
+    M1 C3 (``demo-run-3``) gets five questions in the mock's order: Q1 MC,
+    Q2 Numeric, Q3 Poll, Q4 Show Your Work (a stored demo board), Q5 MC.
+    Answers are a fixed fake pattern. One teacher change marks a No answer
+    cell participated, so the edited dot shows.
+
+    Args:
+        path: LMS sqlite path.
+
+    Returns:
+        ``(class_id, run_key)``.
+    """
+    class_id = prepare_mck547(path)
+    run_key = "demo-run-3"
+    con = sqlite3.connect(path)
+    try:
+        con.row_factory = sqlite3.Row
+        for n in range(1, 9):
+            uid = f"demo-548-{n}"
+            if con.execute("SELECT 1 FROM students WHERE row_uid = ?", (uid,)).fetchone() is None:
+                con.execute(
+                    "INSERT INTO students (class_id, last_display, first_name, row_uid, codename, "
+                    "is_test_student) VALUES (?, '', ?, ?, ?, 0)",
+                    (class_id, f"Demo{n}", uid, f"Demo {n}"),
+                )
+        roster = [
+            int(r[0])
+            for r in con.execute(
+                "SELECT id FROM students WHERE class_id = ? AND COALESCE(is_test_student, 0) = 0 "
+                "ORDER BY id",
+                (class_id,),
+            ).fetchall()
+        ][:8]
+        for table in (
+            "participation_items",
+            "participation_answers",
+            "participation_cell_changes",
+            "board_answer_copies",
+            "live_result_snapshots",
+        ):
+            con.execute(f"DELETE FROM {table} WHERE class_id = ? AND run_key = ?", (class_id, run_key))
+        items = [
+            ("item:q1", {"text": "Example question 1 stem about graphs", "type": "mc",
+                         "choices": ["A line", "A curve", "A point", "A circle"], "key": "B"}, "mc"),
+            ("item:q2", {"text": "Example question 2 stem, find the value", "type": "numeric",
+                         "key": "12.5", "tolerance": 0.1}, "numeric"),
+            ("item:q3", {"text": "Example question 3 open prompt", "type": "poll"}, "poll"),
+            ("item:q4", {"text": "Example question 4 show your work", "type": "poll",
+                         "answer_with": "board"}, "poll"),
+            ("item:q5", {"text": "Example question 5 stem about factoring", "type": "mc",
+                         "choices": ["(x+1)(x+2)", "(x-1)(x+2)"], "key": "A"}, "mc"),
+        ]
+        for n, (key, body, kind) in enumerate(items):
+            con.execute(
+                "INSERT INTO participation_items (class_id, run_key, live_module, live_slot, "
+                "question_key, item_json, prompt_kind, offered_at) VALUES (?, ?, 'M1', 'C3', ?, ?, ?, ?)",
+                (class_id, run_key, key, json.dumps(body), kind, f"2026-10-11T18:0{n}:00"),
+            )
+        # Per student: Q1, Q2, Q3, Q4 (board), Q5. None is No answer.
+        pattern = [
+            ("B", "12.5", "Yes", True, "A"),
+            ("A", "11", "Maybe", True, None),
+            ("B", "12.5", None, True, "A"),
+            ("C", "12.5", None, None, None),
+            ("B", "12.5", "No", True, "A"),
+            (None, "12.5", None, True, "A"),
+            ("D", "12.5", "Yes", True, "B"),
+            ("B", None, "Yes", None, "A"),
+        ]
+        stroke = {"strokes": [{"id": "s1", "color": "#2563eb", "points": [
+            [0.1, 0.7], [0.25, 0.4], [0.4, 0.55], [0.6, 0.25], [0.85, 0.3]]}],
+            "texts": [{"id": "t1", "x": 0.1, "y": 0.1, "text": "y = 2x + 1", "size": "m"}]}
+        when = "2026-10-11T18:12:00"
+        for sid, answers in zip(roster, pattern):
+            for (key, _body, _kind), value in zip(items, answers):
+                if value is None:
+                    continue
+                if key == "item:q4":
+                    board = f"solo:{sid}"
+                    con.execute(
+                        "INSERT INTO board_answer_copies (class_id, run_key, board_key, strokes_json, "
+                        "submitted_by, submitted_at, updated_at, feedback_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (class_id, run_key, board, json.dumps(stroke), sid, when, when,
+                         "Nice slope work." if sid == roster[0] else ""),
+                    )
+                    answer = {"copy_run_key": run_key, "copy_board_key": board}
+                elif key in {"item:q1", "item:q5"}:
+                    answer = {"choice": value}
+                else:
+                    answer = {"value": value}
+                con.execute(
+                    "INSERT INTO participation_answers (class_id, run_key, live_module, question_key, "
+                    "student_id, source, answer_json, answered_at) VALUES (?, ?, 'M1', ?, ?, ?, ?, ?)",
+                    (class_id, run_key, key, sid,
+                     "catchup" if sid == roster[-1] else "live", json.dumps(answer), when),
+                )
+        con.execute(
+            "INSERT INTO participation_cell_changes (class_id, run_key, question_key, student_id, "
+            "participated, correct, changed_by, changed_at) VALUES (?, ?, 'item:q5', ?, 1, NULL, NULL, ?)",
+            (class_id, run_key, roster[3], when),
+        )
+        con.commit()
+    finally:
+        con.close()
+    return class_id, run_key
+
+
+def shoot_mck548(base: str, state_path: Path, out_dir: Path, path: Path, widths: list[int]) -> list[Path]:
+    """Explore grid, cell popover, review panel, and Submissions board panel.
+
+    Student names are replaced in the page with ``Student N`` before each shot.
+
+    Returns:
+        PNG paths.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    class_id, _run_key = prepare_mck548(path)
+    url = assert_loopback(f"{origin}/staff/class/{class_id}?tab=lesson-slides")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    mask = """() => {
+      window.__maskNames = window.__maskNames || new Map();
+      const names = window.__maskNames;
+      const masked = new Set(names.values());
+      const label = (text) => {
+        const key = String(text || '').trim();
+        if (!key || masked.has(key)) return key;
+        if (!names.has(key)) names.set(key, 'Student ' + (names.size + 1));
+        return names.get(key);
+      };
+      document.querySelectorAll('.ls-pin-name').forEach((td) => {
+        const first = td.firstChild;
+        if (first && first.nodeType === 3 && td.tagName === 'TD') first.textContent = label(first.textContent);
+      });
+      document.querySelectorAll('.ls-review-student span:first-child').forEach((n) => { n.textContent = label(n.textContent); });
+      document.querySelectorAll('.ls-review-who').forEach((n) => { n.textContent = label(n.textContent); });
+      document.querySelectorAll('.ls-cell-popover h3').forEach((n) => {
+        const [who, q] = n.textContent.split(' · ');
+        n.textContent = label(who) + ' · ' + q;
+      });
+      document.querySelectorAll('.ls-join-code').forEach((n, i) => { n.textContent = 'FAKE-0' + (i + 1); });
+    }"""
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for width in widths:
+            context = browser.new_context(
+                storage_state=str(state_path),
+                viewport={"width": int(width), "height": 900},
+            )
+            page = context.new_page()
+            errors: list[str] = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.goto(url, wait_until="domcontentloaded")
+            rows = page.locator("#ls-run-table-body .ls-run-row")
+            rows.first.wait_for(state="visible", timeout=30000)
+            target = rows.filter(has_text="M1C3").first
+            target.locator(".ls-explore").click()
+            dialog = page.locator("#ls-explore-dialog")
+            dialog.locator("table.ls-explore-table tbody tr").first.wait_for(state="visible", timeout=15000)
+            dialog.locator(".ls-filter-chip").click()
+            boxes = dialog.locator("tbody .ls-pin-check input")
+            for i in range(max(0, boxes.count() - 1)):
+                boxes.nth(i).check()
+            page.evaluate(mask)
+            dest = out_dir / f"mck548-explore-grid-{width}.png"
+            dialog.screenshot(path=str(dest))
+            written.append(dest)
+
+            dialog.locator("tbody tr").nth(1).locator("button.ls-cell").first.click()
+            dialog.locator(".ls-cell-popover:not([hidden]) .ls-save").wait_for(state="visible")
+            page.evaluate(mask)
+            dest = out_dir / f"mck548-explore-cell-{width}.png"
+            dialog.screenshot(path=str(dest))
+            written.append(dest)
+
+            dialog.locator(".ls-cell-popover .ls-open").click()
+            panel = page.locator("#ls-review-dialog")
+            panel.locator(".ls-review-controls .ls-save").wait_for(state="visible")
+            page.evaluate(mask)
+            dest = out_dir / f"mck548-review-panel-{width}.png"
+            panel.screenshot(path=str(dest))
+            written.append(dest)
+            panel.locator(".ls-review-student").first.click()
+            panel.locator(".ls-chip").nth(3).click()
+            panel.locator("canvas.ls-review-board").wait_for(state="visible")
+            panel.locator(".ls-feedback textarea").wait_for(state="visible")
+            page.evaluate(mask)
+            dest = out_dir / f"mck548-review-board-{width}.png"
+            panel.screenshot(path=str(dest))
+            written.append(dest)
+            if errors:
+                raise SystemExit(f"Page errors: {errors}")
+            context.close()
+        browser.close()
+    return written
+
+
 def prepare_mck290(path: Path) -> int:
     """Show one ended template class and one deletable test entry.
 
@@ -7061,6 +7262,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck526",
             "mck529",
             "mck547",
+            "mck548",
         ),
         default="",
         help=(
@@ -7155,6 +7357,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.scenario == "mck547":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck547(args.base, state, out, path, widths))
+        if args.scenario == "mck548":
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck548(args.base, state, out, path, widths))
         if args.scenario == "mck289":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck289(args.base, state, out, path, widths))

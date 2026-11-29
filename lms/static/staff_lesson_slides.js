@@ -93,53 +93,26 @@ export function catchupAvailabilityLabel(question) {
   return question?.in_catchup ? "yes" : "no";
 }
 
-/** @type {{stop: () => void} | null} */
-let submissionGallery = null;
-
 /**
- * Open one class's board submissions in the live teacher gallery.
- * A class with several Show Your Work questions gets a button per question.
+ * Open one class's Show Your Work boards in the shared review panel (MCK-549).
+ * The panel's question chips step through every Show Your Work question.
  * @param {Record<string, unknown>} row
  * @param {Array<{question_key: string, page: unknown}>} questions
  */
 async function openSubmissionDialog(row, questions) {
-  let dialog = document.getElementById("ls-board-dialog");
-  if (!(dialog instanceof HTMLDialogElement)) {
-    dialog = document.createElement("dialog");
-    dialog.id = "ls-board-dialog";
-    dialog.className = "end-live-dialog ls-board-dialog";
-    dialog.innerHTML = `<form method="dialog"><button type="submit" class="secondary">Close</button></form><div id="ls-board-picker"></div><div id="ls-board-slot"></div>`;
-    document.body.appendChild(dialog);
-    dialog.addEventListener("close", () => {
-      submissionGallery?.stop?.();
-      submissionGallery = null;
-    });
-  }
-  const slot = dialog.querySelector("#ls-board-slot");
-  const picker = dialog.querySelector("#ls-board-picker");
-  if (!(slot instanceof HTMLElement) || !(picker instanceof HTMLElement) || !classId) return;
-  const { mountSubmissionDashboard } = await import("./question_board_ui.js");
-  const show = (question) => {
-    submissionGallery?.stop?.();
-    submissionGallery = mountSubmissionDashboard(slot, {
-      classId: String(classId),
-      runKey: String(row.run_key || ""),
-      questionKey: String(question.question_key || ""),
-    });
-  };
-  picker.replaceChildren();
-  if (questions.length > 1) {
-    questions.forEach((question, index) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "secondary";
-      button.textContent = `Show Your Work ${index + 1}`;
-      button.addEventListener("click", () => show(question));
-      picker.appendChild(button);
-    });
-  }
-  show(questions[0]);
-  if (typeof dialog.showModal === "function") dialog.showModal();
+  if (!classId || !questions.length) return;
+  const { openSubmissions } = await import("./staff_lesson_explore.js");
+  await openSubmissions(String(classId), row, String(questions[0].question_key || ""));
+}
+
+/**
+ * Open the Explore grid for one run (MCK-548).
+ * @param {Record<string, unknown>} row
+ */
+async function openExploreDialog(row) {
+  if (!classId) return;
+  const { openExplore } = await import("./staff_lesson_explore.js");
+  await openExplore(String(classId), row);
 }
 
 /**
@@ -370,6 +343,16 @@ function paintTable() {
     const actions = document.createElement("td");
     actions.className = "ls-actions-cell";
     const sywQuestions = Array.isArray(row.syw_questions) ? row.syw_questions : [];
+    if (row.run_key) {
+      const explore = document.createElement("button");
+      explore.type = "button";
+      explore.className = "secondary ls-explore";
+      explore.textContent = "Explore";
+      explore.addEventListener("click", () => {
+        openExploreDialog(row).catch(() => {});
+      });
+      actions.appendChild(explore);
+    }
     if (sywQuestions.length && row.run_key) {
       const button = document.createElement("button");
       button.type = "button";

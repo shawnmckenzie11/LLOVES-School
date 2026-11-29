@@ -2660,6 +2660,9 @@ class LovesDB:
                 from lms.board_poll_score import ensure_schema as ensure_board_poll_schema
 
             ensure_board_poll_schema(self.conn)
+            from lesson_slides_explore import ensure_schema as ensure_explore_schema
+
+            ensure_explore_schema(self.conn)
             self._ensure_save_to_card_columns()
             self._ensure_live_class_feature_schema()
             self._ensure_access_request_schema()
@@ -8630,6 +8633,7 @@ class LovesDB:
             "celebration_award_periods",
             "participation_items",
             "participation_answers",
+            "participation_cell_changes",
             "participation_module_marks",
             "participation_module_settings",
             "participation_runs",
@@ -47401,7 +47405,46 @@ class SchoolDB(LovesDB):
                 continue
             seen.add(pair_key)
             total += weight
+        total += self._participation_cell_change_delta(
+            int(class_id), mod, int(student_id), pairs, seen
+        )
         return total + nudge
+
+    def _participation_cell_change_delta(
+        self,
+        class_id: int,
+        live_module: str,
+        student_id: int,
+        pairs: set[str],
+        answered: set[str],
+    ) -> int:
+        """Weighted change from teacher Explore edits (MCK-548) on counted pairs.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            live_module: Module label, uppercase.
+            student_id: Roster id.
+            pairs: Counted ``slot<US>question_key`` pairs.
+            answered: Pairs the student answered, already counted.
+        """
+        from lesson_slides_explore import class_has_changes, module_cell_changes
+
+        if not class_has_changes(self, class_id):
+            return 0
+        slot_runs: dict[str, str] = {}
+        for slot in ("C1", "C2", "C3", "C4"):
+            run_key = self._latest_real_run_key_for_slot(class_id, live_module, slot)
+            if run_key:
+                slot_runs[slot] = run_key
+        delta = 0
+        for pair, (participated, weight) in module_cell_changes(
+            self, class_id, student_id, pairs, slot_runs
+        ).items():
+            if participated and pair not in answered:
+                delta += weight
+            elif not participated and pair in answered:
+                delta -= weight
+        return delta
 
     def participation_session_meta(self, class_id: int) -> dict[str, dict[str, Any]]:
         """Map game-show session ids to run, module, slot, and deck items.
@@ -48121,10 +48164,12 @@ class SchoolDB(LovesDB):
             )
             if discarded:
                 from live_board_assignments import delete_board_assignments_for_run
+                from lesson_slides_explore import delete_run_changes
 
                 delete_board_assignments_for_run(
                     self.conn, class_id=cid, run_key=key
                 )
+                delete_run_changes(self.conn, cid, key)
                 self.conn.execute(
                     """
                     UPDATE catchup_links SET is_open = 0, updated_at = ?
@@ -53481,6 +53526,7 @@ class SchoolDB(LovesDB):
         counts["session_ids"] = session_ids
         for table in (
             "participation_answers",
+            "participation_cell_changes",
             "participation_runs",
             "group_engagement",
         ):
@@ -54262,6 +54308,7 @@ class SchoolDB(LovesDB):
             )
             for table in (
                 "participation_answers",
+                "participation_cell_changes",
                 "participation_items",
                 "participation_runs",
             ):
