@@ -773,9 +773,7 @@ def build_lesson_slides_table(school: Any, class_id: int) -> dict[str, Any]:
 
 # Attendance counts from this date on may be too high until the MCK-542 apply runs.
 ATTENDANCE_CAVEAT_SINCE = "2026-10-21"
-ATTENDANCE_CAVEAT = (
-    "Attended counts for classes since Oct 21 may be too high until they are corrected."
-)
+ATTENDANCE_CAVEAT = "Attendance since Oct 21 may be too high. A fix is coming."
 _BOARD_ANSWER_WITH = frozenset({"board", "both"})
 _POLL_TYPE_TOKENS = frozenset({"poll", "share", "open", "open_ended"})
 _RANKING_TYPE_TOKENS = frozenset({"rank", "ranking", "team_rank"})

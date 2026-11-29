@@ -306,6 +306,9 @@ def catchup_access_view(
             "catchup_label": f"Open · closes {day}" if day else "Open",
             "catchup_can_toggle": True,
         }
+    # catchup_links has no closed_at. A manual Close only sets is_open=0
+    # and touches updated_at, which is also written on reopen and other
+    # updates, so the label uses the stored deadline.
     return {
         "catchup_access": "closed",
         "catchup_label": f"Closed · {day}" if day else "Closed",

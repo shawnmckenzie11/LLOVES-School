@@ -18,6 +18,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import functools
+import inspect
 import json
 import os
 import sqlite3
@@ -61,11 +63,68 @@ def db_path() -> Path:
     return Path(os.environ.get("LLOVES_DB") or DEFAULT_DB)
 
 
+
+def assert_local_screenshot_db(path: Path) -> Path:
+    """Refuse a production database before any screenshot seed writes.
+
+    Uses ``production_reason`` from the MCK-542 script: Fly, production
+    Flask, or a path on ``/data`` are refused. Nothing is opened or written.
+
+    Args:
+        path: Sqlite path the caller is about to write.
+
+    Returns:
+        The same path when it is local.
+
+    Raises:
+        SystemExit: The path or environment looks like production.
+    """
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from mck542_recompute_attendance import production_reason
+
+    reason = production_reason(Path(path))
+    if reason:
+        raise SystemExit(
+            f"Refusing screenshot seed ({reason}). Nothing was written."
+        )
+    return Path(path)
+
+
+def _local_db_only(fn):
+    """Wrap a prepare_* function so it checks the database path first."""
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        bound = inspect.signature(fn).bind(*args, **kwargs)
+        bound.apply_defaults()
+        assert_local_screenshot_db(Path(bound.arguments["path"]))
+        return fn(*args, **kwargs)
+
+    return wrapped
+
+
+def _guard_screenshot_prepares() -> None:
+    """Wrap every prepare_* that takes a path, once, at import."""
+    for name, fn in list(globals().items()):
+        if not name.startswith("prepare_") or not callable(fn):
+            continue
+        if getattr(fn, "_local_db_guarded", False):
+            continue
+        if "path" not in inspect.signature(fn).parameters:
+            continue
+        guarded = _local_db_only(fn)
+        guarded._local_db_guarded = True  # type: ignore[attr-defined]
+        globals()[name] = guarded
+
+
 def seed_demo() -> None:
     """Run the idempotent local-dev seed against the local sqlite.
 
     Requires ``LOCAL_DEV_LOGIN``. Does not talk to Fly or alc.
     """
+    assert_local_screenshot_db(db_path())
     env = os.environ.copy()
     env["LOCAL_DEV_LOGIN"] = "1"
     script = LMS_DIR / "local_dev_seed.py"
@@ -7150,6 +7209,8 @@ def main(argv: list[str] | None = None) -> int:
         if owns_state:
             state.unlink(missing_ok=True)
 
+
+_guard_screenshot_prepares()
 
 if __name__ == "__main__":
     raise SystemExit(main())
