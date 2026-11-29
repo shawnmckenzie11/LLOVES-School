@@ -44187,9 +44187,23 @@ class SchoolDB(LovesDB):
                     answer_json, answered_at
                 )
                 SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
-                       '{}', r.updated_at
+                       CASE
+                         WHEN CASE WHEN json_valid(pr.payload)
+                                   THEN json_extract(pr.payload, '$.answer_with')
+                              END IN ('board', 'both')
+                           OR CASE WHEN json_valid(i.item_json)
+                                   THEN json_extract(i.item_json, '$.answer_with')
+                              END IN ('board', 'both')
+                         THEN CASE WHEN json_valid(r.response_json)
+                                   THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                                   ELSE '{}'
+                              END
+                         ELSE '{}'
+                       END,
+                       r.updated_at
                 FROM live_session_responses r
                 INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
+                LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
                 WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
                   AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
                   AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
@@ -44237,9 +44251,23 @@ class SchoolDB(LovesDB):
                 answer_json, answered_at
             )
             SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
-                   '{}', r.updated_at
+                   CASE
+                     WHEN CASE WHEN json_valid(pr.payload)
+                               THEN json_extract(pr.payload, '$.answer_with')
+                          END IN ('board', 'both')
+                       OR CASE WHEN json_valid(i.item_json)
+                               THEN json_extract(i.item_json, '$.answer_with')
+                          END IN ('board', 'both')
+                     THEN CASE WHEN json_valid(r.response_json)
+                               THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                               ELSE '{}'
+                          END
+                     ELSE '{}'
+                   END,
+                   r.updated_at
             FROM live_session_responses r
             INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
+            LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
             WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
               AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
               AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
