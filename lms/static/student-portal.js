@@ -5455,6 +5455,7 @@ async function submitLifecycleAnswer(card, action) {
     liveCardDrafts.delete(`${itemId}:${action}`);
     rankEditing.delete(itemId);
     rankLocalDrafts.delete(itemId);
+    applySelfEngagement(data);
     if (lastStudentPayload) {
       lastStudentPayload = mergeLifecycleSubmitResponse(lastStudentPayload, item, data);
       seedTallyTouchOptIn(lastStudentPayload, item);
@@ -6368,6 +6369,7 @@ async function submitResponse(promptId, response, { draft = false } = {}) {
       return;
     }
     if (data.ok && data.ack) {
+      applySelfEngagement(data);
       hideQuestionBody();
       hidePromptAck();
       const fb = feedbackObject(data);
@@ -6617,9 +6619,10 @@ function syncCelebrationDone(show) {
 }
 
 /**
- * Keep the scoreboard up with winner graffiti + How-was-class after End Live.
- * Done signs this browser out once the class has ended. A live summary
- * winner does not get that button.
+ * After End Class, show only the How-was-class dialog (MCK-561).
+ * Mid-class summary can still show the winner banner. Done signs this
+ * browser out once the class has ended. A live summary winner does not
+ * get that button.
  * @param {any} payload
  */
 function paintCelebrate(payload) {
@@ -6631,9 +6634,12 @@ function paintCelebrate(payload) {
   const winnerNameEl = document.getElementById("student-winner-name");
   if (saveWorkBtn) saveWorkBtn.hidden = Boolean(payload.celebrate);
   const summaryOn = String((payload.teacher_state || {}).stage || "") === "summary";
-  const showWinner = Boolean(payload.celebrate) || summaryOn || Boolean(payload.summary_winner);
+  const ended = Boolean(payload.celebrate);
+  // MCK-561: End Class keeps only How-was-class. Mid-class summary still
+  // uses the winner banner when that stage is showing.
+  const showSummaryWinner = !ended && (summaryOn || Boolean(payload.summary_winner));
   const winnerPlayersEl = document.getElementById("student-winner-players");
-  if (!showWinner) {
+  if (!ended && !showSummaryWinner) {
     host.hidden = true;
     celebratePainted = false;
     if (graffiti) graffiti.innerHTML = "";
@@ -6646,8 +6652,21 @@ function paintCelebrate(payload) {
     return;
   }
   host.hidden = false;
-  document.body.classList.toggle("is-celebrating", Boolean(payload.celebrate));
-  document.body.classList.toggle("is-summary-winner", showWinner && !payload.celebrate);
+  document.body.classList.toggle("is-celebrating", ended);
+  document.body.classList.toggle("is-summary-winner", showSummaryWinner);
+  if (form) {
+    form.hidden = !Boolean(payload.exit_feedback && payload.exit_feedback.pending);
+    form.dataset.token = (payload.exit_feedback && payload.exit_feedback.token) || "";
+  }
+  syncCelebrationDone(ended);
+  if (ended) {
+    if (winnerBanner) winnerBanner.hidden = true;
+    if (winnerNameEl) winnerNameEl.textContent = "";
+    if (winnerPlayersEl) winnerPlayersEl.textContent = "";
+    if (graffiti) graffiti.innerHTML = "";
+    celebratePainted = false;
+    return;
+  }
   const teamName = String((payload.winner && payload.winner.name) || "").trim();
   if (winnerNameEl) winnerNameEl.textContent = teamName || "Winner";
   if (winnerPlayersEl) {
@@ -6660,11 +6679,6 @@ function paintCelebrate(payload) {
     winnerPlayersEl.textContent = names.join(" · ");
   }
   if (winnerBanner) winnerBanner.hidden = false;
-  if (form) {
-    form.hidden = !Boolean(payload.exit_feedback && payload.exit_feedback.pending);
-    form.dataset.token = (payload.exit_feedback && payload.exit_feedback.token) || "";
-  }
-  syncCelebrationDone(Boolean(payload.celebrate));
   if (celebratePainted || !(graffiti instanceof HTMLElement)) return;
   celebratePainted = true;
   graffiti.innerHTML = "";
@@ -7084,6 +7098,25 @@ function scheduleNewsState() {
 }
 
 /**
+ * Paint this student's engagement chip from a submit reply or news event.
+ * Leaves paintMe alone so a live poll cannot overwrite a just-submitted score
+ * with a stale fraction. Tenths are kept so a vote bonus can flash.
+ * @param {{engagement?: string, group_engagement?: string}} data
+ */
+function applySelfEngagement(data) {
+  if (isEngagementFraction(data?.engagement)) {
+    paintEngagementChip(data.engagement);
+    if (lastStudentPayload?.me) lastStudentPayload.me.engagement = String(data.engagement);
+  }
+  if (isEngagementFraction(data?.group_engagement) && meGroupEngagementEl) {
+    meGroupEngagementEl.textContent = String(data.group_engagement);
+    if (lastStudentPayload?.me) {
+      lastStudentPayload.me.group_engagement = String(data.group_engagement);
+    }
+  }
+}
+
+/**
  * Open the student SSE tap once the hydrate names the session.
  * Busy paints the soft strip. The wire never reloads the page.
  * @param {number} sessionId
@@ -7111,17 +7144,7 @@ function ensureStudentNewsWire(sessionId) {
       if (event && event.type === "engagement_self") {
         const meId = Number(lastStudentPayload?.me?.id) || 0;
         if (Number(event.student_id) !== meId) return;
-        const fraction = isEngagementFraction;
-        if (fraction(event.engagement)) {
-          paintEngagementChip(event.engagement);
-          if (lastStudentPayload?.me) lastStudentPayload.me.engagement = String(event.engagement);
-        }
-        if (fraction(event.group_engagement) && meGroupEngagementEl) {
-          meGroupEngagementEl.textContent = String(event.group_engagement);
-          if (lastStudentPayload?.me) {
-            lastStudentPayload.me.group_engagement = String(event.group_engagement);
-          }
-        }
+        applySelfEngagement(event);
         return;
       }
       if (event && (event.type === "board_ink" || event.type === "board_show")) {

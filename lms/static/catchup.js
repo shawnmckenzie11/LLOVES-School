@@ -208,18 +208,19 @@ function mountCatchup() {
     data = {};
   }
   const questions = Array.isArray(data.questions) ? data.questions : [];
+  const tabCounts = data.tabs && typeof data.tabs === "object" ? data.tabs : {};
   const tabs = [
     ["individual", "Individual"],
     ["group", "Group"],
     ["formative", "Formative"],
   ];
   const tabBar = `<div class="catchup-tabs" role="tablist" aria-label="Catch-up categories">${tabs
-    .map(
-      ([id, label], index) =>
-        `<button type="button" class="catchup-tab${index === 0 ? " is-on" : ""}" role="tab" aria-selected="${
-          index === 0 ? "true" : "false"
-        }" data-catchup-tab="${id}">${label}</button>`
-    )
+    .map(([id, label], index) => {
+      const count = String(tabCounts[id] || "0/0");
+      return `<button type="button" class="catchup-tab${index === 0 ? " is-on" : ""}" role="tab" aria-selected="${
+        index === 0 ? "true" : "false"
+      }" data-catchup-tab="${id}">${label} <span class="catchup-tab-count">${count}</span></button>`;
+    })
     .join("")}</div>`;
   root.innerHTML = tabBar + questions.map((q) => catchupCardHtml(q, String(data.tag || ""))).join("");
   const showCategory = (id) => {

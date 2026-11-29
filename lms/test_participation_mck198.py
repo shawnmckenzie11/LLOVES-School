@@ -656,7 +656,7 @@ class CatchupTests(Base):
                       rv.get_data(as_text=True))
         self.post_catchup_pin(client, "4321")
         html = client.get(self.catchup_url() + "?play=1").get_data(as_text=True)
-        self.assertIn("1/4 completed · 1 more", html)
+        self.assertIn("0/3 completed · 2 more", html)
         data = catchup_data(html)
         self.assertEqual([q["question_key"] for q in data["questions"]],
                          ["item:M1-q1", "item:M1-q2", "item:M1-q3"])  # not q0 (live), not group
