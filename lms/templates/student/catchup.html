@@ -13,10 +13,39 @@
     .catchup .help { opacity: .8; font-size: .9rem; margin: .35rem 0 0; }
     .catchup .line { font-weight: 600; }
     .catchup label.field { display: block; margin: .8rem 0 .3rem; }
+    /* MCK-564: fill the content column; keep side padding 16px / 32px. */
+    body.student-portal .student-wrap.catchup {
+      max-width: none;
+      width: 100%;
+      box-sizing: border-box;
+      padding: 1.25rem 16px 2rem;
+    }
+    @media (min-width: 768px) {
+      body.student-portal .student-wrap.catchup { padding-left: 32px; padding-right: 32px; }
+    }
+    .catchup .student-live-card-head,
+    .catchup .student-live-card > h2,
+    .catchup .student-live-stem { max-width: 960px; }
+    .catchup .student-live-card img,
+    .catchup .qboard-slot,
+    .catchup canvas { width: 100%; max-width: 100%; }
     .catchup .catchup-questions { margin-top: .9rem; }
     .catchup .catchup-tabs { display: flex; gap: .5rem; flex-wrap: wrap; margin: 0 0 .85rem; }
-    .catchup .catchup-tab { border: 0; background: transparent; padding: .2rem .1rem; font: inherit; font-weight: 700; color: #5c6570; cursor: pointer; }
-    .catchup .catchup-tab.is-on { color: #1a1d21; box-shadow: inset 0 -2px 0 #1a1d21; }
+    /* MCK-565: body text colour; selected tab is brand teal with an underline. */
+    .catchup .catchup-tab {
+      border: 0;
+      background: transparent;
+      padding: .2rem .1rem;
+      font: inherit;
+      font-weight: 700;
+      color: #f4f6fb;
+      cursor: pointer;
+    }
+    .catchup .catchup-tab.is-on {
+      color: var(--accent, #2dd4bf);
+      box-shadow: inset 0 -2px 0 var(--accent, #2dd4bf);
+    }
+    .catchup .catchup-tab-count { font-weight: 400; }
     .catchup .student-live-card[hidden] { display: none; }
     .catchup-pin-dialog { max-width: 22rem; border: none; border-radius: .5rem; padding: 1rem 1.1rem; }
     .catchup-pin-dialog::backdrop { background: rgba(0,0,0,.45); }
@@ -54,7 +83,7 @@
         <input type="hidden" name="question_key">
         <input type="hidden" name="answer">
       </form>
-      <script type="application/json" id="catchup-data">{{ {"tag": tag, "questions": questions} | tojson }}</script>
+      <script type="application/json" id="catchup-data">{{ {"tag": tag, "questions": questions, "tabs": tab_counts or {}} | tojson }}</script>
       <script type="module" src="/static/catchup.js"></script>
     {% elif pin_modal and pin_prompt %}
       <p class="sub">No catch-up questions on this link right now. Set your personal PIN below so you can open catch-up later.</p>
