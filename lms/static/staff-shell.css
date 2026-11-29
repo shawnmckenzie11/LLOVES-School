@@ -10889,6 +10889,39 @@ table.ls-explore-table .ls-full { color: #0f6b62; font-weight: 700; }
 table.ls-explore-table .ls-below { color: #9a6200; font-weight: 700; }
 table.ls-explore-table .ls-short { display: none; }
 .ls-q-head { min-width: 7.5rem; max-width: 9.5rem; text-align: left !important; }
+.ls-q-head-syw { padding: 0.15rem 0.2rem; }
+button.ls-q-head-btn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.15rem 0.2rem;
+  width: 100%;
+  margin: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  padding: 0.2rem 0.3rem;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+button.ls-q-head-btn:hover,
+button.ls-q-head-btn:focus-visible {
+  border-color: #0f6b62;
+  background: #e7f3f0;
+}
+.ls-syw-icon {
+  width: 0.9rem;
+  height: 0.9rem;
+  flex: none;
+  stroke: #0f6b62;
+  fill: none;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ls-review-back { white-space: nowrap; }
 .ls-q-stem {
   display: block;
   text-transform: none;

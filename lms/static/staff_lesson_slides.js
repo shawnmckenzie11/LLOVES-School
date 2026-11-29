@@ -94,18 +94,6 @@ export function catchupAvailabilityLabel(question) {
 }
 
 /**
- * Open one class's Show Your Work boards in the shared review panel (MCK-549).
- * The panel's question chips step through every Show Your Work question.
- * @param {Record<string, unknown>} row
- * @param {Array<{question_key: string, page: unknown}>} questions
- */
-async function openSubmissionDialog(row, questions) {
-  if (!classId || !questions.length) return;
-  const { openSubmissions } = await import("./staff_lesson_explore.js");
-  await openSubmissions(String(classId), row, String(questions[0].question_key || ""));
-}
-
-/**
  * Open the Explore grid for one run (MCK-548).
  * @param {Record<string, unknown>} row
  */
@@ -342,7 +330,6 @@ function paintTable() {
     appendCatchupCells(tr, row);
     const actions = document.createElement("td");
     actions.className = "ls-actions-cell";
-    const sywQuestions = Array.isArray(row.syw_questions) ? row.syw_questions : [];
     if (row.run_key) {
       const explore = document.createElement("button");
       explore.type = "button";
@@ -352,16 +339,6 @@ function paintTable() {
         openExploreDialog(row).catch(() => {});
       });
       actions.appendChild(explore);
-    }
-    if (sywQuestions.length && row.run_key) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "secondary ls-submissions";
-      button.textContent = "Submissions";
-      button.addEventListener("click", () => {
-        openSubmissionDialog(row, sywQuestions).catch(() => {});
-      });
-      actions.appendChild(button);
     }
     tr.appendChild(actions);
     body.appendChild(tr);
