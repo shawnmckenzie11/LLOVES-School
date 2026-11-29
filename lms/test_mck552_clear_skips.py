@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""MCK-552: quit, wipe, restore, and class delete clear that run's skips.
+"""MCK-552: quit, wipe, and class delete clear that run's skips.
 
-Skip rows are removed with the answers they belong to. Another run, and
-another class, keep their rows. A reused live session id is not a delete key.
+Skip rows are removed with the answers they belong to. Restore keeps them,
+because catch-up still builds the skipped questions from those rows.
+Another run, and another class, keep their rows. A reused live session id
+is not a delete key.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ os.environ.pop("GOOGLE_CLIENT_SECRET", None)
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from app import create_app  # noqa: E402
+from board_poll_score import wipe_removed_question  # noqa: E402
 from lesson_slides_restore import restore_lesson_slides_session  # noqa: E402
 
 
@@ -172,6 +175,22 @@ class ClearQuestionSkipTests(unittest.TestCase):
         ).fetchone()
         return int(row["n"] or 0)
 
+    def _question_count(self, class_id: int, question_key: str) -> int:
+        """Skip rows for one class and question.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            question_key: Stored question key.
+        """
+        row = self.school.conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM live_question_skips
+            WHERE class_id = ? AND question_key = ?
+            """,
+            (int(class_id), str(question_key)),
+        ).fetchone()
+        return int(row["n"] or 0)
+
     def test_quit_clears_that_run_and_leaves_the_other(self) -> None:
         """Quit drops the active run's skips, including a test run.
 
@@ -226,7 +245,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
         self.assertEqual(self._count(self.other_class_id, "other-run"), 1)
 
     def test_wipe_clears_the_class_and_leaves_the_other_class(self) -> None:
-        """A whole-class wipe removes every skip for that class."""
+        """A whole-class wipe removes skips for the sessions' run keys."""
         first = self._start(self.class_id, self.teacher_id)
         first_key = self._run_key(first)
         self._insert_skip(
@@ -263,7 +282,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
         self.school.wipe_live_sessions_for_class(self.class_id)
         self.assertEqual(self._count(self.class_id, first_key), 0)
         self.assertEqual(self._count(self.class_id, second_key), 0)
-        self.assertEqual(self._count(self.class_id, "orphan-run"), 0)
+        self.assertEqual(self._count(self.class_id, "orphan-run"), 1)
         self.assertEqual(self._count(self.other_class_id, "kept-run"), 1)
 
     def test_instance_delete_clears_that_run_only(self) -> None:
@@ -302,30 +321,105 @@ class ClearQuestionSkipTests(unittest.TestCase):
         self.assertEqual(self._count(self.class_id, kept_key), 1)
         self.assertEqual(self._count(self.other_class_id, "other-run"), 1)
 
+    def test_removed_question_clears_only_that_question(self) -> None:
+        """Removing one question drops its skips and leaves the other question."""
+        removed_key = "item:q-removed"
+        kept_key = "item:q-kept"
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=1,
+            run_key="run-a",
+            student_id=501,
+            question_key=removed_key,
+        )
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=1,
+            run_key="run-a",
+            student_id=502,
+            question_key=kept_key,
+        )
+        self._insert_skip(
+            class_id=self.other_class_id,
+            session_id=2,
+            run_key="run-b",
+            student_id=503,
+            question_key=removed_key,
+        )
+        wipe_removed_question(self.school, self.class_id, "q-removed")
+        self.assertEqual(self._question_count(self.class_id, removed_key), 0)
+        self.assertEqual(self._question_count(self.class_id, kept_key), 1)
+        self.assertEqual(self._question_count(self.other_class_id, removed_key), 1)
+
     def test_test_class_delete_does_not_use_session_id_alone(self) -> None:
-        """Deleting a test class removes its run and leaves a shared session id."""
+        """Deleting a test class removes its run and leaves the other run."""
+        kept = self._start(self.class_id, self.teacher_id)
+        kept_key = self._run_key(kept)
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=kept,
+            run_key=kept_key,
+            student_id=501,
+            question_key="kept",
+        )
+        self.school.end_live_class_session(kept, record_participation=False)
         rehearsal = self._start(self.class_id, self.teacher_id, is_test=True)
         rehearsal_key = self._run_key(rehearsal)
         self._insert_skip(
             class_id=self.class_id,
             session_id=rehearsal,
             run_key=rehearsal_key,
-            student_id=501,
+            student_id=502,
             question_key="rehearsal",
         )
         self._insert_skip(
             class_id=self.other_class_id,
             session_id=rehearsal,
             run_key="other-run",
-            student_id=502,
+            student_id=503,
             question_key="shared-session",
         )
         self.school.delete_test_live_class(self.class_id, rehearsal)
         self.assertEqual(self._count(self.class_id, rehearsal_key), 0)
+        self.assertEqual(self._count(self.class_id, kept_key), 1)
         self.assertEqual(self._count(self.other_class_id, "other-run"), 1)
 
-    def test_restore_clears_that_run_and_leaves_the_other(self) -> None:
-        """Restore drops skips for the run it writes back."""
+    def test_blank_run_key_uses_the_session_fallback(self) -> None:
+        """A test class with no run key still clears the fallback skip row."""
+        kept = self._start(self.class_id, self.teacher_id)
+        kept_key = self._run_key(kept)
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=kept,
+            run_key=kept_key,
+            student_id=501,
+            question_key="kept",
+        )
+        self.school.end_live_class_session(kept, record_participation=False)
+        rehearsal = self._start(self.class_id, self.teacher_id, is_test=True)
+        row = self.school.conn.execute(
+            "SELECT id, started_at FROM live_class_sessions WHERE id = ?",
+            (rehearsal,),
+        ).fetchone()
+        fallback = f"session:{int(row['id'])}:{row['started_at']}"
+        self.school.conn.execute(
+            "UPDATE live_class_sessions SET run_key = '' WHERE id = ?",
+            (rehearsal,),
+        )
+        self.school.conn.commit()
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=rehearsal,
+            run_key=fallback,
+            student_id=502,
+            question_key="blank",
+        )
+        self.school.delete_test_live_class(self.class_id, rehearsal)
+        self.assertEqual(self._count(self.class_id, fallback), 0)
+        self.assertEqual(self._count(self.class_id, kept_key), 1)
+
+    def test_restore_keeps_the_run_skips(self) -> None:
+        """Restore writes the run back and leaves its skip rows in place."""
         restored = self._start(self.class_id, self.teacher_id)
         restored_key = self._run_key(restored)
         self.school.end_live_class_session(restored, record_participation=False)
@@ -344,7 +438,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
             question_key="other",
         )
         restore_lesson_slides_session(self.school, restored, apply=True)
-        self.assertEqual(self._count(self.class_id, restored_key), 0)
+        self.assertEqual(self._count(self.class_id, restored_key), 1)
         self.assertEqual(self._count(self.other_class_id, "other-run"), 1)
 
     def test_class_delete_and_roster_delete_leave_other_rows(self) -> None:
@@ -365,6 +459,17 @@ class ClearQuestionSkipTests(unittest.TestCase):
             student_id=502,
             question_key="owned-b",
         )
+        self.school.end_live_class_session(owned, record_participation=False)
+        owned_again = self._start(self.class_id, self.teacher_id)
+        owned_again_key = self._run_key(owned_again)
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=owned_again,
+            run_key=owned_again_key,
+            student_id=503,
+            question_key="owned-again",
+        )
+        self.school.end_live_class_session(owned_again, record_participation=False)
         other = self._start(self.other_class_id, self.other_teacher_id)
         other_key = self._run_key(other)
         self._insert_skip(
@@ -374,8 +479,17 @@ class ClearQuestionSkipTests(unittest.TestCase):
             student_id=501,
             question_key="other",
         )
-        self.school.end_live_class_session(owned, record_participation=False)
         self.school.end_live_class_session(other, record_participation=False)
+        other_again = self._start(self.other_class_id, self.other_teacher_id)
+        other_again_key = self._run_key(other_again)
+        self._insert_skip(
+            class_id=self.other_class_id,
+            session_id=other_again,
+            run_key=other_again_key,
+            student_id=504,
+            question_key="other-again",
+        )
+        self.school.end_live_class_session(other_again, record_participation=False)
         self.school.delete_student_live_result_snapshots(self.class_id, [501])
         self.assertEqual(
             self.school.conn.execute(
@@ -398,9 +512,12 @@ class ClearQuestionSkipTests(unittest.TestCase):
             1,
         )
         self.assertEqual(self._count(self.other_class_id, other_key), 1)
+        self.assertEqual(self._count(self.other_class_id, other_again_key), 1)
         self.school.delete_staff_permanently(self.teacher_id, self.it_id)
         self.assertEqual(self._count(self.class_id, owned_key), 0)
+        self.assertEqual(self._count(self.class_id, owned_again_key), 0)
         self.assertEqual(self._count(self.other_class_id, other_key), 1)
+        self.assertEqual(self._count(self.other_class_id, other_again_key), 1)
 
 
 if __name__ == "__main__":

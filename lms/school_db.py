@@ -8784,7 +8784,7 @@ class LovesDB:
     ) -> None:
         """Delete skip rows inside the caller's write transaction.
 
-        A class wipe sets ``whole_class`` and removes every skip for that
+        Class delete sets ``whole_class`` and removes every skip for that
         class. A run cleanup passes ``run_keys`` and removes only those
         class-and-run rows. Blank keys are ignored. The live session id
         is not a delete key, because a later class reuses it.
@@ -51579,9 +51579,10 @@ class SchoolDB(LovesDB):
         Teacher Quit / new-run recovery: hung sessions plus leftover
         attendees, prompts, responses, question skips, observations,
         slides, and active media are removed so Run Live Class can start
-        clean. A quit run's skips match that class and run key. Wiping
-        every session of the class removes every skip for the class.
-        Roster, gradebook, and lesson-slide decks stay intact.
+        clean. Skips match the class and the run keys of the sessions
+        being wiped, including a wipe of every session. A skip whose run
+        key is not one of those sessions stays. Roster, gradebook, and
+        lesson-slide decks stay intact.
 
         Quit passes ``purge_kept=True``. That deletes this session's
         engagement events, engagement rollup, observation history,
@@ -51603,7 +51604,6 @@ class SchoolDB(LovesDB):
         Returns:
             ``{ok, class_id, wiped_session_ids, wiped_count}``.
         """
-        whole_class = session_ids is None
         sessions = self.list_live_sessions_for_class(class_id)
         if session_ids is None:
             session_ids = [int(row["id"]) for row in sessions]
@@ -51628,8 +51628,6 @@ class SchoolDB(LovesDB):
         except Exception:  # noqa: BLE001 — roster moods are best-effort
             pass
         with self._lock:
-            if whole_class:
-                self._delete_question_skips_unlocked(int(class_id), whole_class=True)
             if session_ids:
                 placeholders = ",".join("?" * len(session_ids))
                 prompt_rows = self.conn.execute(
@@ -51657,21 +51655,20 @@ class SchoolDB(LovesDB):
                     session_ids,
                 )
                 run_keys = self._run_keys_for_sessions_unlocked(session_ids)
-                if not whole_class:
-                    skip_keys = list(run_keys)
-                    id_marks = ",".join("?" * len(session_ids))
-                    for row in self.conn.execute(
-                        f"""
-                        SELECT id, class_id, run_key, started_at
-                        FROM live_class_sessions
-                        WHERE id IN ({id_marks})
-                        """,
-                        [int(sid) for sid in session_ids],
-                    ):
-                        fallback = self._session_run_key(dict(row))
-                        if fallback and fallback not in skip_keys:
-                            skip_keys.append(fallback)
-                    self._delete_question_skips_unlocked(int(class_id), skip_keys)
+                skip_keys = list(run_keys)
+                id_marks = ",".join("?" * len(session_ids))
+                for row in self.conn.execute(
+                    f"""
+                    SELECT id, class_id, run_key, started_at
+                    FROM live_class_sessions
+                    WHERE id IN ({id_marks})
+                    """,
+                    [int(sid) for sid in session_ids],
+                ):
+                    fallback = self._session_run_key(dict(row))
+                    if fallback and fallback not in skip_keys:
+                        skip_keys.append(fallback)
+                self._delete_question_skips_unlocked(int(class_id), skip_keys)
                 self._delete_board_assignments_unlocked(session_ids, run_keys)
                 if purge_kept:
                     # Quit drops notes and engagement. A reused session id
@@ -54149,6 +54146,9 @@ class SchoolDB(LovesDB):
                 "This class has real student or response data and cannot be deleted as a test run."
             )
         run_key = str(row["run_key"] or "").strip()
+        # A blank key is filled in later in this delete. Capture the
+        # session:id:started_at fallback first, which is what skip rows use.
+        skip_run_keys = [self._session_run_key(dict(row))]
         tracker_id = row["mgs_session_id"]
         tracker_ids = set()
         if tracker_id not in (None, ""):
@@ -54192,7 +54192,9 @@ class SchoolDB(LovesDB):
                 self.conn.execute("COMMIT")
             self.conn.execute("BEGIN IMMEDIATE")
             try:
-                self._delete_test_school_rows_unlocked(int(class_id), sid, run_key)
+                self._delete_test_school_rows_unlocked(
+                    int(class_id), sid, run_key, skip_run_keys
+                )
                 if owned_tracker or run_key:
                     self._delete_test_tracker_rows(run_key, owned_tracker)
                 self._assert_test_session_gone_unlocked(
@@ -54260,7 +54262,11 @@ class SchoolDB(LovesDB):
         return names
 
     def _delete_test_school_rows_unlocked(
-        self, class_id: int, session_id: int, run_key: str
+        self,
+        class_id: int,
+        session_id: int,
+        run_key: str,
+        skip_run_keys: list[str] | None = None,
     ) -> None:
         """Delete school rows for one test session. Caller holds the write txn.
 
@@ -54268,6 +54274,9 @@ class SchoolDB(LovesDB):
             class_id: Game-show ``classes.id`` that owns the test run.
             session_id: ``live_class_sessions.id``.
             run_key: That session's run key, possibly blank.
+            skip_run_keys: Run keys for this session's skip rows, captured
+                before a blank key is filled in. Includes
+                ``session:<id>:<started_at>`` when the stored key is blank.
         """
         from live_deck_test_storage import test_deck_storage_slot
 
@@ -54405,7 +54414,6 @@ class SchoolDB(LovesDB):
                     f"DELETE FROM {table} WHERE run_key = ?",
                     (key,),
                 )
-            self._delete_question_skips_unlocked(int(class_id), [key])
             self.conn.execute(
                 "DELETE FROM catchup_links WHERE run_key = ? AND COALESCE(is_test, 0) = 1",
                 (key,),
@@ -54417,6 +54425,10 @@ class SchoolDB(LovesDB):
                 """,
                 (key,),
             )
+        skip_keys = list(skip_run_keys or [])
+        if key and key not in skip_keys:
+            skip_keys.append(key)
+        self._delete_question_skips_unlocked(int(class_id), skip_keys)
         self.conn.execute(
             "DELETE FROM catchup_links WHERE live_session_id = ?",
             (sid,),
