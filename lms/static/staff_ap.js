@@ -33,7 +33,7 @@ import {
   tallyFromChoiceLabels,
   tallyHasResponses,
 } from "/static/mc_results_graph.js";
-import { configureQuestionEditor, openQuestionEditor } from "/static/question_editor.js";
+import { configureQuestionEditor, openQuestionEditor, showTypeMenu } from "/static/question_editor.js";
 import { bankLiveStart } from "/static/live_start.js";
 import { withoutRemovedCards } from "/static/deck_card_merge.js";
 import {
@@ -6219,6 +6219,21 @@ function liveQuestionTypeLabel(item, card) {
   return "";
 }
 
+/**
+ * Votable pill for a Poll or Show Your Work row. Other types stay blank.
+ * @param {any} item
+ * @param {any} [card]
+ * @returns {string}
+ */
+function liveVotablePill(item, card) {
+  const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+  const on = Boolean(item?.votable || card?.votable || payload.votable);
+  if (!on) return "";
+  const label = liveQuestionTypeLabel(item, card);
+  if (label !== "Poll" && label !== "Show Your Work") return "";
+  return `<span class="live-votable-pill">Votable ✓</span>`;
+}
+
 /** @type {Map<number, {seq: number, rows: any[], at: number}>} */
 const rankDisplayHold = new Map();
 
@@ -6845,6 +6860,7 @@ function paintLiveQuestionCards() {
                 : `<span class="live-question-type-sep" aria-hidden="true">·</span>`
             }
             <span class="live-question-stem">${stemShown}</span>
+            ${liveVotablePill(item, card)}
           </div>
           ${thumb}
           ${liveQuestionEquationHtml(item, card)}
@@ -15766,7 +15782,7 @@ $("ap-media-caption")?.addEventListener("blur", () => {
 
 /**
  * Open Add New through the shared question editor.
- * Live defaults stay off the POST until the teacher changes them.
+ * The type menu comes first. A new question is written with 1 point and results shown.
  * Save to bank writes the course library, including when no pack is attached.
  */
 configureQuestionEditor({
@@ -15794,11 +15810,17 @@ configureQuestionEditor({
   },
 });
 
-$("live-add-question-btn")?.addEventListener("click", () => {
-  const currentModule = String(teacherState.live_module || "").trim().toUpperCase();
-  openQuestionEditor({
-    mode: "add",
-    scope: /^M[0-8]$/.test(currentModule) ? currentModule : "M1",
-    scopeKnown: /^M[0-8]$/.test(currentModule),
+$("live-add-question-btn")?.addEventListener("click", (event) => {
+  const anchor = event.currentTarget;
+  if (!(anchor instanceof HTMLElement)) return;
+  showTypeMenu(anchor, (type) => {
+    const currentModule = String(teacherState.live_module || "").trim().toUpperCase();
+    openQuestionEditor({
+      mode: "add",
+      type,
+      scope: /^M[0-8]$/.test(currentModule) ? currentModule : "M1",
+      scopeKnown: /^M[0-8]$/.test(currentModule),
+      pageNumber: currentLivePageNumber(),
+    });
   });
 });

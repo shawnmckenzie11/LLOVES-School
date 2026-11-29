@@ -922,7 +922,7 @@ console.log(JSON.stringify(posted));
         html = (LMS_DIR / "templates" / "partials" / "question_editor.html").read_text(
             encoding="utf-8"
         )
-        self.assertIn('name="live-add-q-type" value="show_your_work"', html)
+        self.assertIn('data-add-type="show_your_work"', html)
         self.assertIn("Use image as the board background", html)
         self.assertNotIn('name="live-add-q-answer-with"', html)
         js = (LMS_DIR / "static" / "question_editor.js").read_text(encoding="utf-8")

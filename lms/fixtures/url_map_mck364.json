@@ -476,6 +476,32 @@
       "api_delete_lesson_slides_entry"
     ],
     [
+      "/api/classes/<int:class_id>/lesson-slides/explore",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "api_lesson_slides_explore"
+    ],
+    [
+      "/api/classes/<int:class_id>/lesson-slides/explore/cell",
+      [
+        "DELETE",
+        "OPTIONS",
+        "POST"
+      ],
+      "api_lesson_slides_explore_cell"
+    ],
+    [
+      "/api/classes/<int:class_id>/lesson-slides/explore/full-participation",
+      [
+        "OPTIONS",
+        "POST"
+      ],
+      "api_lesson_slides_explore_full_participation"
+    ],
+    [
       "/api/classes/<int:class_id>/lesson-slides/table",
       [
         "GET",

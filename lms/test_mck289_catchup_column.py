@@ -24,6 +24,7 @@ from catchup_landing import (  # noqa: E402
     COPY_CLOSED_HEADING,
     catchup_access_view,
     close_instant_iso,
+    format_month_day,
     link_still_open,
     parse_auto_close_days,
 )
@@ -53,12 +54,12 @@ class CatchupWindowTests(unittest.TestCase):
         )
         open_view = catchup_access_view(school, link, now=close)
         self.assertEqual(open_view["catchup_access"], "open")
-        self.assertEqual(open_view["catchup_label"], "Open until Oct 26")
+        self.assertEqual(open_view["catchup_label"], "Open · closes Oct 26")
         self.assertTrue(open_view["catchup_can_toggle"])
         closed_view = catchup_access_view(
             school, link, now=close + timedelta(seconds=1)
         )
-        self.assertEqual(closed_view["catchup_label"], "Closed")
+        self.assertEqual(closed_view["catchup_label"], "Closed · Oct 26")
         self.assertEqual(closed_view["catchup_access"], "closed")
 
     def test_manual_close_beats_a_future_deadline(self) -> None:
@@ -66,6 +67,31 @@ class CatchupWindowTests(unittest.TestCase):
         later = datetime(2026, 12, 1, 12, 0, tzinfo=TORONTO)
         link = {"is_open": 0, "open_until": later.isoformat(), "class_id": 1, "run_key": "x"}
         self.assertFalse(link_still_open(object(), link, now=datetime(2026, 10, 19, tzinfo=TORONTO)))
+
+    def test_closed_before_deadline_has_no_date(self) -> None:
+        """A hand close while the window is still open reads just Closed."""
+        later = datetime(2026, 12, 1, 12, 0, tzinfo=TORONTO)
+        link = {"is_open": 0, "open_until": later.isoformat(), "class_id": 1, "run_key": "x"}
+        view = catchup_access_view(object(), link, now=datetime(2026, 10, 19, tzinfo=TORONTO))
+        self.assertEqual(view["catchup_access"], "closed")
+        self.assertEqual(view["catchup_label"], "Closed")
+        self.assertTrue(view["catchup_can_toggle"])
+
+    def test_closed_after_deadline_keeps_the_date(self) -> None:
+        """Once the deadline has passed, Closed still shows that date."""
+        close = datetime(2026, 10, 26, 18, 0, tzinfo=TORONTO)
+        link = {
+            "is_open": 0,
+            "open_until": close.isoformat(),
+            "class_id": 1,
+            "run_key": "x",
+        }
+        view = catchup_access_view(
+            object(), link, now=close + timedelta(seconds=1)
+        )
+        self.assertEqual(view["catchup_access"], "closed")
+        self.assertEqual(view["catchup_label"], "Closed · Oct 26")
+        self.assertTrue(view["catchup_can_toggle"])
 
     def test_day_count_rejects_out_of_range(self) -> None:
         """The setting accepts whole days from 1 through 90."""
@@ -79,7 +105,7 @@ class CatchupWindowTests(unittest.TestCase):
         """A class with no catch-up row has no button."""
         view = catchup_access_view(object(), None)
         self.assertEqual(view["catchup_access"], "none")
-        self.assertEqual(view["catchup_label"], "none")
+        self.assertEqual(view["catchup_label"], "None")
         self.assertFalse(view["catchup_can_toggle"])
 
 
@@ -179,13 +205,34 @@ class LessonSlidesCatchupTests(Base):
         body = closed.get_json()
         self.assertEqual(set(body), {"ok", "catchup_access", "catchup_label", "catchup_can_toggle"})
         self.assertEqual(body["catchup_access"], "closed")
-        self.assertEqual(body["catchup_label"], "Closed")
+        closed_at = self.school.conn.execute(
+            """
+            SELECT closed_at FROM catchup_links
+            WHERE class_id = ? AND live_module = 'M1' AND live_slot = 'C1'
+              AND COALESCE(is_test, 0) = 0
+            """,
+            (self.class_id,),
+        ).fetchone()
+        self.assertTrue(str(closed_at["closed_at"] or "").strip())
+        self.assertEqual(
+            body["catchup_label"],
+            f"Closed · {format_month_day(closed_at['closed_at'])}",
+        )
         self.assertEqual(self._answer_count(), before)
         opened = self._post_access(self.client, module="M1", slot="C1", open_flag=True)
         self.assertEqual(opened.status_code, 200)
         again = opened.get_json()
         self.assertEqual(again["catchup_access"], "open")
-        self.assertTrue(str(again["catchup_label"]).startswith("Open until "))
+        self.assertTrue(str(again["catchup_label"]).startswith("Open · closes "))
+        cleared = self.school.conn.execute(
+            """
+            SELECT closed_at FROM catchup_links
+            WHERE class_id = ? AND live_module = 'M1' AND live_slot = 'C1'
+              AND COALESCE(is_test, 0) = 0
+            """,
+            (self.class_id,),
+        ).fetchone()
+        self.assertFalse(str(cleared["closed_at"] or "").strip())
         self.assertEqual(self._answer_count(), before)
         fresh = self._open_until("M1", "C1")
         expected = close_instant_iso(datetime.now(tz=TORONTO).isoformat(), 9)
@@ -249,7 +296,7 @@ class LessonSlidesCatchupTests(Base):
             if item["module"] == "M1" and item["slot"] == "C1" and not item["is_test"]
         )
         self.assertEqual(row["catchup_access"], "none")
-        self.assertEqual(row["catchup_label"], "none")
+        self.assertEqual(row["catchup_label"], "None")
         self.assertFalse(row["catchup_can_toggle"])
         self.assertEqual(row["catchup_url"], "")
         for key in ("token", "portal_join_code", "pin"):

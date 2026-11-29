@@ -181,7 +181,7 @@
             </select>
           </label>
           <p class="hint" id="qbank-summary"></p>
-          <button type="button" id="qbank-add">+ Add question</button>
+          <button type="button" id="qbank-add" aria-haspopup="menu" aria-expanded="false">Add New ▾</button>
         </div>
       </header>
       <div class="live-bank-toolbar">
@@ -759,7 +759,7 @@
                 <div class="live-content-pane-head live-questions-head">
                   <h2 class="live-pane-title">Questions</h2>
                   <div class="live-questions-head-actions">
-                    <button type="button" id="live-add-question-btn" class="secondary live-q-btn">Add New</button>
+                    <button type="button" id="live-add-question-btn" class="secondary live-q-btn" aria-haspopup="menu" aria-expanded="false">Add New ▾</button>
                     <button type="button" id="live-import-mc-btn" class="secondary live-q-btn">Import from bank</button>
                     <button type="button" id="live-bank-bot-btn" class="secondary live-q-btn">Question bank</button>
                     <button type="button" id="live-hide-key-btn" class="secondary live-q-btn live-hide-key-btn" aria-pressed="false" aria-controls="live-questions-layout">Hide key</button>
@@ -1090,7 +1090,7 @@
     {% elif tab == 'lesson-slides' %}
     <div class="card lesson-slides-table-card" id="lesson-slides-root" data-class-id="{{ cls.id }}">
       <h2>Lesson Slides</h2>
-      <p class="hint">One row per live class. The latest real run is the deck and catch-up ground truth (join code, questions, completion counts).</p>
+      <p class="hint">One row for each class you ran. Open Explore to see every student's answers.</p>
       <form class="ls-catchup-setting" id="ls-catchup-setting" autocomplete="off">
         <label for="ls-catchup-days">Close catch-up automatically after</label>
         <input id="ls-catchup-days" name="days" type="number" inputmode="numeric" min="1" max="90" step="1" value="7" required>
@@ -1098,30 +1098,36 @@
         <span class="hint compact" id="ls-catchup-days-status" hidden></span>
       </form>
       <p class="hint compact">Counted from when the live class ended. Classes that already ended keep their current window. Closing catch-up blocks access and keeps student answers.</p>
-      <div class="ls-filter-bar" role="toolbar" aria-label="Question filters">
-        <span class="ls-filter-label">Questions</span>
-        <button type="button" class="secondary ls-filter on" data-ls-filter="all">All</button>
-        <button type="button" class="secondary ls-filter" data-ls-filter="individual">Individual</button>
-        <button type="button" class="secondary ls-filter" data-ls-filter="group">Group</button>
-        <button type="button" class="secondary ls-filter" data-ls-filter="weighted">Weighted only</button>
-      </div>
       <div class="table-wrap">
         <table class="ls-run-table" id="ls-run-table">
           <thead>
             <tr>
-              <th>Class</th>
-              <th>Last run</th>
-              <th>Join code</th>
-              <th>Questions</th>
-              <th>Deck</th>
-              <th>Catch-up</th>
+              <th rowspan="2">Class</th>
+              <th rowspan="2">Last run</th>
+              <th rowspan="2">Join code</th>
+              <th rowspan="2">Attended</th>
+              <th colspan="5" id="ls-questions-group" class="ls-group-head">Questions</th>
+              <th rowspan="2">Deck</th>
+              <th colspan="2" class="ls-group-head">Catch-up</th>
+              <th rowspan="2"><span class="visually-hidden">Actions</span></th>
+            </tr>
+            <tr>
+              <th>MC</th>
+              <th>Numeric</th>
+              <th>Poll</th>
+              <th>Ranking</th>
+              <th>Show Your Work</th>
+              <th id="ls-other-th" hidden>Other</th>
+              <th>Status</th>
+              <th><span class="visually-hidden">Reopen or Close</span></th>
             </tr>
           </thead>
           <tbody id="ls-run-table-body">
-            <tr><td colspan="6">Loading…</td></tr>
+            <tr><td colspan="13">Loading…</td></tr>
           </tbody>
         </table>
       </div>
+      <p class="hint compact" id="ls-attendance-caveat" hidden></p>
       <p class="hint compact" id="ls-table-status" hidden></p>
     </div>
     <dialog id="ls-delete-entry-dialog" class="end-live-dialog">

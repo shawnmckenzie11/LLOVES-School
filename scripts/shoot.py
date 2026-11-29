@@ -18,9 +18,12 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import functools
+import inspect
 import json
 import os
 import sqlite3
+import uuid
 import subprocess
 import sys
 import tempfile
@@ -61,11 +64,68 @@ def db_path() -> Path:
     return Path(os.environ.get("LLOVES_DB") or DEFAULT_DB)
 
 
+
+def assert_local_screenshot_db(path: Path) -> Path:
+    """Refuse a production database before any screenshot seed writes.
+
+    Uses ``production_reason`` from the MCK-542 script: Fly, production
+    Flask, or a path on ``/data`` are refused. Nothing is opened or written.
+
+    Args:
+        path: Sqlite path the caller is about to write.
+
+    Returns:
+        The same path when it is local.
+
+    Raises:
+        SystemExit: The path or environment looks like production.
+    """
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from mck542_recompute_attendance import production_reason
+
+    reason = production_reason(Path(path))
+    if reason:
+        raise SystemExit(
+            f"Refusing screenshot seed ({reason}). Nothing was written."
+        )
+    return Path(path)
+
+
+def _local_db_only(fn):
+    """Wrap a prepare_* function so it checks the database path first."""
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        bound = inspect.signature(fn).bind(*args, **kwargs)
+        bound.apply_defaults()
+        assert_local_screenshot_db(Path(bound.arguments["path"]))
+        return fn(*args, **kwargs)
+
+    return wrapped
+
+
+def _guard_screenshot_prepares() -> None:
+    """Wrap every prepare_* that takes a path, once, at import."""
+    for name, fn in list(globals().items()):
+        if not name.startswith("prepare_") or not callable(fn):
+            continue
+        if getattr(fn, "_local_db_guarded", False):
+            continue
+        if "path" not in inspect.signature(fn).parameters:
+            continue
+        guarded = _local_db_only(fn)
+        guarded._local_db_guarded = True  # type: ignore[attr-defined]
+        globals()[name] = guarded
+
+
 def seed_demo() -> None:
     """Run the idempotent local-dev seed against the local sqlite.
 
     Requires ``LOCAL_DEV_LOGIN``. Does not talk to Fly or alc.
     """
+    assert_local_screenshot_db(db_path())
     env = os.environ.copy()
     env["LOCAL_DEV_LOGIN"] = "1"
     script = LMS_DIR / "local_dev_seed.py"
@@ -1347,7 +1407,7 @@ def shoot_mck222(base: str, out_dir: Path, path: Path, widths: list[int]) -> lis
 
 
 def shoot_catchup(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
-    """Save empty, mixed, and expanded catch-up cards at desktop width.
+    """Save empty and mixed catch-up cards at desktop width.
 
     Args:
         base: Loopback origin.
@@ -1367,7 +1427,6 @@ def shoot_catchup(base: str, state_path: Path, out_dir: Path, path: Path) -> lis
     shots = {
         "empty": out_dir / "catchup-empty.png",
         "mixed": out_dir / "catchup-mixed.png",
-        "earlier": out_dir / "catchup-earlier.png",
     }
     with sync_playwright() as playwright:
         browser = _launch(playwright)
@@ -1388,9 +1447,6 @@ def shoot_catchup(base: str, state_path: Path, out_dir: Path, path: Path) -> lis
         page.locator("#ls-run-table-body tr").first.wait_for(state="visible", timeout=15000)
         page.locator(".lesson-slides-table-card").screenshot(path=str(shots["mixed"]))
 
-        page.locator("#ls-run-table details summary").first.click()
-        page.locator("table.ls-questions-sheet").first.wait_for(state="visible", timeout=15000)
-        page.locator(".lesson-slides-table-card").screenshot(path=str(shots["earlier"]))
         context.close()
         browser.close()
     return list(shots.values())
@@ -4048,13 +4104,13 @@ def shoot_mck289(base: str, state_path: Path, out_dir: Path, path: Path, widths:
             page = context.new_page()
             page.goto(url, wait_until="domcontentloaded")
             page.locator("#ls-catchup-days").wait_for(state="visible", timeout=30000)
-            page.locator(".ls-catchup-label").first.wait_for(state="visible", timeout=30000)
-            labels = page.locator(".ls-catchup-label").all_inner_texts()
-            if not any(text.startswith("Open until ") for text in labels):
+            page.locator(".ls-catchup-cell").first.wait_for(state="visible", timeout=30000)
+            labels = page.locator(".ls-catchup-cell").all_inner_texts()
+            if not any(text.startswith("Open · closes ") for text in labels):
                 raise SystemExit("Catch-up column is missing an open row")
-            if "Closed" not in labels:
+            if not any(text.startswith("Closed · ") for text in labels):
                 raise SystemExit("Catch-up column is missing a closed row")
-            if "none" not in labels:
+            if "None" not in labels:
                 raise SystemExit("Catch-up column is missing a none row")
             card = page.locator(".lesson-slides-table-card")
             if int(width) < 800:
@@ -4074,6 +4130,380 @@ def shoot_mck289(base: str, state_path: Path, out_dir: Path, path: Path, widths:
             dest = out_dir / f"mck289-lesson-slides-catchup-{width}.png"
             page.locator(".lesson-slides-table-card").screenshot(path=str(dest))
             written.append(dest)
+            context.close()
+        browser.close()
+    return written
+
+
+def prepare_mck547(path: Path) -> int:
+    """Seed eight demo runs for the Lesson Slides dashboard (fake data only).
+
+    Runs M1 C1 to M3 C2 get a mix of question types, catch-up open, closed and
+    none, and attendees on the first six. The last two have no session, so
+    Attended shows a dash. Join codes are made-up ``FAKE-nn`` values.
+
+    Args:
+        path: LMS sqlite path.
+
+    Returns:
+        Shawn's class id.
+    """
+    class_id = shawn_class_id(path)
+    con = sqlite3.connect(path)
+    try:
+        con.row_factory = sqlite3.Row
+        _ensure_demo_deck(con, class_id)
+        offering_id = int(
+            con.execute("SELECT offering_id FROM classes WHERE id = ?", (class_id,)).fetchone()[0]
+        )
+        roster = [
+            int(r[0])
+            for r in con.execute(
+                "SELECT id FROM students WHERE class_id = ? ORDER BY id", (class_id,)
+            ).fetchall()
+        ]
+        for table in ("catchup_links", "lesson_slides_latest", "participation_runs"):
+            con.execute(f"DELETE FROM {table} WHERE class_id = ?", (class_id,))
+        con.execute(
+            "DELETE FROM live_session_attendees WHERE live_session_id IN "
+            "(SELECT id FROM live_class_sessions WHERE class_id = ?)",
+            (class_id,),
+        )
+        con.execute("DELETE FROM live_class_sessions WHERE class_id = ?", (class_id,))
+
+        def q(idx: int, kind: str, **extra: object) -> dict:
+            """One demo question dict."""
+            return {
+                "question_key": f"item:q{idx}",
+                "page": idx,
+                "stem": f"Demo question {idx}",
+                "type": kind,
+                "type_label": kind,
+                "mode": "individual",
+                "weight": 1,
+                "in_catchup": True,
+                **extra,
+            }
+
+        mixes = [
+            (6, 2, 1, 0, 0),
+            (5, 3, 2, 1, 1),
+            (7, 1, 1, 1, 2),
+            (4, 2, 0, 2, 0),
+            (6, 2, 2, 0, 1),
+            (5, 2, 1, 1, 2),
+            (8, 1, 0, 0, 0),
+            (5, 3, 1, 2, 1),
+        ]
+        slots = [("M1", "C1"), ("M1", "C2"), ("M1", "C3"), ("M2", "C1"),
+                 ("M2", "C2"), ("M2", "C3"), ("M3", "C1"), ("M3", "C2")]
+        access = ["closed", "closed", "closed", "closed", "closed", "open", "open", "none"]
+        for n, ((module, slot), mix, mode) in enumerate(zip(slots, mixes, access), start=1):
+            day = 2 + n * 3
+            ended = f"2026-10-{day:02d}T18:10:00"
+            run_key = f"demo-run-{n}"
+            questions: list[dict] = []
+            # Counts are MC, Numeric, Poll, Ranking, then Show Your Work (a poll on a board).
+            kinds = ("mc", "numeric", "poll", "rank", "poll")
+            for position, (kind, count) in enumerate(zip(kinds, mix)):
+                extra = {"answer_with": "board"} if position == 4 else {}
+                for _ in range(count):
+                    questions.append(q(len(questions) + 1, kind, **extra))
+            con.execute(
+                "INSERT OR REPLACE INTO participation_runs (class_id, run_key, is_real, "
+                "auto_is_real, discarded) VALUES (?, ?, 1, 1, 0)",
+                (class_id, run_key),
+            )
+            con.execute(
+                """
+                INSERT OR REPLACE INTO lesson_slides_latest (
+                    class_id, live_module, live_slot, run_key, session_code, ended_at,
+                    presentation_url, questions_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (class_id, module, slot, run_key, f"FAKE-{n:02d}", ended,
+                 "https://example.invalid/deck" if n != 5 else "", json.dumps(questions), ended),
+            )
+            if mode != "none":
+                # M1 C1 is closed early: deadline still ahead, so the
+                # label is plain "Closed". Other closed rows are past
+                # their deadline and show "Closed · <date>".
+                until = (
+                    "2026-12-20T18:00:00-05:00"
+                    if mode == "open" or n == 1
+                    else f"2026-10-{day + 7:02d}T18:00:00-04:00"
+                )
+                con.execute(
+                    "INSERT INTO catchup_links (token, class_id, run_key, live_module, "
+                    "live_slot, is_open, open_until, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (f"demo-token-{n}", class_id, run_key, module, slot,
+                     1 if mode == "open" else 0, until, ended, ended),
+                )
+            if n <= 6:
+                cur = con.execute(
+                    "INSERT INTO live_class_sessions (class_id, offering_id, session_code, "
+                    "status, started_at, ended_at, run_key) VALUES (?, ?, ?, 'ended', ?, ?, ?)",
+                    (class_id, offering_id, f"FAKE-{n:02d}", ended, ended, run_key),
+                )
+                for index, student_id in enumerate(roster[: max(1, len(roster) - n % 3)]):
+                    con.execute(
+                        "INSERT INTO live_session_attendees (live_session_id, student_id, "
+                        "participant_uuid, joined_at) VALUES (?, ?, ?, ?)",
+                        (cur.lastrowid, student_id, f"demo-{n}-{index}", ended),
+                    )
+        con.commit()
+    finally:
+        con.close()
+    return class_id
+
+
+def shoot_mck547(base: str, state_path: Path, out_dir: Path, path: Path, widths: list[int]) -> list[Path]:
+    """Screenshot the Lesson Slides dashboard with seeded demo runs.
+
+    Args:
+        base: Loopback origin.
+        state_path: Shawn's storageState.
+        out_dir: Artifact directory.
+        path: LMS sqlite path.
+        widths: Viewport widths.
+
+    Returns:
+        PNG paths.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    class_id = prepare_mck547(path)
+    url = assert_loopback(f"{origin}/staff/class/{class_id}?tab=lesson-slides")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for width in widths:
+            context = browser.new_context(
+                storage_state=str(state_path),
+                viewport={"width": int(width), "height": 900},
+            )
+            page = context.new_page()
+            page.goto(url, wait_until="domcontentloaded")
+            page.locator("#ls-run-table-body .ls-run-row").first.wait_for(
+                state="visible", timeout=30000
+            )
+            if page.locator("#ls-run-table-body .ls-run-row").count() != 8:
+                raise SystemExit("Dashboard should show only the eight run classes")
+            card = page.locator(".lesson-slides-table-card")
+            if card.locator("details").count() or card.locator("[data-ls-filter]").count():
+                raise SystemExit("Expand and filter chips should be gone")
+            page.locator(".ls-join-code").evaluate_all(
+                "nodes => nodes.forEach((node, i) => { node.textContent = 'FAKE-0' + (i + 1); })"
+            )
+            dest = out_dir / f"mck547-lesson-slides-dashboard-{width}.png"
+            page.locator(".lesson-slides-table-card").screenshot(path=str(dest))
+            written.append(dest)
+            context.close()
+        browser.close()
+    return written
+
+
+def prepare_mck548(path: Path) -> tuple[int, str]:
+    """Seed the MCK-547 runs, then one Explore run with answers (fake data only).
+
+    M1 C3 (``demo-run-3``) gets five questions in the mock's order: Q1 MC,
+    Q2 Numeric, Q3 Poll, Q4 Show Your Work (a stored demo board), Q5 MC.
+    Answers are a fixed fake pattern. One teacher change marks a No answer
+    cell participated, so the edited dot shows.
+
+    Args:
+        path: LMS sqlite path.
+
+    Returns:
+        ``(class_id, run_key)``.
+    """
+    class_id = prepare_mck547(path)
+    run_key = "demo-run-3"
+    con = sqlite3.connect(path)
+    try:
+        con.row_factory = sqlite3.Row
+        for n in range(1, 9):
+            # Same 32-hex shape as real roster uids, so the uid migration accepts it.
+            uid = uuid.uuid5(uuid.NAMESPACE_URL, f"lloves-demo-548-{n}").hex
+            if con.execute("SELECT 1 FROM students WHERE row_uid = ?", (uid,)).fetchone() is None:
+                con.execute(
+                    "INSERT INTO students (class_id, last_display, first_name, row_uid, codename, "
+                    "is_test_student) VALUES (?, '', ?, ?, ?, 0)",
+                    (class_id, f"Demo{n}", uid, f"Demo {n}"),
+                )
+        roster = [
+            int(r[0])
+            for r in con.execute(
+                "SELECT id FROM students WHERE class_id = ? AND COALESCE(is_test_student, 0) = 0 "
+                "ORDER BY id",
+                (class_id,),
+            ).fetchall()
+        ][:8]
+        for table in (
+            "participation_items",
+            "participation_answers",
+            "participation_cell_changes",
+            "board_answer_copies",
+            "live_result_snapshots",
+        ):
+            con.execute(f"DELETE FROM {table} WHERE class_id = ? AND run_key = ?", (class_id, run_key))
+        items = [
+            ("item:q1", {"text": "Example question 1 stem about graphs", "type": "mc",
+                         "choices": ["A line", "A curve", "A point", "A circle"], "key": "B"}, "mc"),
+            ("item:q2", {"text": "Example question 2 stem, find the value", "type": "numeric",
+                         "key": "12.5", "tolerance": 0.1}, "numeric"),
+            ("item:q3", {"text": "Example question 3 open prompt", "type": "poll"}, "poll"),
+            ("item:q4", {"text": "Example question 4 show your work", "type": "poll",
+                         "answer_with": "board"}, "poll"),
+            ("item:q5", {"text": "Example question 5 stem about factoring", "type": "mc",
+                         "choices": ["(x+1)(x+2)", "(x-1)(x+2)"], "key": "A"}, "mc"),
+        ]
+        for n, (key, body, kind) in enumerate(items):
+            con.execute(
+                "INSERT INTO participation_items (class_id, run_key, live_module, live_slot, "
+                "question_key, item_json, prompt_kind, offered_at) VALUES (?, ?, 'M1', 'C3', ?, ?, ?, ?)",
+                (class_id, run_key, key, json.dumps(body), kind, f"2026-10-11T18:0{n}:00"),
+            )
+        # Per student: Q1, Q2, Q3, Q4 (board), Q5. None is No answer.
+        pattern = [
+            ("B", "12.5", "Yes", True, "A"),
+            ("A", "11", "Maybe", True, None),
+            ("B", "12.5", None, True, "A"),
+            ("C", "12.5", None, None, None),
+            ("B", "12.5", "No", True, "A"),
+            (None, "12.5", None, True, "A"),
+            ("D", "12.5", "Yes", True, "B"),
+            ("B", None, "Yes", None, "A"),
+        ]
+        stroke = {"strokes": [{"id": "s1", "color": "#2563eb", "points": [
+            [0.1, 0.7], [0.25, 0.4], [0.4, 0.55], [0.6, 0.25], [0.85, 0.3]]}],
+            "texts": [{"id": "t1", "x": 0.1, "y": 0.1, "text": "y = 2x + 1", "size": "m"}]}
+        when = "2026-10-11T18:12:00"
+        for sid, answers in zip(roster, pattern):
+            for (key, _body, _kind), value in zip(items, answers):
+                if value is None:
+                    continue
+                if key == "item:q4":
+                    board = f"solo:{sid}"
+                    con.execute(
+                        "INSERT INTO board_answer_copies (class_id, run_key, board_key, strokes_json, "
+                        "submitted_by, submitted_at, updated_at, feedback_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (class_id, run_key, board, json.dumps(stroke), sid, when, when,
+                         "Nice slope work." if sid == roster[0] else ""),
+                    )
+                    answer = {"copy_run_key": run_key, "copy_board_key": board}
+                elif key in {"item:q1", "item:q5"}:
+                    answer = {"choice": value}
+                else:
+                    answer = {"value": value}
+                con.execute(
+                    "INSERT INTO participation_answers (class_id, run_key, live_module, question_key, "
+                    "student_id, source, answer_json, answered_at) VALUES (?, ?, 'M1', ?, ?, ?, ?, ?)",
+                    (class_id, run_key, key, sid,
+                     "catchup" if sid == roster[-1] else "live", json.dumps(answer), when),
+                )
+        con.execute(
+            "INSERT INTO participation_cell_changes (class_id, run_key, question_key, student_id, "
+            "participated, correct, changed_by, changed_at) VALUES (?, ?, 'item:q5', ?, 1, NULL, NULL, ?)",
+            (class_id, run_key, roster[3], when),
+        )
+        con.commit()
+    finally:
+        con.close()
+    return class_id, run_key
+
+
+def shoot_mck548(base: str, state_path: Path, out_dir: Path, path: Path, widths: list[int]) -> list[Path]:
+    """Explore grid, cell popover, review panel, and Submissions board panel.
+
+    Student names are replaced in the page with ``Student N`` before each shot.
+
+    Returns:
+        PNG paths.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    class_id, _run_key = prepare_mck548(path)
+    url = assert_loopback(f"{origin}/staff/class/{class_id}?tab=lesson-slides")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    mask = """() => {
+      window.__maskNames = window.__maskNames || new Map();
+      const names = window.__maskNames;
+      const masked = new Set(names.values());
+      const label = (text) => {
+        const key = String(text || '').trim();
+        if (!key || masked.has(key)) return key;
+        if (!names.has(key)) names.set(key, 'Student ' + (names.size + 1));
+        return names.get(key);
+      };
+      document.querySelectorAll('.ls-pin-name').forEach((td) => {
+        const first = td.firstChild;
+        if (first && first.nodeType === 3 && td.tagName === 'TD') first.textContent = label(first.textContent);
+      });
+      document.querySelectorAll('.ls-review-student span:first-child').forEach((n) => { n.textContent = label(n.textContent); });
+      document.querySelectorAll('.ls-review-who').forEach((n) => { n.textContent = label(n.textContent); });
+      document.querySelectorAll('.ls-cell-popover h3').forEach((n) => {
+        const [who, q] = n.textContent.split(' · ');
+        n.textContent = label(who) + ' · ' + q;
+      });
+      document.querySelectorAll('.ls-join-code').forEach((n, i) => { n.textContent = 'FAKE-0' + (i + 1); });
+    }"""
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for width in widths:
+            context = browser.new_context(
+                storage_state=str(state_path),
+                viewport={"width": int(width), "height": 900},
+            )
+            page = context.new_page()
+            errors: list[str] = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.goto(url, wait_until="domcontentloaded")
+            rows = page.locator("#ls-run-table-body .ls-run-row")
+            rows.first.wait_for(state="visible", timeout=30000)
+            target = rows.filter(has_text="M1C3").first
+            target.locator(".ls-explore").click()
+            dialog = page.locator("#ls-explore-dialog")
+            dialog.locator("table.ls-explore-table tbody tr").first.wait_for(state="visible", timeout=15000)
+            dialog.locator(".ls-filter-chip").click()
+            boxes = dialog.locator("tbody .ls-pin-check input")
+            for i in range(max(0, boxes.count() - 1)):
+                boxes.nth(i).check()
+            page.evaluate(mask)
+            dest = out_dir / f"mck548-explore-grid-{width}.png"
+            dialog.screenshot(path=str(dest))
+            written.append(dest)
+
+            dialog.locator("tbody tr").nth(1).locator("button.ls-cell").first.click()
+            dialog.locator(".ls-cell-popover:not([hidden]) .ls-save").wait_for(state="visible")
+            page.evaluate(mask)
+            dest = out_dir / f"mck548-explore-cell-{width}.png"
+            dialog.screenshot(path=str(dest))
+            written.append(dest)
+
+            dialog.locator(".ls-cell-popover .ls-open").click()
+            panel = page.locator("#ls-review-dialog")
+            panel.locator(".ls-review-controls .ls-save").wait_for(state="visible")
+            page.evaluate(mask)
+            dest = out_dir / f"mck548-review-panel-{width}.png"
+            panel.screenshot(path=str(dest))
+            written.append(dest)
+            panel.locator(".ls-review-student").first.click()
+            panel.locator(".ls-chip").nth(3).click()
+            panel.locator("canvas.ls-review-board").wait_for(state="visible")
+            panel.locator(".ls-feedback textarea").wait_for(state="visible")
+            panel.locator(".ls-review-body").evaluate("node => { node.scrollTop = 0; }")
+            page.evaluate(mask)
+            dest = out_dir / f"mck548-review-board-{width}.png"
+            panel.screenshot(path=str(dest))
+            written.append(dest)
+            if errors:
+                raise SystemExit(f"Page errors: {errors}")
             context.close()
         browser.close()
     return written
@@ -4301,9 +4731,9 @@ def shoot_mck290(base: str, state_path: Path, out_dir: Path, path: Path, widths:
             ran = row.first.locator("td").nth(1).inner_text()
             if "Not run yet" in ran or "Oct 19" not in ran:
                 raise SystemExit("Ended class is missing from Lesson Slides")
-            catchup = row.first.locator(".ls-catchup-label").inner_text()
-            if catchup.strip() != "none":
-                raise SystemExit("Ended class without answers should show catch-up none")
+            catchup = row.first.locator(".ls-catchup-cell").inner_text()
+            if catchup.strip() != "None":
+                raise SystemExit("Ended class without answers should show catch-up None")
             page.locator(".ls-join-code").evaluate_all(
                 "nodes => nodes.forEach((node) => { node.textContent = '\\u2014'; })"
             )
@@ -6778,6 +7208,317 @@ def shoot_mck529(base: str, out_dir: Path, path: Path) -> list[Path]:
     return written
 
 
+def shoot_mck551(
+    base: str,
+    state_path: Path,
+    out_dir: Path,
+    db: Path,
+    widths: list[int] | None = None,
+) -> list[Path]:
+    """MCK-551: Add New votable control and the question-row pill.
+
+    Uses the seeded local class. Each width gets the dialog and one
+    question card. Join codes and roster names are hidden before capture.
+    At 390px the pill sits on its own line under the stem.
+
+    Args:
+        base: Loopback LMS origin.
+        state_path: Staff Playwright storageState.
+        out_dir: Directory for PNG files.
+        db: LMS sqlite path, used to find the seeded class.
+        widths: Viewport widths. Defaults to 390 and 1280.
+
+    Returns:
+        PNG paths written.
+    """
+    from playwright.sync_api import sync_playwright
+
+    class_id = shawn_class_id(db)
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shot_widths = [int(width) for width in (widths or [390, 1280])]
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        context = browser.new_context(
+            storage_state=str(state_path),
+            viewport={"width": shot_widths[0], "height": 900},
+        )
+        page = context.new_page()
+        started = page.request.post(
+            f"{origin}/staff/class/{class_id}/run-live",
+            max_redirects=0,
+        )
+        location = str(started.headers.get("location") or "")
+        if location.startswith("/"):
+            location = origin + location
+        if location:
+            parsed = urllib.parse.urlparse(location)
+            query = urllib.parse.parse_qs(parsed.query)
+            query.pop("run", None)
+            location = urllib.parse.urlunparse(
+                parsed._replace(query=urllib.parse.urlencode(query, doseq=True))
+            )
+        if not location:
+            con = sqlite3.connect(db)
+            try:
+                row = con.execute(
+                    """
+                    SELECT id FROM live_class_sessions
+                    WHERE class_id = ? AND status = 'active'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (class_id,),
+                ).fetchone()
+            finally:
+                con.close()
+            if row is None:
+                raise SystemExit("no live class to open")
+            location = (
+                f"{origin}/staff/class/{class_id}?tab=live&live_session_id={int(row[0])}"
+            )
+        page.goto(location, wait_until="domcontentloaded", timeout=60000)
+        session_id = urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query).get(
+            "live_session_id", [""]
+        )[0]
+        if session_id:
+            page.evaluate(
+                """async (sessionId) => {
+                  await fetch(`/api/live-sessions/${sessionId}/teacher-state`, {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: {"Content-Type": "application/json", Accept: "application/json"},
+                    body: JSON.stringify({
+                      live_module: "M1",
+                      live_slot: "C2",
+                      stage: "round",
+                      page_id: "round_1",
+                    }),
+                  });
+                }""",
+                session_id,
+            )
+        _mck281_blank_identity(page)
+        page.locator("#live-add-question-btn").click()
+        page.locator("#live-add-question-dialog").wait_for(state="visible", timeout=10000)
+        page.locator('input[name="live-add-q-type"][value="show_your_work"]').check()
+        page.locator("#live-add-q-votable").wait_for(state="visible", timeout=5000)
+        page.locator("#live-add-q-votable-btn").click()
+        note = page.locator(".live-add-q-votable-note")
+        if note.inner_text().strip() != "Pick answers for the class to vote on.":
+            raise SystemExit("votable explanation copy changed")
+        if page.locator("#live-add-q-votable-btn").inner_text().strip() != "Votable ✓":
+            raise SystemExit("votable button did not turn on")
+        dialog_text = page.locator("#live-add-question-dialog").inner_text()
+        if "@" in dialog_text or "Maple" in dialog_text or "PROPOSAL" in dialog_text:
+            raise SystemExit("add form includes a name, email, or placeholder")
+        page.locator("#live-add-question-dialog").screenshot(
+            path=str(out_dir / f"mck551-add-form-{shot_widths[0]}.png")
+        )
+        written: list[Path] = [out_dir / f"mck551-add-form-{shot_widths[0]}.png"]
+        page.locator('input[name="live-add-q-type"][value="poll"]').check()
+        page.locator("#live-add-q-text").fill("Which graph fits?")
+        if page.locator("#live-add-q-votable-btn").inner_text().strip() != "Votable ✓":
+            page.locator("#live-add-q-votable-btn").click()
+        page.locator("#live-add-q-submit").click()
+        page.locator("#live-add-question-dialog").wait_for(state="hidden", timeout=15000)
+        for width in shot_widths:
+            page.set_viewport_size({"width": int(width), "height": 900})
+            page.reload(wait_until="domcontentloaded", timeout=60000)
+            card = page.locator("#live-question-list .live-question-card", has_text="Votable")
+            card.first.wait_for(state="visible", timeout=20000)
+            _mck281_blank_identity(page)
+            page.evaluate("() => { window.fetch = () => new Promise(() => {}); }")
+            card = page.locator("#live-question-list .live-question-card", has_text="Votable")
+            card.first.wait_for(state="visible", timeout=10000)
+            card_text = card.first.inner_text()
+            if "@" in card_text or "Maple" in card_text:
+                raise SystemExit("question row includes a name or email")
+            row_shot = out_dir / f"mck551-question-row-{int(width)}.png"
+            page.locator("#live-question-list").screenshot(path=str(row_shot))
+            written.append(row_shot)
+            if int(width) == int(shot_widths[0]):
+                continue
+            page.locator("#live-add-question-btn").click()
+            page.locator("#live-add-question-dialog").wait_for(state="visible", timeout=10000)
+            page.locator('input[name="live-add-q-type"][value="show_your_work"]').check()
+            page.locator("#live-add-q-votable").wait_for(state="visible", timeout=5000)
+            if page.locator("#live-add-q-votable-btn").inner_text().strip() != "Votable ✓":
+                page.locator("#live-add-q-votable-btn").click()
+            form_shot = out_dir / f"mck551-add-form-{int(width)}.png"
+            page.locator("#live-add-question-dialog").screenshot(path=str(form_shot))
+            written.append(form_shot)
+            page.locator("[data-live-add-question-close]").click()
+            page.locator("#live-add-question-dialog").wait_for(state="hidden", timeout=10000)
+        context.close()
+        browser.close()
+    return written
+
+
+def shoot_mck551_qa(
+    base: str,
+    state_path: Path,
+    out_dir: Path,
+    db: Path,
+    widths: list[int] | None = None,
+) -> list[Path]:
+    """MCK-551 QA: type menu, locked type pill, and a votable edit form.
+
+    Seeds one votable poll into the question bank, then captures the Add New
+    type menu and the edit dialog. The type pill is locked in edit, so its
+    cursor must not be a pointer. Join codes and roster names are hidden.
+
+    Args:
+        base: Loopback LMS origin.
+        state_path: Staff Playwright storageState.
+        out_dir: Directory for PNG files.
+        db: LMS sqlite path, used to find the seeded class.
+        widths: Viewport widths. Defaults to 390 and 1280.
+
+    Returns:
+        PNG paths written.
+    """
+    from playwright.sync_api import sync_playwright
+
+    class_id = shawn_class_id(db)
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shot_widths = [int(width) for width in (widths or [390, 1280])]
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        context = browser.new_context(
+            storage_state=str(state_path),
+            viewport={"width": shot_widths[-1], "height": 900},
+        )
+        page = context.new_page()
+        created = page.request.post(
+            f"{origin}/api/staff/class/{class_id}/live-lessons/M1/C2/add-question",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            data=json.dumps(
+                {
+                    "type": "poll",
+                    "text": "Vote mark stays on",
+                    "options": ["Line", "Curve"],
+                    "answer_with": "text",
+                    "votable": True,
+                    "save_to_bank": True,
+                    "bank_scope": "M1",
+                }
+            ),
+        )
+        if created.status >= 400:
+            raise SystemExit(f"could not seed a votable bank row: {created.status} {created.text()[:400]}")
+        banks = f"{origin}/staff/class/{class_id}?tab=question-banks"
+        for width in shot_widths:
+            page.set_viewport_size({"width": int(width), "height": 900})
+            page.goto(banks, wait_until="domcontentloaded", timeout=60000)
+            page.locator("#qbank-module").select_option("M1")
+            page.locator("#catalog-list", has_text="Vote mark stays on").wait_for(timeout=20000)
+            _mck281_blank_identity(page)
+            page.locator("#qbank-add").click()
+            menu = page.locator("#live-add-type-menu")
+            menu.wait_for(state="visible", timeout=8000)
+            add_box = page.locator("#qbank-add").bounding_box()
+            menu_box = menu.bounding_box()
+            if not add_box or not menu_box:
+                raise SystemExit("type menu or Add New has no box")
+            if menu_box["y"] + 2 < add_box["y"] + add_box["height"]:
+                raise SystemExit("type menu is not anchored under Add New")
+            menu_text = menu.inner_text()
+            if "@" in menu_text or "Maple" in menu_text:
+                raise SystemExit("type menu includes a name or email")
+            clip_x = max(0, min(add_box["x"], menu_box["x"]) - 16)
+            clip_y = max(0, add_box["y"] - 16)
+            clip_r = max(add_box["x"] + add_box["width"], menu_box["x"] + menu_box["width"]) + 16
+            clip_b = menu_box["y"] + menu_box["height"] + 16
+            menu_shot = out_dir / f"mck551-type-menu-{int(width)}.png"
+            page.screenshot(
+                path=str(menu_shot),
+                clip={
+                    "x": clip_x,
+                    "y": clip_y,
+                    "width": min(clip_r - clip_x, int(width) - clip_x),
+                    "height": min(clip_b - clip_y, 900 - clip_y),
+                },
+            )
+            written.append(menu_shot)
+            page.evaluate(
+                """() => {
+                  const menu = document.getElementById("live-add-type-menu");
+                  if (menu && menu.matches(":popover-open") && typeof menu.hidePopover === "function") {
+                    menu.hidePopover();
+                  }
+                }"""
+            )
+            menu.wait_for(state="hidden", timeout=5000)
+            opened = page.evaluate(
+                """() => {
+                  const row = [...document.querySelectorAll("#catalog-list tr")].find((tr) =>
+                    (tr.textContent || "").includes("Vote mark stays on")
+                  );
+                  const more = row ? row.querySelector("[data-qbank-more]") : null;
+                  if (!(more instanceof HTMLElement)) {
+                    return {ok: false, reason: "no more button", rows: document.querySelectorAll("#catalog-list tr").length};
+                  }
+                  more.click();
+                  const menu = document.getElementById("qbank-row-menu");
+                  return {
+                    ok: Boolean(menu && !menu.hidden),
+                    hidden: menu ? menu.hidden : null,
+                    key: menu ? menu.dataset.key || "" : "",
+                    top: menu ? menu.style.top : "",
+                    left: menu ? menu.style.left : "",
+                  };
+                }"""
+            )
+            if not opened.get("ok"):
+                raise SystemExit(f"row menu did not open: {opened}")
+            page.evaluate(
+                """() => {
+                  const edit = document.querySelector("[data-qbank-menu='edit']");
+                  if (edit instanceof HTMLElement) edit.click();
+                }"""
+            )
+            dialog = page.locator("#live-add-question-dialog")
+            dialog.wait_for(state="visible", timeout=10000)
+            page.locator("#live-add-q-votable").wait_for(state="visible", timeout=5000)
+            label = page.locator("#live-add-q-votable-btn").inner_text().strip()
+            if label != "Votable ✓":
+                raise SystemExit(f"edit opened votable as {label!r}")
+            pill = page.locator("#live-add-q-type-pill")
+            if not pill.is_disabled():
+                raise SystemExit("edit type pill is not locked")
+            cursor = pill.evaluate("el => getComputedStyle(el).cursor")
+            if cursor == "pointer":
+                raise SystemExit("locked type pill still uses cursor pointer")
+            dialog_text = dialog.inner_text()
+            if "@" in dialog_text or "Maple" in dialog_text:
+                raise SystemExit("edit form includes a name or email")
+            pill_box = pill.bounding_box()
+            if not pill_box:
+                raise SystemExit("locked pill has no box")
+            pill_shot = out_dir / f"mck551-locked-pill-{int(width)}.png"
+            page.screenshot(
+                path=str(pill_shot),
+                clip={
+                    "x": max(0, pill_box["x"] - 12),
+                    "y": max(0, pill_box["y"] - 12),
+                    "width": min(pill_box["width"] + 24, int(width)),
+                    "height": pill_box["height"] + 24,
+                },
+            )
+            written.append(pill_shot)
+            form_shot = out_dir / f"mck551-edit-votable-{int(width)}.png"
+            dialog.screenshot(path=str(form_shot))
+            written.append(form_shot)
+            page.locator("[data-live-add-question-close]").first.click()
+            dialog.wait_for(state="hidden", timeout=10000)
+        context.close()
+        browser.close()
+    return written
+
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry: seed, log in once, then shoot URLs or the catch-up scenario."""
     parser = argparse.ArgumentParser(description="Headless local LMS screenshots.")
@@ -6834,6 +7575,9 @@ def main(argv: list[str] | None = None) -> int:
             "mck504",
             "mck526",
             "mck529",
+            "mck547",
+            "mck548",
+            "mck551",
         ),
         default="",
         help=(
@@ -6925,6 +7669,12 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck249(args.base, state, out, path, widths))
         if args.scenario == "mck281":
             written.extend(shoot_mck281(args.base, state, out, path))
+        if args.scenario == "mck547":
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck547(args.base, state, out, path, widths))
+        if args.scenario == "mck548":
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck548(args.base, state, out, path, widths))
         if args.scenario == "mck289":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck289(args.base, state, out, path, widths))
@@ -6948,6 +7698,9 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck526(args.base, state, out, path))
         if args.scenario == "mck529":
             written.extend(shoot_mck529(args.base, out, path))
+        if args.scenario == "mck551":
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck551_qa(args.base, state, out, path, widths))
         if args.scenario == "mck497":
             written.extend(shoot_mck497(out))
         if args.scenario == "mck494":
@@ -6984,6 +7737,8 @@ def main(argv: list[str] | None = None) -> int:
         if owns_state:
             state.unlink(missing_ok=True)
 
+
+_guard_screenshot_prepares()
 
 if __name__ == "__main__":
     raise SystemExit(main())

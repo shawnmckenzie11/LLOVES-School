@@ -21,6 +21,15 @@ try:
         normalize_house_tex,
         scrub_choice_images_from_stem,
     )
+    from votable import (
+        accepts_votable,
+        copy_answered_question,
+        parse_votable,
+        question_has_answers,
+        rewrite_placement_flags,
+        set_votable_column,
+        stored_votable,
+    )
 except ImportError:
     from lms.question_math import (
         format_math_html,
@@ -28,6 +37,15 @@ except ImportError:
         html_to_plain,
         normalize_house_tex,
         scrub_choice_images_from_stem,
+    )
+    from lms.votable import (
+        accepts_votable,
+        copy_answered_question,
+        parse_votable,
+        question_has_answers,
+        rewrite_placement_flags,
+        set_votable_column,
+        stored_votable,
     )
 
 # Wonder IA §9 locked microcopy — do not paraphrase.
@@ -317,6 +335,9 @@ def serialize_staff_question(
         "points": _points_value(payload, overlay),
         "edited_in_lms": edited,
         "authored_in_lms": authored,
+        "votable": bool(payload.get("votable")),
+        "answer_with": str(payload.get("answer_with") or ""),
+        "type": str(payload.get("type") or ""),
     }
     # A hero copied from a choice is not the question graph. An image the
     # author put in the stem stays, even when Canvas repeated it on a choice.
@@ -739,6 +760,50 @@ def apply_question_editor_save(
     if kind != "poll":
         payload.pop("answer_with", None)
         payload.pop("image_as_board_background", None)
+    votable_flag = parse_votable(body)
+    copied_id: int | None = None
+    if votable_flag is not None:
+        if not accepts_votable(kind, str(payload.get("answer_with") or "")):
+            raise ValueError("Only Poll and Show Your Work can be votable.")
+        payload["votable"] = bool(votable_flag)
+        if bool(votable_flag) != stored_votable(school, int(question_id)) and question_has_answers(
+            school, int(question_id)
+        ):
+            copied_id = copy_answered_question(
+                school,
+                library_id=int(library_id),
+                question_id=int(question_id),
+                payload=payload,
+                title=title_for_question_patch(
+                    stored_title=str(row.get("title") or ""),
+                    stem_plain=stem_plain,
+                    payload=stored,
+                ),
+                flag=bool(votable_flag),
+                class_id=class_id,
+            )
+    if copied_id is not None:
+        if "bank_scope" in body or "bankScope" in body:
+            school.set_question_bank_scope(
+                int(library_id),
+                int(copied_id),
+                str(body.get("bank_scope", body.get("bankScope")) or ""),
+            )
+        defaults = parse_live_defaults(body)
+        if defaults:
+            school.set_question_live_defaults(int(library_id), int(copied_id), defaults)
+        saved = serialize_staff_question(
+            school.get_library_question(int(library_id), int(copied_id)) or row,
+            school.get_library_question_overlay(int(library_id), int(copied_id)),
+            class_id=class_id,
+            school=school,
+            library_id=int(library_id),
+        )
+        saved.update(school.question_live_defaults(int(library_id), int(copied_id)))
+        saved["copied"] = True
+        saved["original_id"] = int(question_id)
+        saved["votable"] = bool(votable_flag)
+        return saved
     school.update_library_question_payload(
         int(library_id),
         int(question_id),
@@ -759,6 +824,11 @@ def apply_question_editor_save(
     defaults = parse_live_defaults(body)
     if defaults:
         school.set_question_live_defaults(int(library_id), int(question_id), defaults)
+    if votable_flag is not None:
+        set_votable_column(
+            school, int(library_id), int(question_id), bool(votable_flag)
+        )
+        rewrite_placement_flags(school, int(question_id), bool(votable_flag))
     saved = serialize_staff_question(
         school.get_library_question(int(library_id), int(question_id)) or row,
         school.get_library_question_overlay(int(library_id), int(question_id)),
@@ -767,6 +837,9 @@ def apply_question_editor_save(
         library_id=int(library_id),
     )
     saved.update(school.question_live_defaults(int(library_id), int(question_id)))
+    if votable_flag is not None:
+        saved["votable"] = bool(votable_flag)
+        saved["copied"] = False
     return saved
 
 

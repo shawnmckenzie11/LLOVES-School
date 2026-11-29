@@ -4,7 +4,7 @@
 import { api, escapeHtml, formatQuestionHtml, questionImageHtml, renderLiveQuestionMath } from "/static/common.js";
 import { bindQuestionBankBot } from "/static/bank_bot.js";
 import { mountTypeChips } from "/static/bank_type_chips.js";
-import { configureQuestionEditor, openQuestionEditor } from "/static/question_editor.js";
+import { configureQuestionEditor, openQuestionEditor, showTypeMenu } from "/static/question_editor.js";
 import { questionPointsValue } from "/static/question_points.js";
 
 const root = document.getElementById("catalog-root");
@@ -292,7 +292,7 @@ function renderList() {
     all.indeterminate = picked > 0 && picked < keys.length;
   }
   document.getElementById("qbank-clear-filters")?.addEventListener("click", clearFilters);
-  document.getElementById("qbank-empty-add")?.addEventListener("click", () => openAdd());
+  document.getElementById("qbank-empty-add")?.addEventListener("click", (event) => openAdd(event.currentTarget));
   if (rows.length) renderLiveQuestionMath(list);
   paintBulk();
 }
@@ -319,6 +319,24 @@ function choiceImageHtml(item) {
   return `<ol class="qbank-choices">${visible.map((html) => `<li>${html}</li>`).join("")}</ol>`;
 }
 
+/**
+ * Votable pill on a Poll or Show Your Work bank row.
+ * @param {Record<string, unknown>} item
+ * @returns {string}
+ */
+function votablePillHtml(item) {
+  const payload = item.payload && typeof item.payload === "object" ? item.payload : {};
+  const on = Boolean(item.votable || payload.votable);
+  if (!on) return "";
+  const type = String(item.type || payload.type || item.question_type || "").toLowerCase();
+  const answerWith = String(item.answer_with || payload.answer_with || "").toLowerCase();
+  const showYourWork =
+    answerWith === "board" || answerWith === "both" || type === "show_your_work";
+  const poll = type === "poll" || type === "open";
+  if (!poll && !showYourWork) return "";
+  return `<span class="live-votable-pill">Votable ✓</span>`;
+}
+
 function rowHtml(item) {
   const chip = typeChip(item);
   const key = itemKey(item);
@@ -330,7 +348,7 @@ function rowHtml(item) {
   const kindToken = String(item.kind || item.bank_kind || "");
   return `<tr class="qbank-tr${checked ? " is-checked" : ""}" data-bank-kind="${escapeHtml(kindToken)}" data-qbank-key="${escapeHtml(key)}">
     <td class="qcell qcell-check"><input type="checkbox" data-qbank-check="${escapeHtml(key)}" aria-label="Select question"${checked ? " checked" : ""}></td>
-    <td class="qcell qcell-question"><div class="qbank-line"><span class="chip qbank-type qbank-type-${escapeHtml(chip.token)}">${escapeHtml(chip.label)}</span><div class="qbank-stem">${formatQuestionHtml(stemSource)}</div>${questionImageHtml(item, { variant: "thumb" })}${choiceImageHtml(item)}${
+    <td class="qcell qcell-question"><div class="qbank-line"><span class="chip qbank-type qbank-type-${escapeHtml(chip.token)}">${escapeHtml(chip.label)}</span>${votablePillHtml(item)}<div class="qbank-stem">${formatQuestionHtml(stemSource)}</div>${questionImageHtml(item, { variant: "thumb" })}${choiceImageHtml(item)}${
       String(item.feedback_html || "").trim()
         ? `<div class="qbank-feedback">${item.feedback_html}</div>`
         : ""
@@ -354,8 +372,8 @@ function emptyRowHtml(filtered, courseHasQuestions) {
   const message = filtered
     ? 'No questions match these filters. <button type="button" id="qbank-clear-filters">Clear filters</button>'
     : courseHasQuestions
-      ? '<p>No questions in this module yet.</p><button type="button" id="qbank-empty-add">+ Add question</button>'
-      : `<p>${escapeHtml(EMPTY_BANKS)}</p><button type="button" id="qbank-empty-add">+ Add question</button>`;
+      ? '<p>No questions in this module yet.</p><button type="button" id="qbank-empty-add">Add New ▾</button>'
+      : `<p>${escapeHtml(EMPTY_BANKS)}</p><button type="button" id="qbank-empty-add">Add New ▾</button>`;
   return `<tr class="qbank-tr"><td class="qcell qbank-empty" colspan="8">${message}</td></tr>`;
 }
 
@@ -533,14 +551,19 @@ function addScope() {
 }
 
 /**
- * Open Add question with Save to bank locked.
+ * Open the "Choose a type" menu, then Add New with Save to bank locked.
+ * @param {EventTarget | null} anchor Button the menu hangs from.
  */
-function openAdd() {
-  openQuestionEditor({
-    mode: "add",
-    lockSave: true,
-    scope: addScope(),
-    scopeKnown: true,
+function openAdd(anchor) {
+  if (!(anchor instanceof HTMLElement)) return;
+  showTypeMenu(anchor, (type) => {
+    openQuestionEditor({
+      mode: "add",
+      type,
+      lockSave: true,
+      scope: addScope(),
+      scopeKnown: true,
+    });
   });
 }
 
@@ -726,7 +749,7 @@ searchEl?.addEventListener("input", () => {
     loadLiveBank().catch(() => {});
   }, 200);
 });
-document.getElementById("qbank-add")?.addEventListener("click", () => openAdd());
+document.getElementById("qbank-add")?.addEventListener("click", (event) => openAdd(event.currentTarget));
 document.getElementById("qbank-clear-selection")?.addEventListener("click", () => clearSelection());
 list?.addEventListener("click", (event) => {
   const target = event.target;

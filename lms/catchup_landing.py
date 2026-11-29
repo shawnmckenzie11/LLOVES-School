@@ -194,6 +194,23 @@ def close_from_now(days: int, *, now: datetime | None = None) -> str:
     return close.isoformat(timespec="seconds")
 
 
+def manual_close_stamp(*, now: datetime | None = None) -> str:
+    """Toronto timestamp stored when a teacher closes catch-up early.
+
+    Args:
+        now: Clock override for tests. Naive values are Toronto.
+
+    Returns:
+        Aware ISO timestamp with seconds and no microseconds.
+    """
+    current = now or datetime.now(tz=TORONTO)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=TORONTO)
+    else:
+        current = current.astimezone(TORONTO)
+    return current.replace(microsecond=0).isoformat(timespec="seconds")
+
+
 def class_row_label(
     live_module: str, live_slot: str, ended_at: str
 ) -> str:
@@ -272,6 +289,41 @@ def link_still_open(
     return current <= close
 
 
+def catchup_deadline_passed(
+    school: Any, link: dict[str, Any], *, now: datetime | None = None
+) -> bool:
+    """True when the stored or legacy deadline is already past.
+
+    Uses the same Toronto clock as ``link_still_open``. A missing or
+    unreadable deadline is treated as not yet passed, matching that helper.
+
+    Args:
+        school: ``SchoolDB`` instance. Used only for the legacy fallback.
+        link: Catch-up row.
+        now: Clock override for tests. Naive values are Toronto.
+    """
+    current = now or datetime.now(tz=TORONTO)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=TORONTO)
+    else:
+        current = current.astimezone(TORONTO)
+    stored = str(link.get("open_until") or "").strip()
+    if stored:
+        close = parse_class_instant(stored)
+        if close is None:
+            return False
+        return current > close
+    ended = school.ended_at_for_participation_run(
+        int(link["class_id"]), str(link.get("run_key") or "")
+    )
+    if not ended:
+        return False
+    close = parse_class_instant(close_instant_iso(ended, catchup_open_days()))
+    if close is None:
+        return False
+    return current > close
+
+
 def catchup_access_view(
     school: Any, link: dict[str, Any] | None, *, now: datetime | None = None
 ) -> dict[str, Any]:
@@ -290,28 +342,36 @@ def catchup_access_view(
     if not link:
         return {
             "catchup_access": "none",
-            "catchup_label": "none",
+            "catchup_label": "None",
             "catchup_can_toggle": False,
         }
+    day = format_month_day(str(link.get("open_until") or "").strip())
+    if not day:
+        ended = school.ended_at_for_participation_run(
+            int(link["class_id"]), str(link.get("run_key") or "")
+        )
+        parts = open_until_date(ended).split()
+        day = " ".join(parts[1:]) if len(parts) >= 2 else ""
     if link_still_open(school, link, now=now):
-        until = str(link.get("open_until") or "").strip()
-        day = format_month_day(until)
-        if not day:
-            ended = school.ended_at_for_participation_run(
-                int(link["class_id"]), str(link.get("run_key") or "")
-            )
-            long = open_until_date(ended)
-            parts = long.split()
-            day = " ".join(parts[1:]) if len(parts) >= 2 else ""
-        label = f"Open until {day}" if day else "Open"
         return {
             "catchup_access": "open",
-            "catchup_label": label,
+            "catchup_label": f"Open · closes {day}" if day else "Open",
             "catchup_can_toggle": True,
         }
+    # A manual early close stores closed_at. That date wins, including
+    # while the deadline is still ahead. Rows with no closed_at keep the
+    # previous label: the deadline date once it has passed, otherwise
+    # plain "Closed".
+    closed_on = format_month_day(str(link.get("closed_at") or ""))
+    if closed_on:
+        label = f"Closed · {closed_on}"
+    elif day and catchup_deadline_passed(school, link, now=now):
+        label = f"Closed · {day}"
+    else:
+        label = "Closed"
     return {
         "catchup_access": "closed",
-        "catchup_label": "Closed",
+        "catchup_label": label,
         "catchup_can_toggle": True,
     }
 

@@ -30,10 +30,10 @@ class EditorPickerMarkupTests(unittest.TestCase):
         html = (LMS_DIR / "templates" / "partials" / "question_editor.html").read_text(
             encoding="utf-8"
         )
-        self.assertIn('name="live-add-q-type" value="poll"', html)
-        self.assertIn(">Poll</span>", html)
-        self.assertIn('name="live-add-q-type" value="show_your_work"', html)
-        self.assertIn(">Show Your Work</span>", html)
+        self.assertIn('data-add-type="poll"', html)
+        self.assertIn("<b>Poll</b>", html)
+        self.assertIn('data-add-type="show_your_work"', html)
+        self.assertIn("<b>Show Your Work</b>", html)
         self.assertNotIn('name="live-add-q-answer-with"', html)
         self.assertNotIn("Typing and whiteboard", html)
         js = (LMS_DIR / "static" / "question_editor.js").read_text(encoding="utf-8")

@@ -5,7 +5,7 @@
  * Save to bank and either POST a new bank row or PATCH with from_editor.
  */
 import { api, escapeHtml, renderLiveQuestionMath } from "/static/common.js";
-import { questionPointsValue } from "/static/question_points.js";
+import { messageForFailedSave, messageForFailedRemove } from "/static/question_editor_errors.js";
 
 const EQ_RENDER_ERROR = "Couldn't render this equation — check the TeX.";
 
@@ -22,9 +22,12 @@ let hooks = {
 let mode = "add";
 let lockSave = false;
 let scopeKnown = true;
-let defaultsDirty = false;
+/** True once the teacher edits the form, so Cancel can ask before discarding. */
+let formTouched = false;
 let scopeDirty = false;
 let initialScope = "M1";
+/** Live page number for the "Adds to page N" note, or 0 when unknown. */
+let pageNumber = 0;
 /** @type {string} */
 let keptImageUrl = "";
 /** @type {Record<string, unknown> | null} */
@@ -36,17 +39,156 @@ let navIndex = 0;
 let rankKeyRows = [];
 /** Stored poll answer mode on load so legacy ``both`` is not rewritten on save. */
 let initialAnswerWith = "text";
+/** MCK-551: Poll and Show Your Work can be marked for a later vote. */
+let votableOn = false;
+/** Loaded votable value. An edit omits the key until the teacher changes it. */
+let initialVotable = false;
 
+/** Points every new question is written with (the Points field is gone). */
+const NEW_QUESTION_POINTS = 1;
 const SHOW_YOUR_WORK_PICKER = "show_your_work";
 const SHOW_YOUR_WORK_STUDENT_PROMPT = "Show your work on the board.";
+
+/** Add New types, in menu order. Labels match the teacher panel. */
+const TYPE_LABELS = {
+  mc: "MC",
+  numeric: "Numeric",
+  poll: "Poll",
+  show_your_work: "Show Your Work",
+  rank: "Ranking",
+};
+
+/** Wonder-approved validation copy. */
+const MSG = {
+  text: "Add the question text.",
+  choices: "Fill in all four choices.",
+  key: "Pick the correct answer.",
+  number: "Enter a number.",
+  margin: "Margin must be 0 or more.",
+  rank: "Fill in at least 3 options.",
+  order: "Finish the answer order.",
+  save: "Couldn't save. Try again.",
+};
 
 /**
  * Selected picker token, including Show Your Work.
  * @returns {string}
  */
 function selectedPickerType() {
-  const selected = document.querySelector('input[name="live-add-q-type"]:checked');
-  return String(selected?.value || "mc").toLowerCase();
+  const field = document.getElementById("live-add-q-type");
+  const value = String(field instanceof HTMLInputElement ? field.value : "mc").toLowerCase();
+  return value in TYPE_LABELS ? value : "mc";
+}
+
+/**
+ * Store the picked type and repaint the pill and the per-type fields.
+ * @param {string} type A key of ``TYPE_LABELS``.
+ */
+function setPickerType(type) {
+  const field = document.getElementById("live-add-q-type");
+  if (field instanceof HTMLInputElement) field.value = type in TYPE_LABELS ? type : "mc";
+  syncTypeFields();
+  paintTypePill();
+}
+
+/**
+ * Paint the header pill. It is static (no caret) while editing.
+ */
+function paintTypePill() {
+  const label = document.getElementById("live-add-q-type-label");
+  if (label) label.textContent = TYPE_LABELS[selectedPickerType()];
+  const pill = document.getElementById("live-add-q-type-pill");
+  const caret = pill?.querySelector(".live-add-q-type-caret");
+  const locked = mode === "edit";
+  if (pill instanceof HTMLButtonElement) pill.disabled = locked;
+  if (caret instanceof HTMLElement) caret.hidden = locked;
+}
+
+/**
+ * Clear the fields that belong to one type. Text, equation and image stay.
+ */
+function resetTypeFields() {
+  for (let index = 0; index < 4; index += 1) {
+    const field = $(`live-add-q-opt-${index}`);
+    if (field instanceof HTMLInputElement) field.value = "";
+  }
+  const first = document.querySelector('input[name="live-add-q-key"][value="0"]');
+  if (first instanceof HTMLInputElement) first.checked = true;
+  const answer = $("live-add-q-numeric-answer");
+  if (answer instanceof HTMLInputElement) answer.value = "";
+  const tolerance = $("live-add-q-tolerance");
+  if (tolerance instanceof HTMLInputElement) tolerance.value = "0";
+  const toleranceKind = $("live-add-q-tolerance-kind");
+  if (toleranceKind instanceof HTMLSelectElement) toleranceKind.value = "absolute";
+  fillRank({}, []);
+  const text = $("live-add-q-text");
+  if (
+    text instanceof HTMLTextAreaElement &&
+    text.value.trim() === SHOW_YOUR_WORK_STUDENT_PROMPT &&
+    !pickerIsShowYourWork()
+  ) {
+    text.value = "";
+  }
+}
+
+/**
+ * Open the "Choose a type" menu under ``anchor``. Picking a row calls ``onPick``.
+ *
+ * The menu is a manual popover. It moves into the open dialog, if any, so it stays clickable.
+ * Esc and a click outside close it, and focus goes back to ``anchor``.
+ *
+ * @param {HTMLElement} anchor Button that opened the menu.
+ * @param {(type: string) => void} onPick
+ */
+export function showTypeMenu(anchor, onPick) {
+  const menu = $("live-add-type-menu");
+  if (!(menu instanceof HTMLElement) || typeof menu.showPopover !== "function") return;
+  const items = [...menu.querySelectorAll("[data-add-type]")].filter(
+    (item) => item instanceof HTMLElement
+  );
+  const close = () => {
+    menu.removeEventListener("click", onClick);
+    menu.removeEventListener("keydown", onKey, true);
+    document.removeEventListener("pointerdown", onOutside, true);
+    if (menu.matches(":popover-open")) menu.hidePopover();
+    anchor.setAttribute("aria-expanded", "false");
+  };
+  const onClick = (event) => {
+    const item = event.target instanceof Element ? event.target.closest("[data-add-type]") : null;
+    if (!(item instanceof HTMLElement)) return;
+    close();
+    onPick(String(item.dataset.addType || "mc"));
+  };
+  const onKey = (event) => {
+    const at = items.indexOf(document.activeElement);
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      anchor.focus();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      items[(at + step + items.length) % items.length]?.focus();
+    }
+  };
+  const onOutside = (event) => {
+    if (event.target instanceof Node && !menu.contains(event.target) && !anchor.contains(event.target)) close();
+  };
+  if (menu.matches(":popover-open")) menu.hidePopover();
+  // An open modal dialog makes everything outside it inert, so the menu moves in.
+  const host = anchor.closest("dialog") || document.body;
+  if (menu.parentElement !== host) host.appendChild(menu);
+  const box = anchor.getBoundingClientRect();
+  menu.style.top = `${Math.round(box.bottom + 6)}px`;
+  menu.style.left = `${Math.round(Math.max(8, Math.min(box.left, window.innerWidth - 300)))}px`;
+  menu.showPopover();
+  anchor.setAttribute("aria-expanded", "true");
+  menu.addEventListener("click", onClick);
+  menu.addEventListener("keydown", onKey, true);
+  document.addEventListener("pointerdown", onOutside, true);
+  const current = items.find((item) => item.dataset.addType === selectedPickerType());
+  (current || items[0])?.focus();
 }
 
 /**
@@ -98,6 +240,30 @@ function equationPreviewHtml(latex) {
 /**
  * Show MC, numeric, or rank fields for the selected type.
  */
+/**
+ * Poll and Show Your Work are the only types that can be marked votable.
+ * @param {string} [kind]
+ * @returns {boolean}
+ */
+function pickerAllowsVotable(kind = selectedPickerType()) {
+  const token = String(kind || "").toLowerCase();
+  return token === "poll" || token === SHOW_YOUR_WORK_PICKER;
+}
+
+/**
+ * Show the votable control, and paint Make it votable / Votable ✓.
+ */
+function paintVotable() {
+  const show = pickerAllowsVotable();
+  const box = $("live-add-q-votable");
+  const button = $("live-add-q-votable-btn");
+  if (box instanceof HTMLElement) box.hidden = !show;
+  if (!(button instanceof HTMLButtonElement)) return;
+  const on = show && votableOn;
+  button.setAttribute("aria-pressed", on ? "true" : "false");
+  button.textContent = on ? "Votable ✓" : "Make it votable";
+}
+
 function syncTypeFields() {
   const kind = selectedPickerType();
   const mc = $("live-add-q-mc-fields");
@@ -106,12 +272,16 @@ function syncTypeFields() {
   if (mc instanceof HTMLElement) mc.hidden = kind !== "mc";
   if (numeric instanceof HTMLElement) numeric.hidden = kind !== "numeric";
   if (rank instanceof HTMLElement) rank.hidden = kind !== "rank";
+  const pollHint = $("live-add-q-poll-hint");
+  if (pollHint instanceof HTMLElement) pollHint.hidden = kind !== "poll";
+  if (!pickerAllowsVotable(kind)) votableOn = false;
   syncBoardImageFields();
   syncRankOptionRows();
+  paintVotable();
 }
 
 /**
- * Show the board image checkbox and poll live defaults for Show Your Work.
+ * Show the board image checkbox and pre-fill the prompt for Show Your Work.
  */
 function syncBoardImageFields() {
   const board = pickerIsShowYourWork();
@@ -120,15 +290,7 @@ function syncBoardImageFields() {
     (image instanceof HTMLInputElement && Boolean(image.files && image.files.length)) ||
     Boolean(keptImageUrl);
   const bg = $("live-add-q-image-bg");
-  const hint = $("live-add-q-image-bg-hint");
   if (bg instanceof HTMLElement) bg.hidden = !(board && hasImage);
-  if (hint instanceof HTMLElement) hint.hidden = !(board && hasImage);
-  const groupHint = $("live-add-q-group-hint");
-  if (groupHint instanceof HTMLElement) groupHint.hidden = !board;
-  const showLabel = $("live-add-q-show-results-label");
-  const show = $("live-add-q-show-results");
-  if (showLabel instanceof HTMLElement) showLabel.hidden = board;
-  if (show instanceof HTMLInputElement && board) show.checked = false;
   if (board) {
     const text = $("live-add-q-text");
     if (text instanceof HTMLTextAreaElement && !String(text.value || "").trim()) {
@@ -266,7 +428,9 @@ function syncBankFields() {
   const select = $("live-add-q-bank-scope-select");
   const hint = $("live-add-q-bank-scope-hint");
   const enabled = lockSave || mode === "edit" || (save instanceof HTMLInputElement && save.checked);
+  const kindLabel = $("live-add-q-bank-kind-label");
   if (scope instanceof HTMLElement) scope.hidden = !enabled;
+  if (kindLabel instanceof HTMLElement) kindLabel.hidden = !enabled;
   if (select instanceof HTMLSelectElement) select.disabled = !enabled;
   if (hint instanceof HTMLElement) hint.hidden = !enabled || scopeKnown || mode === "edit";
 }
@@ -283,7 +447,7 @@ function paintChrome() {
   const save = $("live-add-q-save-bank");
   const editing = mode === "edit";
   if (title) {
-    const label = editing ? "Edit question" : lockSave ? "Add question" : "Add New question";
+    const label = editing ? "Edit question" : "Add New";
     title.childNodes[0].textContent = `${label} `;
   }
   if (note instanceof HTMLElement) note.hidden = !editing;
@@ -291,7 +455,15 @@ function paintChrome() {
     submit.textContent = editing || lockSave ? "Save to bank" : "Add to this page";
   }
   if (remove instanceof HTMLElement) remove.hidden = !editing;
-  if (hint instanceof HTMLElement) hint.hidden = !(editing || lockSave);
+  if (hint instanceof HTMLElement) {
+    hint.textContent =
+      editing || lockSave
+        ? "Saves to this course’s copy"
+        : pageNumber
+          ? `Adds to page ${pageNumber}`
+          : "";
+    hint.hidden = !hint.textContent;
+  }
   document.querySelectorAll("[data-question-editor-prev], [data-question-editor-next]").forEach((button) => {
     if (button instanceof HTMLElement) button.hidden = !editing;
   });
@@ -304,10 +476,11 @@ function paintChrome() {
     }
   }
   syncBankFields();
+  paintTypePill();
 }
 
 /**
- * Fill the form from a bank question. Programmatic values do not mark defaults dirty.
+ * Fill the form from a bank question. Stored live defaults are left alone.
  * @param {Record<string, unknown>} question
  */
 function fillQuestion(question) {
@@ -321,8 +494,10 @@ function fillQuestion(question) {
   if (kind === "poll") {
     typeValue = storedWith === "board" || storedWith === "both" ? SHOW_YOUR_WORK_PICKER : "poll";
   }
-  const typeInput = document.querySelector(`input[name="live-add-q-type"][value="${typeValue}"]`);
-  if (typeInput instanceof HTMLInputElement) typeInput.checked = true;
+  votableOn = Boolean(question.votable || payload.votable);
+  initialVotable = votableOn;
+  const typeField = $("live-add-q-type");
+  if (typeField instanceof HTMLInputElement) typeField.value = typeValue;
   const text = $("live-add-q-text");
   if (text instanceof HTMLTextAreaElement) {
     text.value = String(question.text || question.prompt || question.stem_plain || "");
@@ -330,6 +505,8 @@ function fillQuestion(question) {
   const equation = $("live-add-q-equation");
   if (equation instanceof HTMLTextAreaElement) {
     equation.value = stripEquationLatex(question.equation_latex || question.equation || "");
+    const details = $("live-add-q-equation-details");
+    if (details instanceof HTMLDetailsElement) details.open = Boolean(equation.value);
   }
   const bankKind = $("live-add-q-bank-kind");
   if (bankKind instanceof HTMLSelectElement) {
@@ -361,23 +538,10 @@ function fillQuestion(question) {
   keptImageUrl = String(question.image_url || payload.image_url || "");
   const image = $("live-add-q-image");
   if (image instanceof HTMLInputElement) image.value = "";
-  const response = String(question.live_response_mode || "individual");
-  const responseInput = document.querySelector(
-    `input[name="live-add-q-response"][value="${response === "group" ? "group" : "individual"}"]`
-  );
-  if (responseInput instanceof HTMLInputElement) responseInput.checked = true;
-  const show = $("live-add-q-show-results");
-  if (show instanceof HTMLInputElement) {
-    show.checked = question.live_show_results == null ? true : Boolean(question.live_show_results);
-  }
   const bg = $("live-add-q-image-bg-check");
   const storedBg = question.image_as_board_background ?? payload.image_as_board_background;
   if (bg instanceof HTMLInputElement) {
     bg.checked = storedBg == null ? true : Boolean(storedBg);
-  }
-  const points = $("live-add-q-points");
-  if (points instanceof HTMLInputElement) {
-    points.value = questionPointsValue(question);
   }
   const select = $("live-add-q-bank-scope-select");
   const storedScope = String(question.bank_scope || "");
@@ -385,8 +549,9 @@ function fillQuestion(question) {
     select.value = /^M[0-8]$/.test(storedScope) || storedScope === "course" ? storedScope : initialScope;
     initialScope = select.value;
   }
-  defaultsDirty = false;
   scopeDirty = false;
+  formTouched = false;
+  clearFieldErrors();
   syncTypeFields();
   paintEquationPreview();
 }
@@ -430,24 +595,31 @@ function fillRank(question, options) {
 /**
  * Reset to a blank Add New question.
  * @param {string} scope
+ * @param {string} [type] Picked type token.
  */
-function fillBlank(scope) {
+function fillBlank(scope, type = "mc") {
   currentQuestion = null;
   keptImageUrl = "";
   initialAnswerWith = "text";
+  votableOn = false;
+  initialVotable = false;
   const form = $("live-add-question-form");
   if (form instanceof HTMLFormElement) form.reset();
   rankKeyRows = [];
-  const mc = document.querySelector('input[name="live-add-q-type"][value="mc"]');
-  if (mc instanceof HTMLInputElement) mc.checked = true;
+  const typeField = $("live-add-q-type");
+  if (typeField instanceof HTMLInputElement) typeField.value = type in TYPE_LABELS ? type : "mc";
+  const details = $("live-add-q-equation-details");
+  if (details instanceof HTMLDetailsElement) details.open = false;
+  fillRank({}, []);
   const select = $("live-add-q-bank-scope-select");
   const token = /^M[0-8]$/.test(scope) || scope === "course" ? scope : "M1";
   if (select instanceof HTMLSelectElement) {
     select.value = token;
     initialScope = token;
   }
-  defaultsDirty = false;
   scopeDirty = false;
+  formTouched = false;
+  clearFieldErrors();
   syncTypeFields();
   paintChrome();
   paintEquationPreview();
@@ -459,7 +631,7 @@ function fillBlank(scope) {
  * Add mode hides Prev/Next so Run Live Class still closes from the header.
  * Edit mode locks Save to bank and walks ``questions`` with the arrows and J/K.
  *
- * @param {{mode?: "add" | "edit", question?: Record<string, unknown> | null, questions?: Record<string, unknown>[], index?: number, scope?: string, scopeKnown?: boolean, lockSave?: boolean}} opts
+ * @param {{mode?: "add" | "edit", type?: string, question?: Record<string, unknown> | null, questions?: Record<string, unknown>[], index?: number, scope?: string, scopeKnown?: boolean, lockSave?: boolean, pageNumber?: number}} opts
  */
 export function openQuestionEditor(opts = {}) {
   mode = opts.mode === "edit" ? "edit" : "add";
@@ -467,6 +639,7 @@ export function openQuestionEditor(opts = {}) {
   scopeKnown = opts.scopeKnown !== false;
   navItems = Array.isArray(opts.questions) ? opts.questions : [];
   navIndex = Math.max(0, Number(opts.index) || 0);
+  pageNumber = Math.max(0, Number(opts.pageNumber) || 0);
   const err = $("live-add-q-error");
   if (err instanceof HTMLElement) {
     err.hidden = true;
@@ -478,7 +651,7 @@ export function openQuestionEditor(opts = {}) {
     fillQuestion(opts.question);
     paintChrome();
   } else {
-    fillBlank(scope);
+    fillBlank(scope, String(opts.type || "mc"));
   }
   const dialog = $("live-add-question-dialog");
   if (dialog instanceof HTMLDialogElement && !dialog.open) dialog.showModal();
@@ -503,15 +676,98 @@ function stepQuestion(delta) {
   paintChrome();
 }
 
+/** Remove every inline field error. */
+function clearFieldErrors() {
+  document.querySelectorAll("#live-add-question-form .live-add-q-field-error").forEach((node) => node.remove());
+}
+
 /**
- * Build the write body. Untouched live defaults and an unchanged scope are omitted.
+ * Show one inline error under ``anchor`` and focus ``focus``.
+ * @param {Element | null} anchor
+ * @param {HTMLElement | null} focus
+ * @param {string} message
+ * @returns {string} The message, so callers can throw it.
+ */
+function showFieldError(anchor, focus, message) {
+  clearFieldErrors();
+  const note = document.createElement("p");
+  note.className = "error compact live-add-q-field-error";
+  note.setAttribute("role", "alert");
+  note.textContent = message;
+  anchor?.insertAdjacentElement("afterend", note);
+  focus?.focus();
+  return message;
+}
+
+/**
+ * Check the form for the picked type. Shows the first problem under its field.
+ * @returns {string} The error message, or "" when the form is ready to save.
+ */
+function validateForm() {
+  const kind = selectedPickerType();
+  const text = $("live-add-q-text");
+  if (!String(text?.value || "").trim()) return showFieldError(text, text, MSG.text);
+  if (kind === "mc") {
+    const fields = [0, 1, 2, 3].map((index) => $(`live-add-q-opt-${index}`));
+    const empty = fields.find((field) => !String(field?.value || "").trim());
+    if (empty) return showFieldError($("live-add-q-mc-fields"), empty, MSG.choices);
+    const key = document.querySelector('input[name="live-add-q-key"]:checked');
+    if (!key) return showFieldError($("live-add-q-mc-fields"), null, MSG.key);
+  }
+  if (kind === "numeric") {
+    const answer = $("live-add-q-numeric-answer");
+    const margin = $("live-add-q-tolerance");
+    const num = (value) => String(value || "").trim() !== "" && Number.isFinite(Number(String(value).trim()));
+    if (!num(answer?.value)) return showFieldError(answer, answer, MSG.number);
+    if (!num(margin?.value) || Number(String(margin.value).trim()) < 0) {
+      return showFieldError($("live-add-q-numeric-fields"), margin, MSG.margin);
+    }
+  }
+  if (kind === "rank") {
+    const filled = filledRankRows();
+    if (filled.length < 3) return showFieldError($("live-add-q-rank-fields"), null, MSG.rank);
+    const on = $("live-add-q-rank-key-on");
+    if (on instanceof HTMLInputElement && on.checked && rankKeyRows.length !== filled.length) {
+      return showFieldError($("live-add-q-rank-key"), null, MSG.order);
+    }
+  }
+  return "";
+}
+
+/**
+ * Close from Cancel, the × button or Esc. A touched form asks first.
+ * @returns {Promise<void>}
+ */
+async function requestClose() {
+  const confirm = $("live-add-q-discard-dialog");
+  if (formTouched && confirm instanceof HTMLDialogElement) {
+    const discard = await new Promise((resolve) => {
+      const onClose = () => {
+        confirm.removeEventListener("close", onClose);
+        resolve(confirm.returnValue === "discard");
+      };
+      confirm.addEventListener("close", onClose);
+      // Esc reuses the last returnValue unless it is cleared before open.
+      confirm.returnValue = "";
+      confirm.showModal();
+    });
+    if (!discard) return;
+  }
+  closeQuestionEditor();
+}
+
+/**
+ * Build the write body. An unchanged scope is omitted.
+ *
+ * Live defaults have no controls any more. A new question is written with
+ * 1 point and results shown (a board never shows results). An edit leaves
+ * the stored values alone, so existing bank questions keep theirs.
  * @returns {Promise<Record<string, unknown>>}
  */
 async function collectBody() {
   const picker = selectedPickerType();
   const kind = picker === SHOW_YOUR_WORK_PICKER ? "poll" : picker;
   const text = String($("live-add-q-text")?.value || "").trim();
-  if (!text) throw new Error("Question text required.");
   const equation = stripEquationLatex($("live-add-q-equation")?.value || "");
   const imageInput = $("live-add-q-image");
   const imageFile = imageInput instanceof HTMLInputElement && imageInput.files?.[0] ? imageInput.files[0] : null;
@@ -540,14 +796,13 @@ async function collectBody() {
     } else {
       body.answer_with = "text";
     }
+    if (mode !== "edit" || votableOn !== initialVotable) {
+      body.votable = votableOn;
+    }
   }
-  if (defaultsDirty) {
-    const response = document.querySelector('input[name="live-add-q-response"]:checked');
-    body.live_response_mode = String(response?.value || "individual");
-    const show = $("live-add-q-show-results");
-    const board = kind === "poll" && pickerIsShowYourWork(picker);
-    body.live_show_results = board ? false : Boolean(show instanceof HTMLInputElement && show.checked);
-    body.live_points = String($("live-add-q-points")?.value || "").trim();
+  if (mode === "add") {
+    body.live_points = NEW_QUESTION_POINTS;
+    body.live_show_results = !(kind === "poll" && pickerIsShowYourWork(picker));
   }
   if (kind === "mc") {
     body.options = [0, 1, 2, 3].map((index) => String($(`live-add-q-opt-${index}`)?.value || "").trim());
@@ -670,8 +925,22 @@ function bindEditor() {
   const dialog = $("live-add-question-dialog");
   if (!(dialog instanceof HTMLDialogElement) || dialog.dataset.editorBound === "1") return;
   dialog.dataset.editorBound = "1";
-  document.querySelectorAll('input[name="live-add-q-type"]').forEach((input) => {
-    input.addEventListener("change", () => syncTypeFields());
+  const pill = $("live-add-q-type-pill");
+  pill?.addEventListener("click", () => {
+    if (mode === "edit" || !(pill instanceof HTMLElement)) return;
+    showTypeMenu(pill, (type) => {
+      if (type === selectedPickerType()) return;
+      resetTypeFields();
+      setPickerType(type);
+      clearFieldErrors();
+      formTouched = true;
+      pill.focus();
+    });
+  });
+  $("live-add-q-votable-btn")?.addEventListener("click", () => {
+    if (!pickerAllowsVotable()) return;
+    votableOn = !votableOn;
+    paintVotable();
   });
   $("live-add-q-image")?.addEventListener("change", () => syncBoardImageFields());
   $("live-add-q-rank-add")?.addEventListener("click", () => {
@@ -744,13 +1013,13 @@ function bindEditor() {
     const select = $("live-add-q-bank-scope-select");
     scopeDirty = select instanceof HTMLSelectElement && select.value !== initialScope;
   });
-  document.querySelectorAll('input[name="live-add-q-response"], #live-add-q-show-results, #live-add-q-points').forEach((input) => {
-    input.addEventListener("input", () => {
-      defaultsDirty = true;
-    });
-    input.addEventListener("change", () => {
-      defaultsDirty = true;
-    });
+  const form = $("live-add-question-form");
+  form?.addEventListener("input", () => {
+    formTouched = true;
+    clearFieldErrors();
+  });
+  form?.addEventListener("change", () => {
+    formTouched = true;
   });
   $("live-add-question-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -759,6 +1028,7 @@ function bindEditor() {
       err.hidden = true;
       err.textContent = "";
     }
+    if (validateForm()) return;
     const btn = $("live-add-q-submit");
     if (btn instanceof HTMLButtonElement) btn.disabled = true;
     try {
@@ -767,7 +1037,7 @@ function bindEditor() {
     } catch (error) {
       if (err instanceof HTMLElement) {
         err.hidden = false;
-        err.textContent = error instanceof Error ? error.message : String(error);
+        err.textContent = messageForFailedSave(error);
       }
     } finally {
       if (btn instanceof HTMLButtonElement) btn.disabled = false;
@@ -776,17 +1046,20 @@ function bindEditor() {
   dialog.addEventListener("click", (event) => {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
-    if (target.closest("[data-live-add-question-close]")) closeQuestionEditor();
+    if (target.closest("[data-live-add-question-close]")) requestClose();
     if (target.closest("[data-question-editor-prev]")) stepQuestion(-1);
     if (target.closest("[data-question-editor-next]")) stepQuestion(1);
   });
-  dialog.addEventListener("cancel", () => closeQuestionEditor());
+  dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    requestClose();
+  });
   $("live-add-q-remove")?.addEventListener("click", () => {
     removeCurrent().catch((error) => {
       const err = $("live-add-q-error");
       if (err instanceof HTMLElement) {
         err.hidden = false;
-        err.textContent = error instanceof Error ? error.message : String(error);
+        err.textContent = messageForFailedRemove(error);
       }
       if (dialog instanceof HTMLDialogElement && !dialog.open) dialog.showModal();
     });
