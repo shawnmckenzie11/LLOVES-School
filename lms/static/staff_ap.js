@@ -34,6 +34,7 @@ import {
   tallyHasResponses,
 } from "/static/mc_results_graph.js";
 import { configureQuestionEditor, openQuestionEditor, showTypeMenu } from "/static/question_editor.js";
+import { configureVotePicker } from "/static/vote_picker.js";
 import { bankLiveStart } from "/static/live_start.js";
 import { withoutRemovedCards } from "/static/deck_card_merge.js";
 import {
@@ -6769,6 +6770,10 @@ function paintLiveQuestionCards() {
             <input type="hidden" data-publish-live-mode="${liveItemId}" value="${escapeHtml(publishToken)}">
             ${groupPublishButtonHtml(liveItemId)}
           </div>`;
+      const startVoteButton =
+        liveVotablePill(item, card) && answered > 0 && liveItemId
+          ? `<button type="button" class="secondary live-q-btn" data-start-vote="${liveItemId}">Start a vote</button>`
+          : "";
       const pointsButton =
         (card.response_mode === "group_consensus" || groupChrome) &&
         !liveGroupMcKeepsResponsePoints(item, card, hasAnswerKey)
@@ -6827,7 +6832,7 @@ function paintLiveQuestionCards() {
             groupOptsHtml: groupOpts,
             publishHtml: publish,
             revealHtml,
-            pointsHtml: pointsButton,
+            pointsHtml: `${startVoteButton}${pointsButton}`,
             minimizeHtml,
             closeHtml,
             relocateHtml: relocateButton,
@@ -15785,6 +15790,18 @@ $("ap-media-caption")?.addEventListener("blur", () => {
  * The type menu comes first. A new question is written with 1 point and results shown.
  * Save to bank writes the course library, including when no pack is attached.
  */
+configureVotePicker({
+  classId: () => classId,
+  api,
+  escapeHtml,
+  onBuilt: (payload) => {
+    applyLiveMcImportPayload(payload);
+    paintLiveQuestionCards();
+    paintQuestionArtifact();
+    if (!payload?.live_metadata) scheduleQuietTeacherPoll();
+  },
+});
+
 configureQuestionEditor({
   classId: () => classId,
   submitAdd: async (body) => {

@@ -43,6 +43,17 @@ let initialAnswerWith = "text";
 let votableOn = false;
 /** Loaded votable value. An edit omits the key until the teacher changes it. */
 let initialVotable = false;
+/** Loaded vote / win bonuses. An edit omits the keys until they change. */
+let voteBonus = 0.25;
+let winBonus = 0.25;
+let initialVoteBonus = 0.25;
+let initialWinBonus = 0.25;
+let questionHasAnswers = false;
+
+const VOTE_BONUS_COPY =
+  "These add to participation. Every student who votes gets the voting bonus once. The student whose answer wins gets the winning bonus. If answers tie, each one counts as a win.";
+const COPY_NOTE =
+  "Students have already answered. Saving this change makes a copy, and those answers stay on the original.";
 
 /** Points every new question is written with (the Points field is gone). */
 const NEW_QUESTION_POINTS = 1;
@@ -253,15 +264,48 @@ function pickerAllowsVotable(kind = selectedPickerType()) {
 /**
  * Show the votable control, and paint Make it votable / Votable ✓.
  */
+function readBonusField(id, fallback = 0.25) {
+  const field = $(id);
+  if (!(field instanceof HTMLInputElement)) return fallback;
+  const value = Number(field.value);
+  if (!Number.isFinite(value)) return fallback;
+  return value;
+}
+
+function writeBonusFields() {
+  const vote = $("live-add-q-vote-bonus-vote");
+  const win = $("live-add-q-vote-bonus-win");
+  if (vote instanceof HTMLInputElement) vote.value = String(voteBonus);
+  if (win instanceof HTMLInputElement) win.value = String(winBonus);
+}
+
+function bonusesDirty() {
+  return voteBonus !== initialVoteBonus || winBonus !== initialWinBonus;
+}
+
+function paintCopyNote() {
+  const note = $("live-add-q-copy-note");
+  if (!(note instanceof HTMLElement)) return;
+  const dirty = votableOn !== initialVotable || bonusesDirty();
+  const show = mode === "edit" && questionHasAnswers && dirty;
+  note.hidden = !show;
+  if (show) note.textContent = COPY_NOTE;
+}
+
 function paintVotable() {
   const show = pickerAllowsVotable();
   const box = $("live-add-q-votable");
   const button = $("live-add-q-votable-btn");
+  const bonus = $("live-add-q-vote-bonus");
   if (box instanceof HTMLElement) box.hidden = !show;
-  if (!(button instanceof HTMLButtonElement)) return;
-  const on = show && votableOn;
-  button.setAttribute("aria-pressed", on ? "true" : "false");
-  button.textContent = on ? "Votable ✓" : "Make it votable";
+  if (button instanceof HTMLButtonElement) {
+    const on = show && votableOn;
+    button.setAttribute("aria-pressed", on ? "true" : "false");
+    button.textContent = on ? "Votable ✓" : "Make it votable";
+  }
+  if (bonus instanceof HTMLElement) bonus.hidden = !(show && votableOn);
+  writeBonusFields();
+  paintCopyNote();
 }
 
 function syncTypeFields() {
@@ -496,6 +540,15 @@ function fillQuestion(question) {
   }
   votableOn = Boolean(question.votable || payload.votable);
   initialVotable = votableOn;
+  const storedVote = question.vote_bonus ?? payload.vote_bonus;
+  const storedWin = question.win_bonus ?? payload.win_bonus;
+  voteBonus = storedVote == null || storedVote === "" ? 0.25 : Number(storedVote);
+  winBonus = storedWin == null || storedWin === "" ? 0.25 : Number(storedWin);
+  if (!Number.isFinite(voteBonus)) voteBonus = 0.25;
+  if (!Number.isFinite(winBonus)) winBonus = 0.25;
+  initialVoteBonus = voteBonus;
+  initialWinBonus = winBonus;
+  questionHasAnswers = Boolean(question.has_answers);
   const typeField = $("live-add-q-type");
   if (typeField instanceof HTMLInputElement) typeField.value = typeValue;
   const text = $("live-add-q-text");
@@ -603,6 +656,11 @@ function fillBlank(scope, type = "mc") {
   initialAnswerWith = "text";
   votableOn = false;
   initialVotable = false;
+  voteBonus = 0.25;
+  winBonus = 0.25;
+  initialVoteBonus = 0.25;
+  initialWinBonus = 0.25;
+  questionHasAnswers = false;
   const form = $("live-add-question-form");
   if (form instanceof HTMLFormElement) form.reset();
   rankKeyRows = [];
@@ -799,6 +857,10 @@ async function collectBody() {
     if (mode !== "edit" || votableOn !== initialVotable) {
       body.votable = votableOn;
     }
+    if (votableOn && (mode !== "edit" || votableOn !== initialVotable || bonusesDirty())) {
+      body.vote_bonus = voteBonus;
+      body.win_bonus = winBonus;
+    }
   }
   if (mode === "add") {
     body.live_points = NEW_QUESTION_POINTS;
@@ -942,6 +1004,20 @@ function bindEditor() {
     votableOn = !votableOn;
     paintVotable();
   });
+  const onBonus = (event) => {
+    const field = event.currentTarget;
+    if (!(field instanceof HTMLInputElement)) return;
+    let value = Number(field.value);
+    if (!Number.isFinite(value)) value = 0.25;
+    value = Math.min(1, Math.max(0, Math.round(value / 0.05) * 0.05));
+    value = Number(value.toFixed(2));
+    field.value = String(value);
+    if (field.id === "live-add-q-vote-bonus-win") winBonus = value;
+    else voteBonus = value;
+    paintCopyNote();
+  };
+  $("live-add-q-vote-bonus-vote")?.addEventListener("change", onBonus);
+  $("live-add-q-vote-bonus-win")?.addEventListener("change", onBonus);
   $("live-add-q-image")?.addEventListener("change", () => syncBoardImageFields());
   $("live-add-q-rank-add")?.addEventListener("click", () => {
     const hidden = document.querySelector("#live-add-q-rank-list .live-add-rank-row[hidden]");

@@ -1052,6 +1052,10 @@ def register_live(app, school, shared):
                         "answerWith",
                         "image_as_board_background",
                         "imageAsBoardBackground",
+                        "vote_bonus",
+                        "win_bonus",
+                        "voteBonus",
+                        "winBonus",
                     )
                     if key in body
                 },
@@ -1069,6 +1073,63 @@ def register_live(app, school, shared):
                 **school.playlist_staff_snapshot(int(class_id), module_key, slot_key),
             }
         )
+
+    @bp.route(
+        "/api/staff/class/<int:class_id>/live-items/<int:live_item_id>/vote-options",
+        methods=["GET"],
+    )
+    @staff_required
+    def staff_live_vote_options(class_id: int, live_item_id: int):
+        """List submitted Poll or Show Your Work answers for the vote picker."""
+        user = current_user()
+        assert user is not None
+        if not school.teacher_owns_class(int(user["id"]), class_id):
+            return jsonify({"ok": False, "error": "Forbidden"}), 403
+        try:
+            from vote_build import list_vote_options
+        except ImportError:
+            from lms.vote_build import list_vote_options
+        try:
+            listing = list_vote_options(school, int(class_id), int(live_item_id))
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify(listing)
+
+    @bp.route(
+        "/api/staff/class/<int:class_id>/live-items/<int:live_item_id>/make-vote-question",
+        methods=["POST"],
+    )
+    @staff_required
+    def staff_live_make_vote_question(class_id: int, live_item_id: int):
+        """Build an unpublished MC vote from the kept picker answers."""
+        user = current_user()
+        assert user is not None
+        if not school.teacher_owns_class(int(user["id"]), class_id):
+            return jsonify({"ok": False, "error": "Forbidden"}), 403
+        body = request.get_json(silent=True) or {}
+        kept = body.get("kept") if isinstance(body.get("kept"), list) else []
+        images = body.get("images") if isinstance(body.get("images"), dict) else {}
+        try:
+            from vote_build import build_vote_question
+        except ImportError:
+            from lms.vote_build import build_vote_question
+        try:
+            placement = build_vote_question(
+                school, int(class_id), int(live_item_id), kept, images
+            )
+        except KeyError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        item = placement.get("item") if isinstance(placement.get("item"), dict) else {}
+        module_key = str(placement.get("module") or item.get("module") or "").upper()
+        slot_key = str(placement.get("slot") or item.get("slot") or "").upper()
+        snapshot = {}
+        if module_key and slot_key:
+            snapshot = school.playlist_staff_snapshot(int(class_id), module_key, slot_key)
+        return jsonify({"ok": True, "placement": placement, **snapshot})
 
     @bp.route(
         "/api/staff/class/<int:class_id>/live-question-image",

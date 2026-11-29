@@ -1528,6 +1528,23 @@
       "staff_live_fix_report_latest"
     ],
     [
+      "/api/staff/class/<int:class_id>/live-items/<int:live_item_id>/make-vote-question",
+      [
+        "OPTIONS",
+        "POST"
+      ],
+      "staff_live_make_vote_question"
+    ],
+    [
+      "/api/staff/class/<int:class_id>/live-items/<int:live_item_id>/vote-options",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "staff_live_vote_options"
+    ],
+    [
       "/api/staff/class/<int:class_id>/live-lessons/<module>/<slot>/add-question",
       [
         "OPTIONS",
