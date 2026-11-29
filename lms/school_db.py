@@ -43734,28 +43734,42 @@ class SchoolDB(LovesDB):
             student_ids: Removed ``students.id`` values.
 
         Returns:
-            Rows deleted.
+            Snapshot rows deleted.
+
+        The snapshot delete and the skip delete commit together. The
+        connection autocommits, so ``commit()`` would not hold them in
+        one transaction. A failure rolls both back.
         """
         ids = sorted({int(x) for x in student_ids})
         if not ids:
             return 0
         placeholders = ",".join("?" * len(ids))
+        params = (int(class_id), *ids)
         with self._lock:
-            cur = self.conn.execute(
-                f"""
-                DELETE FROM live_result_snapshots
-                WHERE class_id = ? AND student_id IN ({placeholders})
-                """,
-                (int(class_id), *ids),
-            )
-            self.conn.execute(
-                f"""
-                DELETE FROM live_question_skips
-                WHERE class_id = ? AND student_id IN ({placeholders})
-                """,
-                (int(class_id), *ids),
-            )
-            self.conn.commit()
+            own = not self.conn.in_transaction
+            if own:
+                self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    f"""
+                    DELETE FROM live_result_snapshots
+                    WHERE class_id = ? AND student_id IN ({placeholders})
+                    """,
+                    params,
+                )
+                self.conn.execute(
+                    f"""
+                    DELETE FROM live_question_skips
+                    WHERE class_id = ? AND student_id IN ({placeholders})
+                    """,
+                    params,
+                )
+            except BaseException:
+                if own and self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+            if own:
+                self.conn.execute("COMMIT")
         return int(cur.rowcount or 0)
 
     # MCK-116 S1: Celebrations avatar rewards ------------------------------
@@ -51628,133 +51642,142 @@ class SchoolDB(LovesDB):
         except Exception:  # noqa: BLE001 — roster moods are best-effort
             pass
         with self._lock:
-            if session_ids:
-                placeholders = ",".join("?" * len(session_ids))
-                prompt_rows = self.conn.execute(
-                    f"""
-                    SELECT id FROM live_session_prompts
-                    WHERE live_session_id IN ({placeholders})
-                    """,
-                    session_ids,
-                ).fetchall()
-                prompt_ids = [int(row["id"]) for row in prompt_rows]
-                if prompt_ids:
-                    prompt_ph = ",".join("?" * len(prompt_ids))
-                    self.conn.execute(
+            own = not self.conn.in_transaction
+            if own:
+                self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if session_ids:
+                    placeholders = ",".join("?" * len(session_ids))
+                    prompt_rows = self.conn.execute(
                         f"""
-                        DELETE FROM live_session_responses
-                        WHERE prompt_id IN ({prompt_ph})
+                        SELECT id FROM live_session_prompts
+                        WHERE live_session_id IN ({placeholders})
                         """,
-                        prompt_ids,
-                    )
-                self.conn.execute(
-                    f"""
-                    DELETE FROM live_session_prompts
-                    WHERE live_session_id IN ({placeholders})
-                    """,
-                    session_ids,
-                )
-                run_keys = self._run_keys_for_sessions_unlocked(session_ids)
-                skip_keys = list(run_keys)
-                id_marks = ",".join("?" * len(session_ids))
-                for row in self.conn.execute(
-                    f"""
-                    SELECT id, class_id, run_key, started_at
-                    FROM live_class_sessions
-                    WHERE id IN ({id_marks})
-                    """,
-                    [int(sid) for sid in session_ids],
-                ):
-                    fallback = self._session_run_key(dict(row))
-                    if fallback and fallback not in skip_keys:
-                        skip_keys.append(fallback)
-                self._delete_question_skips_unlocked(int(class_id), skip_keys)
-                self._delete_board_assignments_unlocked(session_ids, run_keys)
-                if purge_kept:
-                    # Quit drops notes and engagement. A reused session id
-                    # must not inherit them. This overrides keep-on-Quit.
-                    self._delete_observation_history_unlocked(
-                        int(class_id), session_ids, run_keys
-                    )
-                    self._delete_engagement_rows(
                         session_ids,
-                        run_keys,
-                        class_id=int(class_id),
-                        require_session=True,
-                    )
-                    self._delete_quit_owned_rows_unlocked(
-                        int(class_id), session_ids, run_keys
-                    )
-                else:
-                    # Next Start after End still keeps notes from that run.
-                    self._keep_observation_history_unlocked(session_ids)
-                obs_rows = self.conn.execute(
-                    f"""
-                    SELECT id FROM observations
-                    WHERE live_session_id IN ({placeholders})
-                    """,
-                    session_ids,
-                ).fetchall()
-                obs_ids = [int(row["id"]) for row in obs_rows]
-                if obs_ids:
-                    obs_ph = ",".join("?" * len(obs_ids))
+                    ).fetchall()
+                    prompt_ids = [int(row["id"]) for row in prompt_rows]
+                    if prompt_ids:
+                        prompt_ph = ",".join("?" * len(prompt_ids))
+                        self.conn.execute(
+                            f"""
+                            DELETE FROM live_session_responses
+                            WHERE prompt_id IN ({prompt_ph})
+                            """,
+                            prompt_ids,
+                        )
                     self.conn.execute(
                         f"""
-                        DELETE FROM observation_subjects
-                        WHERE observation_id IN ({obs_ph})
+                        DELETE FROM live_session_prompts
+                        WHERE live_session_id IN ({placeholders})
                         """,
-                        obs_ids,
+                        session_ids,
+                    )
+                    run_keys = self._run_keys_for_sessions_unlocked(session_ids)
+                    skip_keys = list(run_keys)
+                    id_marks = ",".join("?" * len(session_ids))
+                    for row in self.conn.execute(
+                        f"""
+                        SELECT id, class_id, run_key, started_at
+                        FROM live_class_sessions
+                        WHERE id IN ({id_marks})
+                        """,
+                        [int(sid) for sid in session_ids],
+                    ):
+                        fallback = self._session_run_key(dict(row))
+                        if fallback and fallback not in skip_keys:
+                            skip_keys.append(fallback)
+                    self._delete_question_skips_unlocked(int(class_id), skip_keys)
+                    self._delete_board_assignments_unlocked(session_ids, run_keys)
+                    if purge_kept:
+                        # Quit drops notes and engagement. A reused session id
+                        # must not inherit them. This overrides keep-on-Quit.
+                        self._delete_observation_history_unlocked(
+                            int(class_id), session_ids, run_keys
+                        )
+                        self._delete_engagement_rows(
+                            session_ids,
+                            run_keys,
+                            class_id=int(class_id),
+                            require_session=True,
+                        )
+                        self._delete_quit_owned_rows_unlocked(
+                            int(class_id), session_ids, run_keys
+                        )
+                    else:
+                        # Next Start after End still keeps notes from that run.
+                        self._keep_observation_history_unlocked(session_ids)
+                    obs_rows = self.conn.execute(
+                        f"""
+                        SELECT id FROM observations
+                        WHERE live_session_id IN ({placeholders})
+                        """,
+                        session_ids,
+                    ).fetchall()
+                    obs_ids = [int(row["id"]) for row in obs_rows]
+                    if obs_ids:
+                        obs_ph = ",".join("?" * len(obs_ids))
+                        self.conn.execute(
+                            f"""
+                            DELETE FROM observation_subjects
+                            WHERE observation_id IN ({obs_ph})
+                            """,
+                            obs_ids,
+                        )
+                        self.conn.execute(
+                            f"""
+                            DELETE FROM observation_processes
+                            WHERE observation_id IN ({obs_ph})
+                            """,
+                            obs_ids,
+                        )
+                    self.conn.execute(
+                        f"""
+                        DELETE FROM observations
+                        WHERE live_session_id IN ({placeholders})
+                        """,
+                        session_ids,
                     )
                     self.conn.execute(
                         f"""
-                        DELETE FROM observation_processes
-                        WHERE observation_id IN ({obs_ph})
+                        DELETE FROM live_session_attendees
+                        WHERE live_session_id IN ({placeholders})
                         """,
-                        obs_ids,
+                        session_ids,
+                    )
+                self._remember_seq_floors_unlocked(int(class_id))
+                if purge_kept and session_ids:
+                    # Names and student ids sit in Postgres presence. Delete
+                    # them before the session row so a failed delete can be
+                    # retried while the session is still the live run.
+                    self._delete_presence_sessions(session_ids)
+                if session_ids:
+                    # Quit deletes the session row. Flags must go with it so a
+                    # reused id cannot inherit another class's notes.
+                    try:
+                        from live_fix import delete_session_rows
+                    except ImportError:
+                        from lms.live_fix import delete_session_rows
+                    delete_session_rows(self, session_ids)
+                    # Only the ids passed in are deleted. Start does not call
+                    # this. Quit passes the active session of this class.
+                    self.conn.execute(
+                        f"DELETE FROM live_class_sessions WHERE class_id = ? "
+                        f"AND id IN ({','.join('?' * len(session_ids))})",
+                        (int(class_id), *session_ids),
                     )
                 self.conn.execute(
-                    f"""
-                    DELETE FROM observations
-                    WHERE live_session_id IN ({placeholders})
+                    """
+                    DELETE FROM live_class_feedback
+                    WHERE class_id = ? AND submitted_at IS NULL
                     """,
-                    session_ids,
+                    (int(class_id),),
                 )
-                self.conn.execute(
-                    f"""
-                    DELETE FROM live_session_attendees
-                    WHERE live_session_id IN ({placeholders})
-                    """,
-                    session_ids,
-                )
-            self._remember_seq_floors_unlocked(int(class_id))
-            if purge_kept and session_ids:
-                # Names and student ids sit in Postgres presence. Delete
-                # them before the session row so a failed delete can be
-                # retried while the session is still the live run.
-                self._delete_presence_sessions(session_ids)
-            if session_ids:
-                # Quit deletes the session row. Flags must go with it so a
-                # reused id cannot inherit another class's notes.
-                try:
-                    from live_fix import delete_session_rows
-                except ImportError:
-                    from lms.live_fix import delete_session_rows
-                delete_session_rows(self, session_ids)
-                # Only the ids passed in are deleted. Start does not call
-                # this. Quit passes the active session of this class.
-                self.conn.execute(
-                    f"DELETE FROM live_class_sessions WHERE class_id = ? "
-                    f"AND id IN ({','.join('?' * len(session_ids))})",
-                    (int(class_id), *session_ids),
-                )
-            self.conn.execute(
-                """
-                DELETE FROM live_class_feedback
-                WHERE class_id = ? AND submitted_at IS NULL
-                """,
-                (int(class_id),),
-            )
-            self.conn.commit()
+            except BaseException:
+                if own and self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+            if own:
+                self.conn.execute("COMMIT")
         return {
             "ok": True,
             "class_id": int(class_id),

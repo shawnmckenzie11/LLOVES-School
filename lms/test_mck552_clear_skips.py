@@ -10,6 +10,7 @@ is not a delete key.
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -158,6 +159,58 @@ class ClearQuestionSkipTests(unittest.TestCase):
             ),
         )
         self.school.conn.commit()
+
+
+    def _snapshot(self, class_id: int, student_id: int, question_key: str) -> None:
+        """Store one end-of-class snapshot row. No session code is written.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            student_id: Fake roster id.
+            question_key: Question key for this row.
+        """
+        self.school.conn.execute(
+            """
+            INSERT INTO live_result_snapshots (
+                live_session_id, class_id, source, question_key,
+                student_id, answer_json, snapshot_at
+            ) VALUES (1, ?, 'prompt', ?, ?, '{}', '2026-11-01T00:00:00')
+            """,
+            (int(class_id), question_key, int(student_id)),
+        )
+        self.school.conn.commit()
+
+    def _snap_count(self, class_id: int, student_id: int) -> int:
+        """Snapshot rows for one class and roster id.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            student_id: Fake roster id.
+        """
+        row = self.school.conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM live_result_snapshots
+            WHERE class_id = ? AND student_id = ?
+            """,
+            (int(class_id), int(student_id)),
+        ).fetchone()
+        return int(row["n"] or 0)
+
+    def _student_skip_count(self, class_id: int, student_id: int) -> int:
+        """Skip rows for one class and roster id.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            student_id: Fake roster id.
+        """
+        row = self.school.conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM live_question_skips
+            WHERE class_id = ? AND student_id = ?
+            """,
+            (int(class_id), int(student_id)),
+        ).fetchone()
+        return int(row["n"] or 0)
 
     def _count(self, class_id: int, run_key: str) -> int:
         """Skip rows for one class and run.
@@ -440,6 +493,43 @@ class ClearQuestionSkipTests(unittest.TestCase):
         restore_lesson_slides_session(self.school, restored, apply=True)
         self.assertEqual(self._count(self.class_id, restored_key), 1)
         self.assertEqual(self._count(self.other_class_id, "other-run"), 1)
+
+    def test_roster_delete_rolls_back_when_the_skip_delete_fails(self) -> None:
+        """A failed skip delete restores the snapshot rows too."""
+        for n in range(4):
+            self._snapshot(self.class_id, 501, f"q{n}")
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=1,
+            run_key="run-a",
+            student_id=501,
+            question_key="skip-a",
+        )
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=1,
+            run_key="run-a",
+            student_id=501,
+            question_key="skip-b",
+        )
+        self._snapshot(self.class_id, 502, "kept")
+        self.school.conn.execute(
+            """
+            CREATE TRIGGER fail_skip_delete
+            BEFORE DELETE ON live_question_skips
+            BEGIN
+                SELECT RAISE(ABORT, 'skip delete failed');
+            END
+            """
+        )
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.school.delete_student_live_result_snapshots(self.class_id, [501])
+        finally:
+            self.school.conn.execute("DROP TRIGGER IF EXISTS fail_skip_delete")
+        self.assertEqual(self._snap_count(self.class_id, 501), 4)
+        self.assertEqual(self._student_skip_count(self.class_id, 501), 2)
+        self.assertEqual(self._snap_count(self.class_id, 502), 1)
 
     def test_class_delete_and_roster_delete_leave_other_rows(self) -> None:
         """Deleting a class, or one roster id, does not take the other class."""
