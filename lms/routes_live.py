@@ -6553,6 +6553,118 @@ def register_live(app, school, shared):
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    def _explore_owner(class_id: int):
+        """Staff who own the class (or IT in its tenant), else a refusal response."""
+        denied = _require_class_staff(class_id)
+        if denied:
+            return None, denied
+        user = current_user()
+        if user is None or not school.teacher_owns_class(int(user["id"]), class_id):
+            return None, (jsonify({"ok": False, "error": "Forbidden."}), 403)
+        return user, None
+
+    def _explore_reply(payload: dict):
+        response = jsonify(payload)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @bp.route("/api/classes/<int:class_id>/lesson-slides/explore")
+    @login_required
+    def api_lesson_slides_explore(class_id: int):
+        """MCK-548: student-by-question grid of one run, with teacher changes applied."""
+        from lesson_slides_explore import ExploreError, explore_payload, missed_summary
+
+        _user, denied = _explore_owner(class_id)
+        if denied:
+            return denied
+        run_key = str(request.args.get("run_key") or "").strip()
+        if not run_key:
+            return jsonify({"ok": False, "error": "Missing class."}), 400
+        try:
+            payload = explore_payload(school, class_id, run_key)
+            payload["missed"] = missed_summary(school, class_id, run_key)
+        except ExploreError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), exc.status
+        return _explore_reply(payload)
+
+    @bp.route(
+        "/api/classes/<int:class_id>/lesson-slides/explore/cell",
+        methods=["POST", "DELETE"],
+    )
+    @login_required
+    def api_lesson_slides_explore_cell(class_id: int):
+        """MCK-548: set one cell's change (POST) or undo it (DELETE removes the row).
+
+        Body: ``{run_key, question_key, student_id, participated, correct}``.
+        Never writes ``participation_answers``.
+        """
+        from lesson_slides_explore import ExploreError, clear_cell_change, set_cell_change
+
+        user, denied = _explore_owner(class_id)
+        if denied:
+            return denied
+        body = request.get_json(silent=True) or {}
+        run_key = str(body.get("run_key") or "").strip()
+        question_key = str(body.get("question_key") or "").strip()
+        try:
+            student_id = int(body.get("student_id"))
+        except (TypeError, ValueError):
+            student_id = 0
+        if not run_key or not question_key or student_id <= 0:
+            return jsonify({"ok": False, "error": "Missing cell."}), 400
+        try:
+            if request.method == "DELETE":
+                payload = clear_cell_change(school, class_id, run_key, question_key, student_id)
+            else:
+                payload = set_cell_change(
+                    school,
+                    class_id,
+                    run_key,
+                    question_key,
+                    student_id,
+                    participated=body.get("participated"),
+                    correct=body.get("correct"),
+                    changed_by=int(user["id"]),
+                )
+        except ExploreError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), exc.status
+        return _explore_reply(payload)
+
+    @bp.route(
+        "/api/classes/<int:class_id>/lesson-slides/explore/full-participation",
+        methods=["POST"],
+    )
+    @login_required
+    def api_lesson_slides_explore_full_participation(class_id: int):
+        """MCK-548: Give full participation. One change per missed counted question."""
+        from lesson_slides_explore import ExploreError, give_full_participation
+
+        user, denied = _explore_owner(class_id)
+        if denied:
+            return denied
+        body = request.get_json(silent=True) or {}
+        run_key = str(body.get("run_key") or "").strip()
+        if not run_key:
+            return jsonify({"ok": False, "error": "Missing class."}), 400
+        raw_ids = body.get("student_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return jsonify({"ok": False, "error": "Select at least one student."}), 400
+        try:
+            student_ids = [int(x) for x in raw_ids]
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "Select at least one student."}), 400
+        try:
+            payload = give_full_participation(
+                school,
+                class_id,
+                run_key,
+                changed_by=int(user["id"]),
+                student_ids=student_ids,
+            )
+        except ExploreError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), exc.status
+        return _explore_reply(payload)
+
     @bp.route(
         "/api/classes/<int:class_id>/lesson-slides/catchup-access",
         methods=["POST"],

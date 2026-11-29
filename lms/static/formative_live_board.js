@@ -346,6 +346,21 @@ export function tileBitmapSize(width = 320) {
 }
 
 /**
+ * Paint one stored board view (``canvas_view``) onto a canvas.
+ *
+ * Used by the shared step-through review panel (MCK-548/549), which shows
+ * one student's Show Your Work board without mounting the live gallery.
+ *
+ * @param {HTMLCanvasElement} canvas
+ * @param {any} view ``{strokes, texts, equations}`` from a stored copy.
+ * @param {HTMLImageElement | null} [background]
+ */
+export function paintBoardView(canvas, view, background = null) {
+  const bag = foldGalleryInk(null, { snapshot: true, canvas_view: view || {} }, STUDENT_INK);
+  paintTile(canvas, bag.strokes, bag.texts, STUDENT_INK, background, bag.equations);
+}
+
+/**
  * Fold one gallery delta into a tile's ink bag.
  *
  * A snapshot replaces the bag, including an empty fresh board.

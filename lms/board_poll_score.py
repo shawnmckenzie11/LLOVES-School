@@ -1194,6 +1194,14 @@ def wipe_removed_question(school: Any, class_id: int, item_id: str) -> None:
                     """,
                     (int(class_id), *keys),
                 )
+                # MCK-548: teacher Explore changes on this question go with it.
+                school.conn.execute(
+                    f"""
+                    DELETE FROM participation_cell_changes
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
                 school.conn.execute(
                     f"""
                     DELETE FROM group_engagement

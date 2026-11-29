@@ -163,7 +163,12 @@ class LessonSlidesRunsTests(RealVsTestFlowTests):
         self.assertIn("runs_only=1", js)
         self.assertIn("No classes yet. Run a class and it shows up here.", js)
         self.assertIn("One row for each class you ran.", html)
-        self.assertNotIn("Open Explore", html)
+        # MCK-548 added the Explore button, so Wonder's second sentence is on.
+        self.assertIn(
+            "One row for each class you ran. Open Explore to see every student's answers.",
+            html,
+        )
+        self.assertIn('"Explore"', js)
         self.assertNotIn("CU", js.replace("CUR", ""))
         # Two-tier header: top row, then the sub-columns under Questions and Catch-up.
         for headers in (

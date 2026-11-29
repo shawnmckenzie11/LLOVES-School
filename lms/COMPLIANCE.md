@@ -23,6 +23,7 @@ Ontario curriculum libraries (IMSCC templates) are still **shared by course code
 | At rest | Fly volume `lloves_data` is encrypted by default (sqlite is not SQLCipher) |
 | Secrets | OAuth/email keys are env/Fly secrets; not referenced from `lms/static/` |
 | Headers | `X-Content-Type-Options`, `X-Frame-Options`, CSP, HSTS in production |
+| Teacher score changes (MCK-548) | `participation_cell_changes`: one row per (class, run, question, student) with participated/correct, `changed_by` staff id and `changed_at`. Only the teacher who owns the class, or IT in the same school, can read or change them. Never edits the student's stored answer. Deleted with the run (discard), the Lesson Slides entry, a test class, or the class. Score is teacher-only and is not sent to the student weekly view |
 | Audit | `access_audit_log` for login, student-record views, staff admin, offering assign, student join; IT **Audit** tab + `/it/audit.csv` |
 
 ## Student-portal MFA policy (minors)

@@ -49,6 +49,38 @@ class Mck208DashboardTest(Base):
         self.token = self.school.list_catchup_links(self.class_id)[0]["token"]
         self.school.set_student_pin(self.class_id, self.students[0], "4321")
 
+    def test_live_poll_skips_the_dashboard_build(self) -> None:
+        """MCK-548: the 5 s poll gets only the live handover."""
+        from pathlib import Path
+        from unittest import mock
+
+        import lesson_slides_explore
+
+        client = self.app.test_client()
+        _pin_sign_in(client, self, play=False)
+        with mock.patch.object(
+            self.school, "student_dashboard_payload", wraps=self.school.student_dashboard_payload
+        ) as payload, mock.patch.object(
+            self.school,
+            "participation_module_change_delta",
+            wraps=self.school.participation_module_change_delta,
+        ) as delta, mock.patch.object(
+            lesson_slides_explore, "read_run_cells", wraps=lesson_slides_explore.read_run_cells
+        ) as cells:
+            body = client.get("/api/student/dashboard?live=1").get_json()
+            self.assertTrue(body["ok"])
+            self.assertIn("live", body)
+            self.assertNotIn("dashboard", body)
+            payload.assert_not_called()
+            delta.assert_not_called()
+            cells.assert_not_called()
+            full = client.get("/api/student/dashboard").get_json()
+            self.assertIn("this_module", full["dashboard"])
+            payload.assert_called_once()
+            delta.assert_called_once()
+        js = (Path(__file__).resolve().parent / "static" / "student-dashboard.js").read_text()
+        self.assertIn('fetch("/api/student/dashboard?live=1"', js)
+
     def test_pin_sign_in_lands_on_dashboard(self) -> None:
         client = self.app.test_client()
         _pin_sign_in(client, self, play=False)
