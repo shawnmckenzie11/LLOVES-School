@@ -4224,8 +4224,13 @@ def prepare_mck547(path: Path) -> int:
                  "https://example.invalid/deck" if n != 5 else "", json.dumps(questions), ended),
             )
             if mode != "none":
+                # M1 C1 is closed early: deadline still ahead, so the
+                # label is plain "Closed". Other closed rows are past
+                # their deadline and show "Closed · <date>".
                 until = (
-                    "2026-12-20T18:00:00-05:00" if mode == "open" else f"2026-10-{day + 7:02d}T18:00:00-04:00"
+                    "2026-12-20T18:00:00-05:00"
+                    if mode == "open" or n == 1
+                    else f"2026-10-{day + 7:02d}T18:00:00-04:00"
                 )
                 con.execute(
                     "INSERT INTO catchup_links (token, class_id, run_key, live_module, "

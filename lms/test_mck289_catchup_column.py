@@ -67,6 +67,31 @@ class CatchupWindowTests(unittest.TestCase):
         link = {"is_open": 0, "open_until": later.isoformat(), "class_id": 1, "run_key": "x"}
         self.assertFalse(link_still_open(object(), link, now=datetime(2026, 10, 19, tzinfo=TORONTO)))
 
+    def test_closed_before_deadline_has_no_date(self) -> None:
+        """A hand close while the window is still open reads just Closed."""
+        later = datetime(2026, 12, 1, 12, 0, tzinfo=TORONTO)
+        link = {"is_open": 0, "open_until": later.isoformat(), "class_id": 1, "run_key": "x"}
+        view = catchup_access_view(object(), link, now=datetime(2026, 10, 19, tzinfo=TORONTO))
+        self.assertEqual(view["catchup_access"], "closed")
+        self.assertEqual(view["catchup_label"], "Closed")
+        self.assertTrue(view["catchup_can_toggle"])
+
+    def test_closed_after_deadline_keeps_the_date(self) -> None:
+        """Once the deadline has passed, Closed still shows that date."""
+        close = datetime(2026, 10, 26, 18, 0, tzinfo=TORONTO)
+        link = {
+            "is_open": 0,
+            "open_until": close.isoformat(),
+            "class_id": 1,
+            "run_key": "x",
+        }
+        view = catchup_access_view(
+            object(), link, now=close + timedelta(seconds=1)
+        )
+        self.assertEqual(view["catchup_access"], "closed")
+        self.assertEqual(view["catchup_label"], "Closed · Oct 26")
+        self.assertTrue(view["catchup_can_toggle"])
+
     def test_day_count_rejects_out_of_range(self) -> None:
         """The setting accepts whole days from 1 through 90."""
         self.assertEqual(parse_auto_close_days(7), 7)
@@ -179,7 +204,7 @@ class LessonSlidesCatchupTests(Base):
         body = closed.get_json()
         self.assertEqual(set(body), {"ok", "catchup_access", "catchup_label", "catchup_can_toggle"})
         self.assertEqual(body["catchup_access"], "closed")
-        self.assertTrue(str(body["catchup_label"]).startswith("Closed · "))
+        self.assertEqual(body["catchup_label"], "Closed")
         self.assertEqual(self._answer_count(), before)
         opened = self._post_access(self.client, module="M1", slot="C1", open_flag=True)
         self.assertEqual(opened.status_code, 200)

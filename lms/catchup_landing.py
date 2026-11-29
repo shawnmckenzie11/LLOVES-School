@@ -272,6 +272,41 @@ def link_still_open(
     return current <= close
 
 
+def catchup_deadline_passed(
+    school: Any, link: dict[str, Any], *, now: datetime | None = None
+) -> bool:
+    """True when the stored or legacy deadline is already past.
+
+    Uses the same Toronto clock as ``link_still_open``. A missing or
+    unreadable deadline is treated as not yet passed, matching that helper.
+
+    Args:
+        school: ``SchoolDB`` instance. Used only for the legacy fallback.
+        link: Catch-up row.
+        now: Clock override for tests. Naive values are Toronto.
+    """
+    current = now or datetime.now(tz=TORONTO)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=TORONTO)
+    else:
+        current = current.astimezone(TORONTO)
+    stored = str(link.get("open_until") or "").strip()
+    if stored:
+        close = parse_class_instant(stored)
+        if close is None:
+            return False
+        return current > close
+    ended = school.ended_at_for_participation_run(
+        int(link["class_id"]), str(link.get("run_key") or "")
+    )
+    if not ended:
+        return False
+    close = parse_class_instant(close_instant_iso(ended, catchup_open_days()))
+    if close is None:
+        return False
+    return current > close
+
+
 def catchup_access_view(
     school: Any, link: dict[str, Any] | None, *, now: datetime | None = None
 ) -> dict[str, Any]:
@@ -306,12 +341,16 @@ def catchup_access_view(
             "catchup_label": f"Open · closes {day}" if day else "Open",
             "catchup_can_toggle": True,
         }
-    # catchup_links has no closed_at. A manual Close only sets is_open=0
-    # and touches updated_at, which is also written on reopen and other
-    # updates, so the label uses the stored deadline.
+    # No closed_at: a close before the deadline shows plain "Closed",
+    # because the stored deadline would be misleading. After the
+    # deadline, show "Closed · <date>".
+    if day and catchup_deadline_passed(school, link, now=now):
+        label = f"Closed · {day}"
+    else:
+        label = "Closed"
     return {
         "catchup_access": "closed",
-        "catchup_label": f"Closed · {day}" if day else "Closed",
+        "catchup_label": label,
         "catchup_can_toggle": True,
     }
 
