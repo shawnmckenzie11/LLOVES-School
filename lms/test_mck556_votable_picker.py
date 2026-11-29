@@ -465,7 +465,7 @@ class VotePickerTests(unittest.TestCase):
     def _bonus_rows(self, source: str | None = None) -> list[dict]:
         """Participation bonus rows for this class, no names."""
         sql = """
-            SELECT question_key, student_id, source, answer_json, run_key
+            SELECT question_key, student_id, source, answer_json, run_key, live_module
             FROM participation_answers
             WHERE class_id = ? AND source IN ('vote_bonus', 'win_bonus')
         """
@@ -739,7 +739,65 @@ class VotePickerTests(unittest.TestCase):
                 any((q.get("content") or {}).get("vote_source") for q in questions)
             )
 
+    def test_end_class_counts_bonuses_on_the_vote_module_not_the_current_one(self) -> None:
+        """Vote in M6, then switch to M7: End still counts the bonuses in M6."""
+        from vote_build import vote_bonus_adjustment
 
+        self._use_real_session()
+        self.client.post(
+            f"/api/live-sessions/{self.session_id}/teacher-state",
+            json={"live_module": "M6", "live_slot": "C2", "stage": "round"},
+        )
+        added = self.client.post(
+            f"/api/staff/class/{self.class_id}/live-lessons/M6/C2/add-question",
+            json={
+                "type": "poll",
+                "text": "Favourite colour?",
+                "answer_with": "text",
+                "votable": True,
+                "vote_bonus": 0.25,
+                "win_bonus": 0.5,
+            },
+        )
+        self.assertLess(added.status_code, 400, added.get_data(as_text=True))
+        source_prompt, source_live_id = self._publish("Favourite colour?")
+        self.school.submit_live_prompt_response(source_prompt, self.ids[0], {"text": "blue"})
+        self.school.submit_live_prompt_response(source_prompt, self.ids[1], {"text": "red"})
+        listing = self._options(source_live_id).get_json()
+        options = listing["options"]
+        kept = [row["id"] for row in options]
+        built = self._build(source_live_id, kept)
+        self.assertEqual(built.status_code, 200, built.get_data(as_text=True))
+        placement = built.get_json()["placement"]
+        self.assertEqual(str(placement.get("module") or "").upper(), "M6")
+        vote_prompt, vote_live_id = self._publish(placement["item"]["text"])
+        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(options)}
+        self.school.submit_live_prompt_response(
+            vote_prompt, self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            vote_prompt, self.ids[1], {"choice": letters["blue"]}
+        )
+        self.client.post(
+            f"/api/live-sessions/{self.session_id}/teacher-state",
+            json={"live_module": "M7", "live_slot": "C2", "stage": "round"},
+        )
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        rows = self._bonus_rows()
+        self.assertGreater(len(rows), 0)
+        self.assertEqual({str(row["live_module"] or "").upper() for row in rows}, {"M6"})
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M6", self.ids[0]), 0.75)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M6", self.ids[1]), 0.25)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M7", self.ids[0]), 0.0)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M7", self.ids[1]), 0.0)
+        self.assertEqual(
+            self.school.participation_student_module_answered(self.class_id, "M6", self.ids[0]),
+            self.school.participation_student_module_answered(self.class_id, "M6", self.ids[2]) + 0.75,
+        )
+        self.assertEqual(
+            self.school.participation_student_module_answered(self.class_id, "M7", self.ids[0]),
+            self.school.participation_student_module_answered(self.class_id, "M7", self.ids[2]),
+        )
 
 
 if __name__ == "__main__":

@@ -747,8 +747,10 @@ def _option_authors(sources: list[Any], letter: str) -> list[int]:
     return out
 
 
-def _session_run_and_module(school: Any, session_id: int) -> tuple[int, str, str]:
-    """Class id, run key, and live module for one session."""
+def _session_run_and_module(
+    school: Any, session_id: int, item: dict[str, Any]
+) -> tuple[int, str, str]:
+    """Class id, run key, and the vote placement's own module."""
     session = school.get_live_session(int(session_id))
     if session is None:
         raise KeyError(f"live session {session_id}")
@@ -756,11 +758,9 @@ def _session_run_and_module(school: Any, session_id: int) -> tuple[int, str, str
     run_key = str(session.get("run_key") or "").strip()
     if not run_key:
         run_key = f"session:{int(session_id)}:{session.get('started_at') or ''}"
-    teacher = {}
-    payload_fn = getattr(school, "live_session_teacher_state_payload", None)
-    if callable(payload_fn):
-        teacher = payload_fn(int(session_id)) or {}
-    module = str((teacher or {}).get("live_module") or "").strip().upper()
+    module = str(
+        _placement_coords(school, class_id, item).get("module") or ""
+    ).strip().upper()
     return class_id, run_key, module
 
 
@@ -787,7 +787,7 @@ def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> No
     if not base_key:
         return
     bonuses = stored_bonuses(payload)
-    class_id, run_key, module = _session_run_and_module(school, int(session_id))
+    class_id, run_key, module = _session_run_and_module(school, int(session_id), item)
     vote_key = bonus_question_key(base_key, VOTE_BONUS_SOURCE)
     win_key = bonus_question_key(base_key, WIN_BONUS_SOURCE)
     sources = list(payload.get("vote_option_sources") or [])
