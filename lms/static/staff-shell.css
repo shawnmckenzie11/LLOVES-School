@@ -2361,7 +2361,7 @@ body.staff-shell .lesson-slides-table-card .table-wrap {
 }
 body.staff-shell table.ls-run-table {
   width: 100%;
-  min-width: 34rem;
+  min-width: 56rem;
   border-collapse: collapse;
 }
 body.staff-shell dialog.ls-board-dialog {
@@ -2385,7 +2385,7 @@ body.staff-shell .qboard-waits {
 }
 body.staff-shell table.ls-run-table th,
 body.staff-shell table.ls-run-table td {
-  padding: 0.45rem 0.55rem;
+  padding: 0.4rem 0.4rem;
   vertical-align: top;
   border-bottom: 1px solid var(--border, #d8dde6);
 }
@@ -2405,22 +2405,37 @@ body.staff-shell .ls-catchup-cell {
 body.staff-shell .ls-catchup-label {
   margin-right: 0.45rem;
 }
-body.staff-shell .ls-filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  align-items: center;
-  margin: 0.75rem 0 1rem;
+body.staff-shell table.ls-run-table {
+  font-size: 0.88rem;
 }
-body.staff-shell .ls-filter.on {
-  font-weight: 600;
+body.staff-shell table.ls-run-table th {
+  text-align: left;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
 }
-body.staff-shell .ls-summary-strip {
-  margin: 0.35rem 0 0.65rem;
+body.staff-shell table.ls-run-table td:nth-child(2),
+body.staff-shell table.ls-run-table .ls-catchup-cell {
+  white-space: nowrap;
 }
-body.staff-shell table.ls-questions-sheet {
-  width: 100%;
-  font-size: 0.92rem;
+body.staff-shell table.ls-run-table .btn,
+body.staff-shell table.ls-run-table button.secondary {
+  padding: 0.25rem 0.6rem;
+  font-size: 0.85rem;
+}
+body.staff-shell table.ls-run-table th.ls-group-head {
+  text-align: center;
+  border-bottom: 1px solid var(--border, #d8dde6);
+}
+body.staff-shell table.ls-run-table td.ls-num {
+  text-align: center;
+}
+body.staff-shell table.ls-run-table td.ls-zero {
+  color: var(--muted, #6b7280);
+}
+body.staff-shell table.ls-run-table td.ls-syw {
+  font-weight: 700;
+  color: var(--accent, #0f766e);
 }
 body.staff-shell table.ls-live-lessons {
   width: 100%;

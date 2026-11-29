@@ -53,12 +53,12 @@ class CatchupWindowTests(unittest.TestCase):
         )
         open_view = catchup_access_view(school, link, now=close)
         self.assertEqual(open_view["catchup_access"], "open")
-        self.assertEqual(open_view["catchup_label"], "Open until Oct 26")
+        self.assertEqual(open_view["catchup_label"], "Open · closes Oct 26")
         self.assertTrue(open_view["catchup_can_toggle"])
         closed_view = catchup_access_view(
             school, link, now=close + timedelta(seconds=1)
         )
-        self.assertEqual(closed_view["catchup_label"], "Closed")
+        self.assertEqual(closed_view["catchup_label"], "Closed · Oct 26")
         self.assertEqual(closed_view["catchup_access"], "closed")
 
     def test_manual_close_beats_a_future_deadline(self) -> None:
@@ -79,7 +79,7 @@ class CatchupWindowTests(unittest.TestCase):
         """A class with no catch-up row has no button."""
         view = catchup_access_view(object(), None)
         self.assertEqual(view["catchup_access"], "none")
-        self.assertEqual(view["catchup_label"], "none")
+        self.assertEqual(view["catchup_label"], "None")
         self.assertFalse(view["catchup_can_toggle"])
 
 
@@ -179,13 +179,13 @@ class LessonSlidesCatchupTests(Base):
         body = closed.get_json()
         self.assertEqual(set(body), {"ok", "catchup_access", "catchup_label", "catchup_can_toggle"})
         self.assertEqual(body["catchup_access"], "closed")
-        self.assertEqual(body["catchup_label"], "Closed")
+        self.assertTrue(str(body["catchup_label"]).startswith("Closed · "))
         self.assertEqual(self._answer_count(), before)
         opened = self._post_access(self.client, module="M1", slot="C1", open_flag=True)
         self.assertEqual(opened.status_code, 200)
         again = opened.get_json()
         self.assertEqual(again["catchup_access"], "open")
-        self.assertTrue(str(again["catchup_label"]).startswith("Open until "))
+        self.assertTrue(str(again["catchup_label"]).startswith("Open · closes "))
         self.assertEqual(self._answer_count(), before)
         fresh = self._open_until("M1", "C1")
         expected = close_instant_iso(datetime.now(tz=TORONTO).isoformat(), 9)
@@ -249,7 +249,7 @@ class LessonSlidesCatchupTests(Base):
             if item["module"] == "M1" and item["slot"] == "C1" and not item["is_test"]
         )
         self.assertEqual(row["catchup_access"], "none")
-        self.assertEqual(row["catchup_label"], "none")
+        self.assertEqual(row["catchup_label"], "None")
         self.assertFalse(row["catchup_can_toggle"])
         self.assertEqual(row["catchup_url"], "")
         for key in ("token", "portal_join_code", "pin"):

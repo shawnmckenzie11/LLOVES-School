@@ -290,28 +290,25 @@ def catchup_access_view(
     if not link:
         return {
             "catchup_access": "none",
-            "catchup_label": "none",
+            "catchup_label": "None",
             "catchup_can_toggle": False,
         }
+    day = format_month_day(str(link.get("open_until") or "").strip())
+    if not day:
+        ended = school.ended_at_for_participation_run(
+            int(link["class_id"]), str(link.get("run_key") or "")
+        )
+        parts = open_until_date(ended).split()
+        day = " ".join(parts[1:]) if len(parts) >= 2 else ""
     if link_still_open(school, link, now=now):
-        until = str(link.get("open_until") or "").strip()
-        day = format_month_day(until)
-        if not day:
-            ended = school.ended_at_for_participation_run(
-                int(link["class_id"]), str(link.get("run_key") or "")
-            )
-            long = open_until_date(ended)
-            parts = long.split()
-            day = " ".join(parts[1:]) if len(parts) >= 2 else ""
-        label = f"Open until {day}" if day else "Open"
         return {
             "catchup_access": "open",
-            "catchup_label": label,
+            "catchup_label": f"Open · closes {day}" if day else "Open",
             "catchup_can_toggle": True,
         }
     return {
         "catchup_access": "closed",
-        "catchup_label": "Closed",
+        "catchup_label": f"Closed · {day}" if day else "Closed",
         "catchup_can_toggle": True,
     }
 
