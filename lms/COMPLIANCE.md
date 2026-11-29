@@ -69,6 +69,12 @@ Counsel should treat the following as **open**, not implemented:
 9. **Multi-school operations** — second tenant is a schema seam only; no tenant admin UI, no data-residency choice, shared curriculum libraries.
 10. **Ministry audit pack** — CSV + sqlite can be produced; there is no formal information-management manual mapping fields to Ontario student-record requirements.
 
+## Record retention
+
+| Record | How long |
+| --- | --- |
+| `live_question_skips` | A student id for each skipped question. Kept as long as that run's answers, and removed whenever they are. |
+
 ## Payments
 
 Out of scope. Do not add card collection.
