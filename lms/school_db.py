@@ -2131,6 +2131,8 @@ def _ev_prompt_points(db: Any, a: dict[str, Any], r: Any) -> list[dict[str, Any]
 def _ev_answer(db: Any, a: dict[str, Any], r: Any) -> dict[str, Any] | None:
     if isinstance(r, dict) and r.get("idempotent_replay"):
         return None
+    if isinstance(r, dict) and r.get("_answer_event_recorded"):
+        return None
     sid = a.get("student_id")
     if sid in (None, ""):
         sid = db.roster_id_for_participant(str(a.get("participant_uuid") or ""))
@@ -34060,6 +34062,70 @@ class SchoolDB(LovesDB):
         except (TypeError, ValueError):
             return None
 
+    def _record_answer_event_before_emit(
+        self,
+        prompt_id: int,
+        student_id: int,
+        participant_uuid: str,
+        result: dict[str, Any] | None,
+    ) -> bool:
+        """Write answer.submit (or change) before engagement_self is emitted.
+
+        ``@emits("answer.submit")`` normally records after this method
+        returns, which left the first self-emit stale. Recording here first
+        lets the chip read the new fraction. The later decorator sees
+        ``_answer_event_recorded`` and does not write a second event.
+
+        Args:
+            prompt_id: ``live_session_prompts.id``.
+            student_id: Roster id.
+            participant_uuid: Live-session person key, if any.
+            result: The submit result so far.
+
+        Returns:
+            True when an engagement event was written.
+        """
+        event = _ev_answer(
+            self,
+            {
+                "prompt_id": int(prompt_id),
+                "student_id": int(student_id),
+                "participant_uuid": str(participant_uuid or ""),
+            },
+            result,
+        )
+        if not event:
+            return False
+        kind = event.pop("kind", "answer.submit")
+        self.record_engagement_event(kind, **event)
+        return True
+
+    def _attach_live_engagement(
+        self, result: dict[str, Any], session_id: int, student_id: int
+    ) -> dict[str, Any]:
+        """Put this student's engagement fractions on a submit reply.
+
+        Args:
+            result: Submit result to update in place.
+            session_id: ``live_class_sessions.id``.
+            student_id: Roster id.
+
+        Returns:
+            The same ``result`` dict.
+        """
+        session = self.get_live_session(int(session_id)) or {}
+        class_id = session.get("class_id")
+        if class_id in (None, ""):
+            return result
+        fields = self.student_live_engagement_fields(
+            int(class_id), int(session_id), int(student_id)
+        )
+        result["engagement"] = str(fields.get("tier1") or "0/0")
+        result["group_engagement"] = self.student_group_engagement_display(
+            int(class_id), int(session_id), int(student_id)
+        )
+        return result
+
     @emits("answer.submit", _ev_answer)
     def submit_live_prompt_response(
         self,
@@ -34239,11 +34305,18 @@ class SchoolDB(LovesDB):
                 response=response or {},
             )
             if not replay:
+                result = dict(result or {})
+                recorded = self._record_answer_event_before_emit(
+                    int(prompt_id), int(sid), pid, result
+                )
                 self._credit_participation_on_submit(
                     session_id,
                     student_id=int(sid),
                     prompt_id=int(prompt_id),
                 )
+                self._attach_live_engagement(result, session_id, int(sid))
+                if recorded:
+                    result["_answer_event_recorded"] = True
         return result or {}
 
     def list_live_prompt_responses(self, prompt_id: int) -> list[dict[str, Any]]:

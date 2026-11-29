@@ -4856,6 +4856,7 @@ def register_teacher(app, school, shared):
         from participation import (
             CATCHUP_PIN_IP_LIMIT,
             catchup_header_kicker,
+            catchup_session_progress,
             CATCHUP_SESSION_S,
             COPY_CATCHUP_TAG,
             COPY_CLOSED,
@@ -4901,13 +4902,15 @@ def register_teacher(app, school, shared):
 
         def render_catchup_questions(sid: int, **extra: Any) -> Any:
             """Signed-in catch-up question page (MCK-198 renderer)."""
-            progress = school.student_module_participation(
-                class_id, int(sid), str(link["live_module"])
-            )
+            questions = school.catchup_questions(token, int(sid))
+            # MCK-563: count this class's catch-up items, not the module.
+            # Read-only: do not change stored answers or tier rows.
+            progress = catchup_session_progress(questions)
             return render_template(
                 "student/catchup.html",
                 line=progress.get("line"),
-                questions=school.catchup_questions(token, int(sid)),
+                questions=questions,
+                tab_counts=progress.get("tabs") or {},
                 tag=COPY_CATCHUP_TAG,
                 codename=codename_for_student(school, class_id, int(sid)),
                 **extra,

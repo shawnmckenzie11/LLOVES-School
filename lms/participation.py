@@ -39,6 +39,8 @@ COPY_L4 = "{a}/{o} completed \u00b7 Level 4"
 COPY_LEVEL = "{a}/{o} completed \u00b7 Level {n} \u00b7 {k} more"
 COPY_START = "{a}/{o} completed \u00b7 {k} more"
 COPY_CATCHUP_TAG = "Answered after class"
+COPY_CATCHUP_COUNTS = "{a}/{o} completed"
+CATCHUP_TAB_IDS = ("individual", "group", "formative")
 COPY_CLOSED = "This catch-up is closed. Ask your teacher if you need it reopened."
 COPY_WRONG_PIN = "That PIN didn't match. Try again or ask your teacher to reset it."
 
@@ -144,6 +146,64 @@ def level_line(answered: int, offered: int) -> str | None:
     if level == 0:
         return COPY_START.format(a=a, o=offered, k=k)
     return COPY_LEVEL.format(a=a, o=offered, n=level, k=k)
+
+
+def catchup_question_tab(question: dict[str, Any] | None) -> str:
+    """Tab id for one catch-up card. Matches the student page's grouping.
+
+    Group boards and group ranks land on Group. Anything else uses the
+    stored category, or Individual when that category is missing.
+
+    Args:
+        question: One row from ``catchup_questions``.
+
+    Returns:
+        ``individual``, ``group``, or ``formative``.
+    """
+    row = question if isinstance(question, dict) else {}
+    if row.get("group_item") or row.get("group_rank"):
+        return "group"
+    token = str(row.get("category") or "individual").strip().lower()
+    if token in CATCHUP_TAB_IDS:
+        return token
+    return "individual"
+
+
+def catchup_session_progress(questions: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Progress and tab counts for this class's catch-up items only.
+
+    This reads the already-built question list. It does not change or
+    delete stored answers or tier rows.
+
+    Args:
+        questions: Rows from ``SchoolDB.catchup_questions``.
+
+    Returns:
+        ``answered``, ``offered``, ``line``, and ``tabs`` (each
+        ``"{answered}/{offered}"``). The header line and the tab
+        counts always come from this same list.
+    """
+    rows = list(questions or [])
+    tabs = {key: [0, 0] for key in CATCHUP_TAB_IDS}
+    for row in rows:
+        tab = catchup_question_tab(row)
+        tabs[tab][1] += 1
+        if row.get("answered"):
+            tabs[tab][0] += 1
+    answered = sum(pair[0] for pair in tabs.values())
+    offered = sum(pair[1] for pair in tabs.values())
+    if offered <= 0:
+        line = None
+    elif offered < MIN_OFFERED_FOR_LINE:
+        line = COPY_CATCHUP_COUNTS.format(a=answered, o=offered)
+    else:
+        line = level_line(answered, offered)
+    return {
+        "answered": answered,
+        "offered": offered,
+        "line": line,
+        "tabs": {key: f"{pair[0]}/{pair[1]}" for key, pair in tabs.items()},
+    }
 
 
 def summary(answered: int, offered: int) -> dict[str, Any]:

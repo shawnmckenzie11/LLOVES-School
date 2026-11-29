@@ -2838,6 +2838,12 @@ def register_live(app, school, shared):
         except (KeyError, ValueError) as exc:
             return _json_error(exc)
         replay = bool(isinstance(saved, dict) and saved.pop("idempotent_replay", False))
+        engagement = None
+        group_engagement = None
+        if isinstance(saved, dict):
+            saved.pop("_answer_event_recorded", None)
+            engagement = saved.pop("engagement", None)
+            group_engagement = saved.pop("group_engagement", None)
         my_response = {
             "response": saved.get("response") or {},
             "awarded_points": saved.get("awarded_points"),
@@ -2853,6 +2859,10 @@ def register_live(app, school, shared):
             "ack": True,
             "my_response": my_response,
         }
+        if isinstance(engagement, str) and engagement:
+            body["engagement"] = engagement
+        if isinstance(group_engagement, str) and group_engagement:
+            body["group_engagement"] = group_engagement
         if fragment:
             body["feedback"] = fragment
         with live_trace_span("live.submit", "live.submit.tally"):
