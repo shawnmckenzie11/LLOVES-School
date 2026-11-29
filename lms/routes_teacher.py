@@ -4565,6 +4565,10 @@ def register_teacher(app, school, shared):
             return jsonify({"ok": False, "error": "Sign in with your PIN."}), 403
         class_id, student_id = ids
         handover = _student_dashboard_live_handover(school, class_id, student_id)
+        if request.args.get("live") == "1":
+            # MCK-548: the 5 s poll only needs the live handover. The full
+            # dashboard (module card, Explore change delta) is built on load.
+            return jsonify({"ok": True, "live": handover})
         return jsonify(
             {
                 "ok": True,

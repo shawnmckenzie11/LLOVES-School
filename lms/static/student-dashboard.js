@@ -21,7 +21,7 @@ function applyDashboardLiveHandover(live) {
 /** Poll for live start while the student stays on the dashboard. */
 async function pollDashboardLive() {
   try {
-    const res = await fetch("/api/student/dashboard", { credentials: "same-origin" });
+    const res = await fetch("/api/student/dashboard?live=1", { credentials: "same-origin" });
     if (!res.ok) return;
     const data = await res.json();
     if (!data?.ok) return;
