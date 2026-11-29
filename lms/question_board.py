@@ -3560,9 +3560,10 @@ def apply_catchup_presence(
 def copy_group_participation(school: Any, session_id: int) -> None:
     """Copy group board-poll answers into participation. Caller holds the lock.
 
-    Individual board answers are already inserted as empty JSON. This
-    fills those from the response pointer and adds group-shared board
-    polls, which End used to skip.
+    Individual board answers already receive their response pointer in the
+    End INSERT. This adds group-shared board polls, which End used to skip,
+    and copies the live response pointer onto any individual board row that
+    still needs it.
 
     Args:
         school: Open school database.
@@ -3601,8 +3602,12 @@ def copy_group_participation(school: Any, session_id: int) -> None:
         WHERE i.live_session_id = ? AND i.published_at IS NOT NULL
           AND i.response_mode = 'group_shared'
           AND (
-            json_extract(pr.payload, '$.answer_with') IN ('board', 'both')
-            OR json_extract(i.item_json, '$.answer_with') IN ('board', 'both')
+            CASE WHEN json_valid(pr.payload)
+                 THEN json_extract(pr.payload, '$.answer_with')
+            END IN ('board', 'both')
+            OR CASE WHEN json_valid(i.item_json)
+                    THEN json_extract(i.item_json, '$.answer_with')
+            END IN ('board', 'both')
           )
           AND EXISTS (
             SELECT 1 FROM live_session_responses r
@@ -3625,15 +3630,20 @@ def copy_group_participation(school: Any, session_id: int) -> None:
             answer_json, answered_at
         )
         SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
-               r.response_json, r.updated_at
+               CASE WHEN json_valid(r.response_json) THEN r.response_json ELSE '{}' END,
+               r.updated_at
         FROM live_session_responses r
         INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
         LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
         WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
           AND i.response_mode = 'group_shared'
           AND (
-            json_extract(pr.payload, '$.answer_with') IN ('board', 'both')
-            OR json_extract(i.item_json, '$.answer_with') IN ('board', 'both')
+            CASE WHEN json_valid(pr.payload)
+                 THEN json_extract(pr.payload, '$.answer_with')
+            END IN ('board', 'both')
+            OR CASE WHEN json_valid(i.item_json)
+                    THEN json_extract(i.item_json, '$.answer_with')
+            END IN ('board', 'both')
           )
           AND NOT EXISTS (
             SELECT 1 FROM live_question_skips s
@@ -3648,7 +3658,7 @@ def copy_group_participation(school: Any, session_id: int) -> None:
         """
         UPDATE participation_answers
         SET answer_json = (
-            SELECT r.response_json
+            SELECT CASE WHEN json_valid(r.response_json) THEN r.response_json ELSE '{}' END
             FROM live_session_responses r
             INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
             LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
@@ -3656,8 +3666,12 @@ def copy_group_participation(school: Any, session_id: int) -> None:
               AND r.student_id = participation_answers.student_id
               AND ('item:' || i.placement_key) = participation_answers.question_key
               AND (
-                json_extract(pr.payload, '$.answer_with') IN ('board', 'both')
-                OR json_extract(i.item_json, '$.answer_with') IN ('board', 'both')
+                CASE WHEN json_valid(pr.payload)
+                     THEN json_extract(pr.payload, '$.answer_with')
+                END IN ('board', 'both')
+                OR CASE WHEN json_valid(i.item_json)
+                        THEN json_extract(i.item_json, '$.answer_with')
+                END IN ('board', 'both')
               )
             LIMIT 1
         )
@@ -3671,8 +3685,12 @@ def copy_group_participation(school: Any, session_id: int) -> None:
               AND r.student_id = participation_answers.student_id
               AND ('item:' || i.placement_key) = participation_answers.question_key
               AND (
-                json_extract(pr.payload, '$.answer_with') IN ('board', 'both')
-                OR json_extract(i.item_json, '$.answer_with') IN ('board', 'both')
+                CASE WHEN json_valid(pr.payload)
+                     THEN json_extract(pr.payload, '$.answer_with')
+                END IN ('board', 'both')
+                OR CASE WHEN json_valid(i.item_json)
+                        THEN json_extract(i.item_json, '$.answer_with')
+                END IN ('board', 'both')
               )
           AND NOT EXISTS (
             SELECT 1 FROM live_question_skips s

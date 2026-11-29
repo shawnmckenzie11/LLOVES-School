@@ -44194,7 +44194,10 @@ class SchoolDB(LovesDB):
                            OR CASE WHEN json_valid(i.item_json)
                                    THEN json_extract(i.item_json, '$.answer_with')
                               END IN ('board', 'both')
-                         THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                         THEN CASE WHEN json_valid(r.response_json)
+                                   THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                                   ELSE '{}'
+                              END
                          ELSE '{}'
                        END,
                        r.updated_at
@@ -44255,7 +44258,10 @@ class SchoolDB(LovesDB):
                        OR CASE WHEN json_valid(i.item_json)
                                THEN json_extract(i.item_json, '$.answer_with')
                           END IN ('board', 'both')
-                     THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                     THEN CASE WHEN json_valid(r.response_json)
+                               THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                               ELSE '{}'
+                          END
                      ELSE '{}'
                    END,
                    r.updated_at
