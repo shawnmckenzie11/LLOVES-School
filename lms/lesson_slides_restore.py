@@ -399,6 +399,7 @@ def restore_lesson_slides_session(
                     """,
                     (cid, diag.module, diag.slot, key),
                 )
+                school._delete_question_skips_unlocked(cid, [key])
                 school.conn.commit()
     if diag.snapshot_answers:
         lines.append(
@@ -453,6 +454,7 @@ def restore_lesson_slides_session(
                 ended_at=ended_at,
                 session_code=str(session["session_code"] or ""),
             )
+            school._delete_question_skips_unlocked(cid, [key])
             school.conn.commit()
         after = diagnose_session(school, sid)
         lines.append(
