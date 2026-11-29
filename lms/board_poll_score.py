@@ -1137,6 +1137,16 @@ def wipe_removed_question(school: Any, class_id: int, item_id: str) -> None:
         question_keys.add(f"item:{placement}")
     question_keys.add(f"item:{token}")
     question_keys.discard("item:")
+    try:
+        from vote_build import bonus_question_keys_to_wipe
+    except ImportError:
+        from lms.vote_build import bonus_question_keys_to_wipe
+
+    question_keys.update(
+        bonus_question_keys_to_wipe(
+            school, int(class_id), token, placements, refs
+        )
+    )
     store = getattr(school, "engagement", None)
     if store is not None and hasattr(store, "delete_item_events"):
         store.delete_item_events(int(class_id), sorted(run_keys), sorted(refs), SCORE_KINDS)

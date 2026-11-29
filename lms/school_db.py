@@ -50,6 +50,8 @@ EXTRA_ITEM_KEYS = frozenset(
         "team_draw_prompt_id",
         "team_draw_custom_text",
         "team_draw_mystery_steps",
+        "vote_bonus",
+        "win_bonus",
     }
 )
 
@@ -13763,6 +13765,8 @@ class SchoolDB(LovesDB):
             "answer_with": str(payload.get("answer_with") or "text"),
             "image_as_board_background": payload.get("image_as_board_background", True),
             "votable": self._staff_row_votable(row, payload),
+            "vote_bonus": payload.get("vote_bonus"),
+            "win_bonus": payload.get("win_bonus"),
         }
         item["question_type"] = bank_question_type(
             item, item_type=item_type, payload=payload
@@ -20708,6 +20712,16 @@ class SchoolDB(LovesDB):
         for extra_key, extra_value in (extra_item or {}).items():
             if str(extra_key) in EXTRA_ITEM_KEYS:
                 item_payload[str(extra_key)] = extra_value
+        try:
+            from vote_build import parse_bonuses
+        except ImportError:
+            from lms.vote_build import parse_bonuses
+        bonuses = parse_bonuses(item_payload)
+        if bonuses:
+            if kind != "poll":
+                raise ValueError("Only Poll and Show Your Work can have vote bonuses.")
+            item_payload["vote_bonus"] = bonuses["vote_bonus"]
+            item_payload["win_bonus"] = bonuses["win_bonus"]
         if kind == "rank":
             # MCK-176: new items get opaque ids, never o1… in typed order.
             rank_rows = build_rank_options(option_list, mint=True)
@@ -25256,6 +25270,12 @@ class SchoolDB(LovesDB):
                 )
             self.conn.commit()
         closed = self.get_live_session_item(session_id, int(item["id"]))
+        try:
+            from vote_build import award_vote_bonuses
+        except ImportError:
+            from lms.vote_build import award_vote_bonuses
+
+        award_vote_bonuses(self, int(session_id), closed)
         # MCK-171: no award here. Points land when the teacher reaches the
         # points step on the projector (set_rank_race_step), or at End.
         active_prompt = self.get_active_live_prompt(session_id)
@@ -31414,6 +31434,11 @@ class SchoolDB(LovesDB):
             cleaned.pop("added_live_session_id", None)
             cleaned.pop("added_live_run_key", None)
             cleaned.pop("votable", None)
+            cleaned.pop("vote_bonus", None)
+            cleaned.pop("win_bonus", None)
+            cleaned.pop("vote_source", None)
+            cleaned.pop("vote_option_sources", None)
+            cleaned.pop("participation_grade", None)
             cleaned.pop(RANK_DISPLAY_ORDER_FIELD, None)
             cleaned.pop(RANK_DISPLAY_PENDING_FIELD, None)
         viewing: int | None
@@ -44216,6 +44241,12 @@ class SchoolDB(LovesDB):
                 from lms.question_board import copy_group_participation
 
             copy_group_participation(self, sid)
+            try:
+                from vote_build import award_session_vote_bonuses
+            except ImportError:
+                from lms.vote_build import award_session_vote_bonuses
+
+            award_session_vote_bonuses(self, sid)
             self._upsert_participation_run_kind_unlocked(
                 class_id,
                 run_key,
@@ -44280,6 +44311,12 @@ class SchoolDB(LovesDB):
             from lms.question_board import copy_group_participation
 
         copy_group_participation(self, sid)
+        try:
+            from vote_build import award_session_vote_bonuses
+        except ImportError:
+            from lms.vote_build import award_session_vote_bonuses
+
+        award_session_vote_bonuses(self, sid)
         offered = self.conn.execute(
             "SELECT 1 FROM participation_items WHERE class_id = ? AND run_key = ? LIMIT 1",
             (class_id, run_key),
@@ -47526,6 +47563,13 @@ class SchoolDB(LovesDB):
                 pairs.add(f"{slot}\x1f{qkey}")
         return pairs
 
+    def _as_participation_count(self, value: float | int) -> float | int:
+        """Keep whole participation totals as ints so 3/3 stays 3/3."""
+        number = float(value or 0)
+        if abs(number - round(number)) < 1e-9:
+            return int(round(number))
+        return round(number, 2)
+
     def participation_student_module_answered(
         self, class_id: int, live_module: str, student_id: int
     ) -> int:
@@ -47540,10 +47584,16 @@ class SchoolDB(LovesDB):
             from lms.board_poll_score import module_adjustment
 
         mod = str(live_module or "").strip().upper()
+        try:
+            from vote_build import vote_bonus_adjustment
+        except ImportError:
+            from lms.vote_build import vote_bonus_adjustment
+
         pairs = self.participation_module_counted_pairs(class_id, mod)
         nudge = module_adjustment(self, int(class_id), mod, int(student_id))
+        bonus = vote_bonus_adjustment(self, int(class_id), mod, int(student_id))
         if not pairs:
-            return nudge
+            return self._as_participation_count(nudge + bonus)
         pair_expr = "UPPER(p.live_slot) || char(31) || p.question_key"
         real_run_clause = sql_exclude_non_counted_participation_run(
             "p.class_id", "p.run_key"
@@ -47580,7 +47630,8 @@ class SchoolDB(LovesDB):
         total += self._participation_cell_change_delta(
             int(class_id), mod, int(student_id), pairs, seen
         )
-        return total + nudge
+        total += bonus
+        return self._as_participation_count(total + nudge)
 
     def participation_module_change_delta(
         self, class_id: int, live_module: str, student_id: int
@@ -50184,6 +50235,10 @@ class SchoolDB(LovesDB):
             except (TypeError, ValueError):
                 item = {}
             item = item if isinstance(item, dict) else {}
+            if item.get("participation_grade") is False or isinstance(
+                item.get("vote_source"), dict
+            ):
+                continue
             board = uses_board(item)
             if r["source"] == "live" and not board:
                 continue

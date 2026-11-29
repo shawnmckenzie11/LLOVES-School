@@ -141,6 +141,8 @@ def item_counts_for_participation(prompt_kind: str, item_json: Any = None) -> bo
     that flag.
     """
     payload = _parse_item_json(item_json)
+    if payload.get("participation_grade") is False or isinstance(payload.get("vote_source"), dict):
+        return False
     answer_with = str(payload.get("answer_with") or "").strip().lower()
     kind = str(prompt_kind or "").strip().lower()
     if answer_with in {"board", "both"} and _is_poll_or_share(kind, payload):
