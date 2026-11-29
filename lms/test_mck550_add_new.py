@@ -185,7 +185,7 @@ process.stdout.write(typeof out === "string" ? out : JSON.stringify(out));
             "correct answer required": "Add the correct answer.",
             "correct_answer required": "Add the correct answer.",
             "correct answer must be a number": "Enter a number.",
-            "tolerance must be a number": "Margin must be 0 or more.",
+            "tolerance must be a number": "Enter a number.",
             "tolerance cannot be negative": "Margin must be 0 or more.",
             "rank needs 3 to 6 options": "Use 3 to 6 options.",
             "options must be unique": "Each option needs to be different.",
