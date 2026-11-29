@@ -927,7 +927,8 @@ def vote_bonus_adjustment(
     with school._lock:
         row = school.conn.execute(
             f"""
-            SELECT COALESCE(SUM(json_extract(a.answer_json, '$.points')), 0) AS n
+            SELECT COALESCE(SUM(CASE WHEN json_valid(a.answer_json)
+                                     THEN json_extract(a.answer_json, '$.points') END), 0) AS n
             FROM participation_answers a
             WHERE a.class_id = ? AND a.live_module = ? AND a.student_id = ?
               AND a.source IN (?, ?)
