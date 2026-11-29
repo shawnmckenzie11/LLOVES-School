@@ -362,7 +362,7 @@ class QuestionBankGapTests(unittest.TestCase):
         self._run_node("question_points.test.mjs")
         editor = (LMS_DIR / "static" / "question_editor.js").read_text(encoding="utf-8")
         banks = (LMS_DIR / "static" / "course_question_banks.js").read_text(encoding="utf-8")
-        self.assertIn("questionPointsValue(question)", editor)
+        self.assertNotIn("questionPointsValue", editor)
         self.assertIn("questionPointsValue(item)", banks)
         self.assertNotIn('question.live_points == null || question.live_points === "" ? "1"', editor)
         self.assertIn('stepQuestion(key === "j" ? 1 : -1)', editor)
