@@ -212,6 +212,85 @@ class ClearQuestionSkipTests(unittest.TestCase):
         ).fetchone()
         return int(row["n"] or 0)
 
+
+    def _answer(self, class_id: int, run_key: str, question_key: str, student_id: int) -> None:
+        """Store one participation answer. No session code is written.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            run_key: Run key.
+            question_key: Question key.
+            student_id: Fake roster id.
+        """
+        self.school.conn.execute(
+            """
+            INSERT INTO participation_answers (
+                class_id, run_key, question_key, student_id, answer_json, answered_at
+            ) VALUES (?, ?, ?, ?, '{}', '2026-11-01T00:00:00')
+            """,
+            (int(class_id), run_key, question_key, int(student_id)),
+        )
+        self.school.conn.commit()
+
+    def _item(self, class_id: int, run_key: str, question_key: str) -> None:
+        """Store one participation item.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            run_key: Run key.
+            question_key: Question key.
+        """
+        self.school.conn.execute(
+            """
+            INSERT INTO participation_items (
+                class_id, run_key, question_key, item_json, offered_at
+            ) VALUES (?, ?, ?, '{}', '2026-11-01T00:00:00')
+            """,
+            (int(class_id), run_key, question_key),
+        )
+        self.school.conn.commit()
+
+    def _group_row(self, class_id: int, run_key: str, question_key: str, student_id: int) -> None:
+        """Store one group engagement row.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            run_key: Run key.
+            question_key: Question key.
+            student_id: Fake roster id.
+        """
+        self.school.conn.execute(
+            """
+            INSERT INTO group_engagement (
+                class_id, run_key, question_key, student_id,
+                earned, possible, source, recorded_at
+            ) VALUES (?, ?, ?, ?, 0, 1, 'live', '2026-11-01T00:00:00')
+            """,
+            (int(class_id), run_key, question_key, int(student_id)),
+        )
+        self.school.conn.commit()
+
+    def _table_count(self, table: str, class_id: int, question_key: str) -> int:
+        """Rows for one class and question in a fixed table.
+
+        Args:
+            table: ``participation_answers``, ``participation_items``,
+                or ``group_engagement``.
+            class_id: Game-show ``classes.id``.
+            question_key: Question key.
+        """
+        allowed = {"participation_answers", "participation_items", "group_engagement"}
+        if table not in allowed:
+            raise ValueError("table")
+        row = self.school.conn.execute(
+            f"""
+            SELECT COUNT(*) AS n FROM {table}
+            WHERE class_id = ? AND question_key = ?
+            """,
+            (int(class_id), question_key),
+        ).fetchone()
+        return int(row["n"] or 0)
+
     def _count(self, class_id: int, run_key: str) -> int:
         """Skip rows for one class and run.
 
@@ -403,6 +482,46 @@ class ClearQuestionSkipTests(unittest.TestCase):
         self.assertEqual(self._question_count(self.class_id, removed_key), 0)
         self.assertEqual(self._question_count(self.class_id, kept_key), 1)
         self.assertEqual(self._question_count(self.other_class_id, removed_key), 1)
+
+    def test_removed_question_rolls_back_when_the_skip_delete_fails(self) -> None:
+        """A failed skip delete puts the question's other rows back too."""
+        question_key = "item:q-removed"
+        self._answer(self.class_id, "run-a", question_key, 501)
+        self._answer(self.class_id, "run-a", question_key, 502)
+        self._item(self.class_id, "run-a", question_key)
+        self._group_row(self.class_id, "run-a", question_key, 501)
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=1,
+            run_key="run-a",
+            student_id=501,
+            question_key=question_key,
+        )
+        self._insert_skip(
+            class_id=self.class_id,
+            session_id=1,
+            run_key="run-a",
+            student_id=502,
+            question_key=question_key,
+        )
+        self.school.conn.execute(
+            """
+            CREATE TRIGGER fail_skip_delete
+            BEFORE DELETE ON live_question_skips
+            BEGIN
+                SELECT RAISE(ABORT, 'skip delete failed');
+            END
+            """
+        )
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                wipe_removed_question(self.school, self.class_id, "q-removed")
+        finally:
+            self.school.conn.execute("DROP TRIGGER IF EXISTS fail_skip_delete")
+        self.assertEqual(self._table_count("participation_answers", self.class_id, question_key), 2)
+        self.assertEqual(self._table_count("participation_items", self.class_id, question_key), 1)
+        self.assertEqual(self._table_count("group_engagement", self.class_id, question_key), 1)
+        self.assertEqual(self._question_count(self.class_id, question_key), 2)
 
     def test_test_class_delete_does_not_use_session_id_alone(self) -> None:
         """Deleting a test class removes its run and leaves the other run."""
