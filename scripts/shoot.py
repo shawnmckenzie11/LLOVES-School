@@ -7208,17 +7208,25 @@ def shoot_mck529(base: str, out_dir: Path, path: Path) -> list[Path]:
     return written
 
 
-def shoot_mck551(base: str, state_path: Path, out_dir: Path, db: Path) -> list[Path]:
-    """MCK-551: Add New votable control and the question-row pill at 1280px.
+def shoot_mck551(
+    base: str,
+    state_path: Path,
+    out_dir: Path,
+    db: Path,
+    widths: list[int] | None = None,
+) -> list[Path]:
+    """MCK-551: Add New votable control and the question-row pill.
 
-    Uses the seeded local class. The shots are the dialog and one question
-    card. Join codes and roster names are hidden before the capture.
+    Uses the seeded local class. Each width gets the dialog and one
+    question card. Join codes and roster names are hidden before capture.
+    At 390px the pill sits on its own line under the stem.
 
     Args:
         base: Loopback LMS origin.
         state_path: Staff Playwright storageState.
         out_dir: Directory for PNG files.
         db: LMS sqlite path, used to find the seeded class.
+        widths: Viewport widths. Defaults to 390 and 1280.
 
     Returns:
         PNG paths written.
@@ -7228,13 +7236,12 @@ def shoot_mck551(base: str, state_path: Path, out_dir: Path, db: Path) -> list[P
     class_id = shawn_class_id(db)
     origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
     out_dir.mkdir(parents=True, exist_ok=True)
-    form_shot = out_dir / "mck551-add-form-1280.png"
-    row_shot = out_dir / "mck551-question-row-1280.png"
+    shot_widths = [int(width) for width in (widths or [390, 1280])]
     with sync_playwright() as playwright:
         browser = _launch(playwright)
         context = browser.new_context(
             storage_state=str(state_path),
-            viewport={"width": 1280, "height": 900},
+            viewport={"width": shot_widths[0], "height": 900},
         )
         page = context.new_page()
         started = page.request.post(
@@ -7304,22 +7311,47 @@ def shoot_mck551(base: str, state_path: Path, out_dir: Path, db: Path) -> list[P
         dialog_text = page.locator("#live-add-question-dialog").inner_text()
         if "@" in dialog_text or "Maple" in dialog_text or "PROPOSAL" in dialog_text:
             raise SystemExit("add form includes a name, email, or placeholder")
-        page.locator("#live-add-question-dialog").screenshot(path=str(form_shot))
+        page.locator("#live-add-question-dialog").screenshot(
+            path=str(out_dir / f"mck551-add-form-{shot_widths[0]}.png")
+        )
+        written: list[Path] = [out_dir / f"mck551-add-form-{shot_widths[0]}.png"]
         page.locator('input[name="live-add-q-type"][value="poll"]').check()
         page.locator("#live-add-q-text").fill("Which graph fits?")
         if page.locator("#live-add-q-votable-btn").inner_text().strip() != "Votable ✓":
             page.locator("#live-add-q-votable-btn").click()
         page.locator("#live-add-q-submit").click()
         page.locator("#live-add-question-dialog").wait_for(state="hidden", timeout=15000)
-        card = page.locator("#live-question-list .live-question-card", has_text="Votable")
-        card.first.wait_for(state="visible", timeout=20000)
-        card_text = card.first.inner_text()
-        if "@" in card_text or "Maple" in card_text:
-            raise SystemExit("question row includes a name or email")
-        card.first.screenshot(path=str(row_shot))
+        for width in shot_widths:
+            page.set_viewport_size({"width": int(width), "height": 900})
+            page.reload(wait_until="domcontentloaded", timeout=60000)
+            card = page.locator("#live-question-list .live-question-card", has_text="Votable")
+            card.first.wait_for(state="visible", timeout=20000)
+            _mck281_blank_identity(page)
+            page.evaluate("() => { window.fetch = () => new Promise(() => {}); }")
+            card = page.locator("#live-question-list .live-question-card", has_text="Votable")
+            card.first.wait_for(state="visible", timeout=10000)
+            card_text = card.first.inner_text()
+            if "@" in card_text or "Maple" in card_text:
+                raise SystemExit("question row includes a name or email")
+            row_shot = out_dir / f"mck551-question-row-{int(width)}.png"
+            page.locator("#live-question-list").screenshot(path=str(row_shot))
+            written.append(row_shot)
+            if int(width) == int(shot_widths[0]):
+                continue
+            page.locator("#live-add-question-btn").click()
+            page.locator("#live-add-question-dialog").wait_for(state="visible", timeout=10000)
+            page.locator('input[name="live-add-q-type"][value="show_your_work"]').check()
+            page.locator("#live-add-q-votable").wait_for(state="visible", timeout=5000)
+            if page.locator("#live-add-q-votable-btn").inner_text().strip() != "Votable ✓":
+                page.locator("#live-add-q-votable-btn").click()
+            form_shot = out_dir / f"mck551-add-form-{int(width)}.png"
+            page.locator("#live-add-question-dialog").screenshot(path=str(form_shot))
+            written.append(form_shot)
+            page.locator("[data-live-add-question-close]").click()
+            page.locator("#live-add-question-dialog").wait_for(state="hidden", timeout=10000)
         context.close()
         browser.close()
-    return [row_shot, form_shot]
+    return written
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -7502,7 +7534,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.scenario == "mck529":
             written.extend(shoot_mck529(args.base, out, path))
         if args.scenario == "mck551":
-            written.extend(shoot_mck551(args.base, state, out, path))
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck551(args.base, state, out, path, widths))
         if args.scenario == "mck497":
             written.extend(shoot_mck497(out))
         if args.scenario == "mck494":

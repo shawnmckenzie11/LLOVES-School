@@ -3805,6 +3805,7 @@ body.staff-shell .live-question-key {
 body.staff-shell .live-question-card-text {
   display: flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 0.4rem;
   margin: 0;
   font-weight: 700;
@@ -9901,30 +9902,16 @@ body.staff-shell .live-votable-pill {
   line-height: 1.3;
   white-space: nowrap;
 }
-body.staff-shell .live-add-q-type-pill:disabled {
-  cursor: default;
-}
-body.staff-shell .live-add-q-type-pill [hidden] {
-  display: none;
-}
-body.staff-shell .live-add-type-menu {
-  inset: auto;
-  margin: 0;
-  width: 18.25rem;
-  padding: 0.4rem;
-  border: 1px solid #cbd5e1;
-  border-radius: 10px;
-  background: #fff;
-  color: #12202e;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
-}
-body.staff-shell .live-add-type-menu-title {
-  margin: 0.2rem 0.5rem 0.35rem;
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: #64748b;
+@media (max-width: 480px) {
+  body.staff-shell .live-question-card-text .live-question-stem {
+    flex: 1 1 100%;
+  }
+  body.staff-shell .live-question-card-text .live-votable-pill {
+    flex: none;
+    align-self: flex-start;
+    margin-left: 0;
+    width: auto;
+  }
 }
 body.staff-shell .live-add-type-menu button {
   display: flex;

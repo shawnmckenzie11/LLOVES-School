@@ -365,6 +365,56 @@ class VotableFlagTests(unittest.TestCase):
         )
         self.assertNotIn("votable", cleaned)
 
+    def test_student_state_omits_votable(self) -> None:
+        """GET /api/student/state items and questions do not carry votable."""
+        self._add(
+            {
+                "type": "poll",
+                "text": "Which graph fits?",
+                "answer_with": "text",
+                "votable": True,
+                "save_to_bank": True,
+                "bank_scope": "M1",
+            }
+        )
+        self.school.join_live_class_session(
+            self.session_id, self.student_id, codename="S1"
+        )
+        self.school.ensure_live_session_items(self.session_id)
+        with self.school._lock:
+            offering_id = self.school.conn.execute(
+                "SELECT offering_id FROM classes WHERE id = ?",
+                (self.class_id,),
+            ).fetchone()[0]
+        client = self.app.test_client()
+        with client.session_transaction() as sess:
+            sess["student_offering_id"] = int(offering_id)
+            sess["student_class_id"] = self.class_id
+            sess["student_id"] = self.student_id
+            sess["student_live_session_id"] = self.session_id
+        rv = client.get("/api/student/state")
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True))
+        body = rv.get_json() or {}
+        self.assertNotEqual(body.get("status"), "ended")
+        meta = body.get("live_metadata") or {}
+        seen = False
+
+        def walk(node: object) -> None:
+            nonlocal seen
+            if isinstance(node, dict):
+                self.assertNotIn("votable", node)
+                if "Which graph fits?" in (node.get("text"), node.get("prompt")):
+                    seen = True
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        for key in ("items", "questions"):
+            walk(meta.get(key) or [])
+        self.assertTrue(seen, "student state did not include the votable question")
+
     def test_editor_copy_names_the_control(self) -> None:
         """The add form uses the approved labels and hides the control by default."""
         html = (LMS_DIR / "templates" / "partials" / "question_editor.html").read_text(

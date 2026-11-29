@@ -38,6 +38,8 @@ TEACHER_ONLY_FIELDS = (
     "correct",
     "correct_ids",
     "correct_index",
+    # MCK-551: the votable mark is teacher-only. It is not a student vote.
+    "votable",
 )
 
 # Display fields a student choice or option dict may keep. Anything else
