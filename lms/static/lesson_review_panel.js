@@ -276,7 +276,9 @@ let openPanel = null;
  *   questionKey: string,
  *   onlyBuckets?: string[],
  *   title?: string,
+ *   backLabel?: string,
  *   onChange?: () => void,
+ *   onBack?: () => void,
  * }} options
  */
 export function openReviewPanel(options) {
@@ -312,7 +314,19 @@ export function openReviewPanel(options) {
   close.className = "secondary";
   close.textContent = "Close";
   close.addEventListener("click", () => dialog.close());
-  head.append(title, nav, close);
+  if (options.backLabel) {
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "secondary ls-review-back";
+    back.textContent = String(options.backLabel);
+    back.addEventListener("click", () => {
+      dialog.close();
+      options.onBack?.();
+    });
+    head.append(back, title, nav, close);
+  } else {
+    head.append(title, nav, close);
+  }
   const chips = document.createElement("div");
   chips.className = "ls-review-chips";
   chips.setAttribute("role", "tablist");

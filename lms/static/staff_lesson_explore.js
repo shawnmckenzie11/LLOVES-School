@@ -6,8 +6,9 @@
  * participation" hides students already on full. The bulk bar gives the
  * selected students full participation (one change row per missed question
  * whose weight is above 0). A cell popover edits Participated and Correct
- * (Poll has no Correct); Open, and Show Your Work cells, open the shared
- * step-through panel that Submissions also uses.
+ * (Poll has no Correct). Show Your Work cells, and the SYW column header,
+ * open the shared step-through panel. A Back to Explore button returns
+ * to the grid and keeps the current scroll and filter.
  *
  * Changes never edit a student's answer. The edited dot shows "Changed by
  * you" with Undo change, which deletes the change row.
@@ -243,14 +244,41 @@ export async function openExplore(classId, row) {
   }
 
   function openPanel(q, student) {
+    const pos = { top: scroller.scrollTop, left: scroller.scrollLeft };
+    const shown = visibleStudents();
+    const start =
+      shown.find((s) => Number(s.student_id) === Number(student.student_id)) || shown[0];
+    if (!start) return;
     openReviewPanel({
       classId,
-      data: ctx.data,
-      studentId: student.student_id,
+      data: { ...ctx.data, students: shown },
+      studentId: start.student_id,
       questionKey: q.question_key,
       title: `Review · ${label}`,
-      onChange: () => paint(),
+      backLabel: "Back to Explore",
+      onChange: () => {
+        paint();
+        scroller.scrollTop = pos.top;
+        scroller.scrollLeft = pos.left;
+      },
     });
+  }
+
+  function boardIcon() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("ls-syw-icon");
+    const board = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    board.setAttribute("x", "1.5");
+    board.setAttribute("y", "2.5");
+    board.setAttribute("width", "13");
+    board.setAttribute("height", "11");
+    board.setAttribute("rx", "1.5");
+    const mark = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    mark.setAttribute("d", "M4 11 L7 6 L10 9 L13 5");
+    svg.append(board, mark);
+    return svg;
   }
 
   function visibleStudents() {
@@ -331,7 +359,23 @@ export async function openExplore(classId, row) {
       const stem = document.createElement("span");
       stem.className = "ls-q-stem";
       stem.textContent = String(q.stem || "");
-      th.append(top, chip, stem);
+      if (q.bucket === "syw") {
+        th.classList.add("ls-q-head-syw");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ls-q-head-btn";
+        btn.title = "Review each student's board";
+        btn.setAttribute("aria-label", "Review each student's board");
+        btn.append(boardIcon(), top, chip, stem);
+        btn.addEventListener("click", () => {
+          const shown = visibleStudents();
+          if (!shown.length) return;
+          openPanel(q, shown[0]);
+        });
+        th.appendChild(btn);
+      } else {
+        th.append(top, chip, stem);
+      }
       hr.appendChild(th);
     }
     const scoreTh = document.createElement("th");
@@ -438,28 +482,3 @@ export async function openExplore(classId, row) {
   if (!dialog.open && typeof dialog.showModal === "function") dialog.showModal();
 }
 
-/**
- * Submissions (MCK-549): the same review panel, on one Show Your Work question.
- * @param {string} classId
- * @param {{run_key?: unknown, label?: unknown}} row
- * @param {string} questionKey
- */
-export async function openSubmissions(classId, row, questionKey) {
-  const runKey = String(row.run_key || "");
-  if (!runKey) return;
-  const data = await loadExplore(classId, runKey);
-  const withBoard = (data.students || []).find((s) => {
-    const cell = findCell(data, s.student_id, questionKey);
-    return cell && cell.board_key;
-  });
-  const first = withBoard || (data.students || [])[0];
-  if (!first) return;
-  openReviewPanel({
-    classId,
-    data,
-    studentId: first.student_id,
-    questionKey,
-    onlyBuckets: ["syw"],
-    title: `Submissions · ${String(row.label || "")}`,
-  });
-}

@@ -46,6 +46,7 @@ export function installDom() {
     body,
     activeElement: null,
     createElement: (tag) => (tag === "dialog" ? new FakeDialog(tag) : new FakeEl(tag)),
+    createElementNS: (_ns, tag) => new FakeEl(tag),
     createTextNode: (t) => new FakeText(t),
     getElementById: (id) => body.all((e) => e.id === id)[0] || null,
     querySelector: () => null,
