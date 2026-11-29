@@ -81,6 +81,18 @@
           <button type="button" id="live-add-q-votable-btn" class="live-votable-btn" aria-pressed="false">Make it votable</button>
           <p class="live-add-q-votable-note">Pick answers for the class to vote on.</p>
         </div>
+        <div id="live-add-q-vote-bonus" class="live-add-q-vote-bonus" hidden>
+          <div class="live-add-q-vote-bonus-fields">
+            <label class="live-add-q-vote-bonus-field" for="live-add-q-vote-bonus-vote">Voting
+              <input id="live-add-q-vote-bonus-vote" type="number" min="0" max="1" step="0.05" value="0.25">
+            </label>
+            <label class="live-add-q-vote-bonus-field" for="live-add-q-vote-bonus-win">Winning
+              <input id="live-add-q-vote-bonus-win" type="number" min="0" max="1" step="0.05" value="0.25">
+            </label>
+          </div>
+          <p class="live-add-q-vote-bonus-note" data-copy-key="voteBonusCopy">Bonus points are added to participation. Voting earns the first value once. The student whose answer wins earns the second.</p>
+        </div>
+        <p id="live-add-q-copy-note" class="live-add-q-copy-note" hidden>Students have already answered. Saving this change makes a copy, and those answers stay on the original.</p>
       </div>
       <div class="live-add-q-save live-add-q-main">
         <label class="live-add-q-bank">

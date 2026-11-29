@@ -50,6 +50,8 @@ EXTRA_ITEM_KEYS = frozenset(
         "team_draw_prompt_id",
         "team_draw_custom_text",
         "team_draw_mystery_steps",
+        "vote_bonus",
+        "win_bonus",
     }
 )
 
@@ -13763,6 +13765,8 @@ class SchoolDB(LovesDB):
             "answer_with": str(payload.get("answer_with") or "text"),
             "image_as_board_background": payload.get("image_as_board_background", True),
             "votable": self._staff_row_votable(row, payload),
+            "vote_bonus": payload.get("vote_bonus"),
+            "win_bonus": payload.get("win_bonus"),
         }
         item["question_type"] = bank_question_type(
             item, item_type=item_type, payload=payload
@@ -20708,6 +20712,16 @@ class SchoolDB(LovesDB):
         for extra_key, extra_value in (extra_item or {}).items():
             if str(extra_key) in EXTRA_ITEM_KEYS:
                 item_payload[str(extra_key)] = extra_value
+        try:
+            from vote_build import parse_bonuses
+        except ImportError:
+            from lms.vote_build import parse_bonuses
+        bonuses = parse_bonuses(item_payload)
+        if bonuses:
+            if kind != "poll":
+                raise ValueError("Only Poll and Show Your Work can have vote bonuses.")
+            item_payload["vote_bonus"] = bonuses["vote_bonus"]
+            item_payload["win_bonus"] = bonuses["win_bonus"]
         if kind == "rank":
             # MCK-176: new items get opaque ids, never o1… in typed order.
             rank_rows = build_rank_options(option_list, mint=True)
@@ -31414,6 +31428,10 @@ class SchoolDB(LovesDB):
             cleaned.pop("added_live_session_id", None)
             cleaned.pop("added_live_run_key", None)
             cleaned.pop("votable", None)
+            cleaned.pop("vote_bonus", None)
+            cleaned.pop("win_bonus", None)
+            cleaned.pop("vote_source", None)
+            cleaned.pop("vote_option_sources", None)
             cleaned.pop(RANK_DISPLAY_ORDER_FIELD, None)
             cleaned.pop(RANK_DISPLAY_PENDING_FIELD, None)
         viewing: int | None

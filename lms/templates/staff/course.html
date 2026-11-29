@@ -698,6 +698,21 @@
 
         <main class="live-shell-right" id="live-shell-right">
           <section class="live-active-content" id="live-active-content">
+            <div id="live-vote-picker" class="live-vote-picker" hidden>
+              <div class="live-vote-picker-panel" role="dialog" aria-modal="true" aria-labelledby="live-vote-picker-title">
+                <h2 id="live-vote-picker-title">Pick answers for the vote</h2>
+                <p class="live-vote-picker-help">Uncheck any answers that shouldn't be in the vote.</p>
+                <div id="live-vote-picker-grid" class="live-vote-picker-grid"></div>
+                <div class="live-vote-picker-footer">
+                  <p id="live-vote-picker-count" class="live-vote-picker-count">0 picked</p>
+                  <p id="live-vote-picker-limit" class="live-vote-picker-limit" hidden></p>
+                  <div class="live-vote-picker-actions">
+                    <button type="button" class="secondary live-q-btn" id="live-vote-picker-cancel">Cancel</button>
+                    <button type="button" id="live-vote-picker-build">Make vote question (0)</button>
+                  </div>
+                </div>
+              </div>
+            </div>
             <div class="live-active-toolbar">
               <h2 class="live-content-heading">Content</h2>
               <nav class="live-content-tabs" id="live-content-tabs" aria-label="Content">

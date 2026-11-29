@@ -7626,6 +7626,206 @@ def shoot_mck551_qa(
 
 
 
+
+def shoot_mck556(
+    base: str,
+    state_path: Path,
+    out_dir: Path,
+    db: Path,
+    widths: list[int] | None = None,
+) -> list[Path]:
+    """MCK-556: masked shots of the vote picker and the bonus fields.
+
+    Uses the seeded local class only. Names and join codes are hidden
+    before capture. The picker is filled from local sqlite answers, never
+    from production.
+    """
+    from playwright.sync_api import sync_playwright
+
+    class_id = shawn_class_id(db)
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shot_widths = [int(width) for width in (widths or [1280])]
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        context = browser.new_context(
+            storage_state=str(state_path),
+            viewport={"width": shot_widths[0], "height": 900},
+        )
+        page = context.new_page()
+        started = page.request.post(
+            f"{origin}/staff/class/{class_id}/run-live",
+            max_redirects=0,
+        )
+        location = str(started.headers.get("location") or "")
+        if location.startswith("/"):
+            location = origin + location
+        if location:
+            parsed = urllib.parse.urlparse(location)
+            query = urllib.parse.parse_qs(parsed.query)
+            query.pop("run", None)
+            location = urllib.parse.urlunparse(
+                parsed._replace(query=urllib.parse.urlencode(query, doseq=True))
+            )
+        if not location:
+            con = sqlite3.connect(db)
+            try:
+                row = con.execute(
+                    """
+                    SELECT id FROM live_class_sessions
+                    WHERE class_id = ? AND status = 'active'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (class_id,),
+                ).fetchone()
+            finally:
+                con.close()
+            if row is None:
+                raise SystemExit("no live class to open")
+            location = (
+                f"{origin}/staff/class/{class_id}?tab=live&live_session_id={int(row[0])}"
+            )
+        page.goto(location, wait_until="domcontentloaded", timeout=60000)
+        session_id = urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query).get(
+            "live_session_id", [""]
+        )[0]
+        if session_id:
+            page.evaluate(
+                """async (sessionId) => {
+                  await fetch(`/api/live-sessions/${sessionId}/teacher-state`, {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: {"Content-Type": "application/json", Accept: "application/json"},
+                    body: JSON.stringify({
+                      live_module: "M1",
+                      live_slot: "C2",
+                      stage: "round",
+                      page_id: "round_1",
+                    }),
+                  });
+                }""",
+                session_id,
+            )
+        page.locator("#live-add-question-btn").wait_for(state="visible", timeout=20000)
+        page.locator("#live-add-question-btn").click()
+        page.locator('#live-add-type-menu [data-add-type="poll"]').click()
+        page.locator("#live-add-question-dialog").wait_for(state="visible", timeout=10000)
+        page.locator("#live-add-q-votable").wait_for(state="visible", timeout=5000)
+        page.locator("#live-add-q-votable-btn").click()
+        page.locator("#live-add-q-vote-bonus").wait_for(state="visible", timeout=5000)
+        _mck281_blank_identity(page)
+        bonus_shot = out_dir / f"mck556-vote-bonus-{int(shot_widths[0])}.png"
+        page.locator("#live-add-question-dialog").screenshot(path=str(bonus_shot))
+        written.append(bonus_shot)
+        page.locator("#live-add-q-text").fill("Which graph fits?")
+        page.locator("#live-add-q-submit").click()
+        page.locator("#live-add-question-dialog").wait_for(state="hidden", timeout=15000)
+        card = page.locator("#live-question-list .live-question-card", has_text="Which graph fits?")
+        card.first.wait_for(state="visible", timeout=20000)
+        publish = card.first.locator("button[data-publish-live-item]")
+        if publish.count():
+            publish.first.click()
+            page.wait_for_timeout(800)
+        if not session_id:
+            raise SystemExit("live session id missing")
+        _seed_local_poll_answers(db, int(session_id), "Which graph fits?")
+        page.reload(wait_until="domcontentloaded", timeout=60000)
+        card = page.locator("#live-question-list .live-question-card", has_text="Which graph fits?")
+        card.first.wait_for(state="visible", timeout=20000)
+        start = card.first.locator("button[data-start-vote]")
+        start.wait_for(state="visible", timeout=15000)
+        start.click()
+        page.locator("#live-vote-picker").wait_for(state="visible", timeout=10000)
+        page.locator("#live-vote-picker-grid .live-vote-card").first.wait_for(
+            state="visible", timeout=10000
+        )
+        _mck281_blank_identity(page)
+        page.evaluate(
+            """() => {
+              const style = document.createElement("style");
+              style.textContent = ".live-vote-card-names { font-size: 0 !important; color: transparent !important; }";
+              document.head.appendChild(style);
+              document.querySelectorAll(".live-vote-card-names").forEach((node, index) => {
+                node.textContent = "Student " + String.fromCharCode(65 + (index % 26));
+                node.style.fontSize = "0.8rem";
+                node.style.color = "#475569";
+              });
+            }"""
+        )
+        picker_text = page.locator("#live-vote-picker").inner_text()
+        if "@" in picker_text:
+            raise SystemExit("picker includes an email")
+        for width in shot_widths:
+            page.set_viewport_size({"width": int(width), "height": 900})
+            shot = out_dir / f"mck556-vote-picker-{int(width)}.png"
+            page.locator("#live-active-content").screenshot(path=str(shot))
+            written.append(shot)
+        page.locator("#live-vote-picker-cancel").click()
+        page.locator("#live-vote-picker").wait_for(state="hidden", timeout=5000)
+        context.close()
+        browser.close()
+    return written
+
+
+def _seed_local_poll_answers(db: Path, session_id: int, stem: str) -> None:
+    """Insert local demo poll answers for the picker screenshot.
+
+    Args:
+        db: Local sqlite path already refused if it looks like production.
+        session_id: Active ``live_class_sessions.id``.
+        stem: Source question text used to find the prompt.
+    """
+    assert_local_screenshot_db(db)
+    now = "2026-11-29T03:00:00"
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    try:
+        prompt = con.execute(
+            """
+            SELECT p.id
+            FROM live_session_prompts p
+            WHERE p.live_session_id = ?
+              AND (
+                json_extract(p.payload, '$.text') = ?
+                OR json_extract(p.payload, '$.prompt') = ?
+              )
+            ORDER BY p.id DESC
+            LIMIT 1
+            """,
+            (int(session_id), stem, stem),
+        ).fetchone()
+        if prompt is None:
+            raise SystemExit("published poll was not found")
+        students = con.execute(
+            """
+            SELECT s.id
+            FROM students s
+            JOIN live_class_sessions sess ON sess.class_id = s.class_id
+            WHERE sess.id = ?
+            ORDER BY s.id
+            LIMIT 4
+            """,
+            (int(session_id),),
+        ).fetchall()
+        if len(students) < 3:
+            raise SystemExit("need at least three seeded students")
+        answers = ["blue", "Blue", "red", "green"]
+        for index, row in enumerate(students):
+            text = answers[index] if index < len(answers) else "green"
+            con.execute(
+                """
+                INSERT OR REPLACE INTO live_session_responses (
+                    prompt_id, student_id, response_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (int(prompt["id"]), int(row["id"]), json.dumps({"text": text}), now, now),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry: seed, log in once, then shoot URLs or the catch-up scenario."""
     parser = argparse.ArgumentParser(description="Headless local LMS screenshots.")
@@ -7686,6 +7886,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck548",
             "mck554",
             "mck551",
+            "mck556",
         ),
         default="",
         help=(
@@ -7812,6 +8013,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.scenario == "mck551":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck551_qa(args.base, state, out, path, widths))
+        if args.scenario == "mck556":
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck556(args.base, state, out, path, widths))
         if args.scenario == "mck497":
             written.extend(shoot_mck497(out))
         if args.scenario == "mck494":

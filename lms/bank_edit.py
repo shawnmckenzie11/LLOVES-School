@@ -48,6 +48,11 @@ except ImportError:
         stored_votable,
     )
 
+try:
+    from vote_build import bonuses_changed, parse_bonuses, stored_bonuses
+except ImportError:
+    from lms.vote_build import bonuses_changed, parse_bonuses, stored_bonuses
+
 # Wonder IA §9 locked microcopy — do not paraphrase.
 EMPTY_BANKS_MESSAGE = "No banks imported yet."
 REMOVE_FROM_BANK_TITLE = "Remove from bank?"
@@ -336,6 +341,9 @@ def serialize_staff_question(
         "edited_in_lms": edited,
         "authored_in_lms": authored,
         "votable": bool(payload.get("votable")),
+        "vote_bonus": payload.get("vote_bonus"),
+        "win_bonus": payload.get("win_bonus"),
+        "has_answers": bool(school and question_has_answers(school, int(question["id"]))),
         "answer_with": str(payload.get("answer_with") or ""),
         "type": str(payload.get("type") or ""),
     }
@@ -761,27 +769,35 @@ def apply_question_editor_save(
         payload.pop("answer_with", None)
         payload.pop("image_as_board_background", None)
     votable_flag = parse_votable(body)
+    bonuses = parse_bonuses(body)
+    if bonuses is not None:
+        if not accepts_votable(kind, str(payload.get("answer_with") or "")):
+            raise ValueError("Only Poll and Show Your Work can have vote bonuses.")
+        payload["vote_bonus"] = bonuses["vote_bonus"]
+        payload["win_bonus"] = bonuses["win_bonus"]
     copied_id: int | None = None
     if votable_flag is not None:
         if not accepts_votable(kind, str(payload.get("answer_with") or "")):
             raise ValueError("Only Poll and Show Your Work can be votable.")
         payload["votable"] = bool(votable_flag)
-        if bool(votable_flag) != stored_votable(school, int(question_id)) and question_has_answers(
-            school, int(question_id)
-        ):
-            copied_id = copy_answered_question(
-                school,
-                library_id=int(library_id),
-                question_id=int(question_id),
-                payload=payload,
-                title=title_for_question_patch(
-                    stored_title=str(row.get("title") or ""),
-                    stem_plain=stem_plain,
-                    payload=stored,
-                ),
-                flag=bool(votable_flag),
-                class_id=class_id,
-            )
+    flag_changed = votable_flag is not None and bool(votable_flag) != stored_votable(
+        school, int(question_id)
+    )
+    bonus_changed = bonuses_changed(stored, bonuses)
+    if (flag_changed or bonus_changed) and question_has_answers(school, int(question_id)):
+        copied_id = copy_answered_question(
+            school,
+            library_id=int(library_id),
+            question_id=int(question_id),
+            payload=payload,
+            title=title_for_question_patch(
+                stored_title=str(row.get("title") or ""),
+                stem_plain=stem_plain,
+                payload=stored,
+            ),
+            flag=bool(stored_votable(school, int(question_id)) if votable_flag is None else votable_flag),
+            class_id=class_id,
+        )
     if copied_id is not None:
         if "bank_scope" in body or "bankScope" in body:
             school.set_question_bank_scope(
@@ -802,7 +818,11 @@ def apply_question_editor_save(
         saved.update(school.question_live_defaults(int(library_id), int(copied_id)))
         saved["copied"] = True
         saved["original_id"] = int(question_id)
-        saved["votable"] = bool(votable_flag)
+        if votable_flag is not None:
+            saved["votable"] = bool(votable_flag)
+        if bonuses is not None:
+            saved["vote_bonus"] = bonuses["vote_bonus"]
+            saved["win_bonus"] = bonuses["win_bonus"]
         return saved
     school.update_library_question_payload(
         int(library_id),
@@ -837,8 +857,12 @@ def apply_question_editor_save(
         library_id=int(library_id),
     )
     saved.update(school.question_live_defaults(int(library_id), int(question_id)))
-    if votable_flag is not None:
-        saved["votable"] = bool(votable_flag)
+    if votable_flag is not None or bonuses is not None:
+        if votable_flag is not None:
+            saved["votable"] = bool(votable_flag)
+        if bonuses is not None:
+            saved["vote_bonus"] = bonuses["vote_bonus"]
+            saved["win_bonus"] = bonuses["win_bonus"]
         saved["copied"] = False
     return saved
 

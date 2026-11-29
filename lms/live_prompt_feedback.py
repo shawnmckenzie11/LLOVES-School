@@ -40,6 +40,11 @@ TEACHER_ONLY_FIELDS = (
     "correct_index",
     # MCK-551: the votable mark is teacher-only. It is not a student vote.
     "votable",
+    # MCK-556: vote bonuses and the map back to source answers are teacher-only.
+    "vote_bonus",
+    "win_bonus",
+    "vote_source",
+    "vote_option_sources",
 )
 
 # Display fields a student choice or option dict may keep. Anything else
