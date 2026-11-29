@@ -44187,9 +44187,16 @@ class SchoolDB(LovesDB):
                     answer_json, answered_at
                 )
                 SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
-                       COALESCE(NULLIF(TRIM(r.response_json), ''), '{}'), r.updated_at
+                       CASE
+                         WHEN json_extract(pr.payload, '$.answer_with') IN ('board', 'both')
+                           OR json_extract(i.item_json, '$.answer_with') IN ('board', 'both')
+                         THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                         ELSE '{}'
+                       END,
+                       r.updated_at
                 FROM live_session_responses r
                 INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
+                LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
                 WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
                   AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
                   AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
@@ -44237,9 +44244,16 @@ class SchoolDB(LovesDB):
                 answer_json, answered_at
             )
             SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
-                   COALESCE(NULLIF(TRIM(r.response_json), ''), '{}'), r.updated_at
+                   CASE
+                     WHEN json_extract(pr.payload, '$.answer_with') IN ('board', 'both')
+                       OR json_extract(i.item_json, '$.answer_with') IN ('board', 'both')
+                     THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                     ELSE '{}'
+                   END,
+                   r.updated_at
             FROM live_session_responses r
             INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
+            LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
             WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
               AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
               AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'

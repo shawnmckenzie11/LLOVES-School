@@ -223,5 +223,219 @@ class EndClassWritesBoardPointerTests(Base):
         self.assertTrue(strokes)
 
 
+class EndClassWritesPointerForBoardsOnlyTests(Base):
+    """End writes a board pointer and leaves every other item as empty JSON."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.student_id = int(self.students[0])
+        live = self.school.start_live_class_session(
+            self.class_id, int(self.teacher["id"]), is_test=False
+        )
+        self.session_id = int(live["id"])
+        self.school.set_live_session_teacher_state(
+            self.session_id,
+            live_module="M1",
+            live_slot="C1",
+            stage="round",
+            page_number=1,
+        )
+        self.school.join_live_class_session(
+            self.session_id, self.student_id, codename=f"S{self.student_id}"
+        )
+        self.mc_payload = {
+            "type": "mc",
+            "text": "Pick one",
+            "options": ["Alpha", "Beta"],
+            "correct_answer": "A",
+        }
+        self.board_pointer = {
+            "answer_with": "board",
+            "text": "",
+            "board_key": f"solo:{self.student_id}",
+            "copy_run_key": "run-555-end~q9",
+            "copy_board_key": f"solo:{self.student_id}",
+        }
+        self._seed_item("mc1", "mc", self.mc_payload, {"value": "A"}, slide_index=1)
+        self._seed_item("syw", "poll", SYW, self.board_pointer, slide_index=2)
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        with self.school._lock:
+            row = self.school.conn.execute(
+                "SELECT run_key FROM live_class_sessions WHERE id = ?",
+                (self.session_id,),
+            ).fetchone()
+        self.run_key = str(row["run_key"])
+
+    def _seed_item(
+        self,
+        placement: str,
+        kind: str,
+        payload: dict,
+        response: dict,
+        *,
+        slide_index: int,
+    ) -> None:
+        """Publish one individual item and store a live response. Seeded only."""
+        now = "2026-11-29T12:00:00"
+        blob = json.dumps(payload)
+        with self.school._lock:
+            cur = self.school.conn.execute(
+                """
+                INSERT INTO live_session_prompts (
+                    live_session_id, slide_index, kind, payload, active,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?)
+                """,
+                (self.session_id, int(slide_index), kind, blob, now, now),
+            )
+            prompt_id = int(cur.lastrowid)
+            self.school.conn.execute(
+                """
+                INSERT INTO live_session_items (
+                    live_session_id, placement_key, item_id, stage, page_number,
+                    sort_order, kind, item_json, prompt_id, status, publish_mode,
+                    response_mode, published_at, created_at, updated_at
+                ) VALUES (?, ?, ?, 'round', 1, 1, ?, ?, ?, 'published',
+                          'individual', 'individual', ?, ?, ?)
+                """,
+                (
+                    self.session_id,
+                    placement,
+                    f"seed-{placement}",
+                    kind,
+                    blob,
+                    prompt_id,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            self.school.conn.execute(
+                """
+                INSERT INTO live_session_responses (
+                    prompt_id, student_id, response_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    prompt_id,
+                    self.student_id,
+                    json.dumps(response),
+                    now,
+                    now,
+                ),
+            )
+            self.school.conn.commit()
+
+    def _stored_answer(self, question_key: str) -> dict:
+        """Return the participation answer JSON for one seeded item."""
+        with self.school._lock:
+            row = self.school.conn.execute(
+                """
+                SELECT answer_json FROM participation_answers
+                WHERE class_id = ? AND run_key = ? AND question_key = ?
+                  AND student_id = ? AND source = 'live'
+                """,
+                (self.class_id, self.run_key, question_key, self.student_id),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        body = json.loads(row["answer_json"] or "{}")
+        self.assertIsInstance(body, dict)
+        return body
+
+    def test_end_keeps_a_non_board_answer_as_empty_json(self) -> None:
+        """An MC live answer is stored as empty JSON, so catch-up and preload stay as before."""
+        self.assertEqual(self._stored_answer("item:mc1"), {})
+        link = next(
+            row
+            for row in self.school.list_catchup_links(self.class_id)
+            if str(row.get("run_key") or "") == self.run_key
+        )
+        tiers = self.school.catchup_landing_tier_cells(
+            self.class_id, self.student_id, link
+        )
+        self.assertEqual(tiers["t3"], "0%")
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE participation_answers
+                SET answer_json = ?
+                WHERE class_id = ? AND run_key = ? AND question_key = ?
+                  AND student_id = ?
+                """,
+                (
+                    json.dumps({"value": "A"}),
+                    self.class_id,
+                    self.run_key,
+                    "item:mc1",
+                    self.student_id,
+                ),
+            )
+            self.school.conn.commit()
+        leaked = self.school.catchup_landing_tier_cells(
+            self.class_id, self.student_id, link
+        )
+        self.assertEqual(leaked["t3"], "100%")
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE participation_answers
+                SET answer_json = '{}'
+                WHERE class_id = ? AND run_key = ? AND question_key = ?
+                  AND student_id = ?
+                """,
+                (self.class_id, self.run_key, "item:mc1", self.student_id),
+            )
+            self.school.conn.commit()
+
+        later = self.school.start_live_class_session(
+            self.class_id, int(self.teacher["id"]), is_test=False
+        )
+        later_id = int(later["id"])
+        now = "2026-11-29T12:30:00"
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE live_class_sessions SET run_key = ? WHERE id = ?",
+                (self.run_key, later_id),
+            )
+            cur = self.school.conn.execute(
+                """
+                INSERT INTO live_session_prompts (
+                    live_session_id, slide_index, kind, payload, active,
+                    created_at, updated_at
+                ) VALUES (?, 1, 'mc', ?, 1, ?, ?)
+                """,
+                (later_id, json.dumps(self.mc_payload), now, now),
+            )
+            prompt_id = int(cur.lastrowid)
+            self.school.conn.execute(
+                """
+                INSERT INTO live_session_items (
+                    live_session_id, placement_key, item_id, stage, page_number,
+                    sort_order, kind, item_json, prompt_id, status, publish_mode,
+                    response_mode, published_at, created_at, updated_at
+                ) VALUES (?, 'mc1', 'seed-mc1-later', 'round', 1, 1, 'mc', ?, ?,
+                          'published', 'individual', 'individual', ?, ?, ?)
+                """,
+                (later_id, json.dumps(self.mc_payload), prompt_id, now, now, now),
+            )
+            self.school.conn.commit()
+        _prompts, responses = self.school._preload_student_prompt_reads(
+            [{"prompt_id": prompt_id, "placement_key": "mc1"}],
+            self.student_id,
+            "",
+            session_id=later_id,
+        )
+        self.assertNotIn(prompt_id, responses)
+
+    def test_end_still_stores_the_board_pointer(self) -> None:
+        """A Show Your Work live submit still lands as the copy pointer."""
+        pointer = self._stored_answer("item:syw")
+        self.assertEqual(pointer.get("copy_run_key"), self.board_pointer["copy_run_key"])
+        self.assertEqual(pointer.get("copy_board_key"), self.board_pointer["copy_board_key"])
+        self.assertEqual(pointer.get("board_key"), self.board_pointer["board_key"])
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
