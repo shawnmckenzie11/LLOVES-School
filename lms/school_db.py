@@ -44188,8 +44188,12 @@ class SchoolDB(LovesDB):
                 )
                 SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
                        CASE
-                         WHEN json_extract(pr.payload, '$.answer_with') IN ('board', 'both')
-                           OR json_extract(i.item_json, '$.answer_with') IN ('board', 'both')
+                         WHEN CASE WHEN json_valid(pr.payload)
+                                   THEN json_extract(pr.payload, '$.answer_with')
+                              END IN ('board', 'both')
+                           OR CASE WHEN json_valid(i.item_json)
+                                   THEN json_extract(i.item_json, '$.answer_with')
+                              END IN ('board', 'both')
                          THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
                          ELSE '{}'
                        END,
@@ -44245,8 +44249,12 @@ class SchoolDB(LovesDB):
             )
             SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
                    CASE
-                     WHEN json_extract(pr.payload, '$.answer_with') IN ('board', 'both')
-                       OR json_extract(i.item_json, '$.answer_with') IN ('board', 'both')
+                     WHEN CASE WHEN json_valid(pr.payload)
+                               THEN json_extract(pr.payload, '$.answer_with')
+                          END IN ('board', 'both')
+                       OR CASE WHEN json_valid(i.item_json)
+                               THEN json_extract(i.item_json, '$.answer_with')
+                          END IN ('board', 'both')
                      THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
                      ELSE '{}'
                    END,
