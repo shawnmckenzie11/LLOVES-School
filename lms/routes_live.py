@@ -5944,9 +5944,11 @@ def register_live(app, school, shared):
         """Serve one board snapshot to a signed-in teacher or class student.
 
         The file is the board's own snapshot, not a copy made for a vote.
-        Access matches other live class assets. The image itself has no name.
+        The digest must belong to this prompt's run and boards; a snapshot
+        from another question, or a digest that is not one of those boards,
+        is 404. Access matches other live class assets. The image itself
+        has no name.
         """
-        del prompt_id
         session_row = school.get_live_session(int(session_id))
         if session_row is None:
             abort(404)
@@ -5954,9 +5956,13 @@ def register_live(app, school, shared):
         if not _can_access_class_live_asset(class_id):
             abort(403)
         try:
-            from board_snapshot import snapshot_path
+            from board_snapshot import snapshot_belongs_to_prompt, snapshot_path
         except ImportError:
-            from lms.board_snapshot import snapshot_path
+            from lms.board_snapshot import snapshot_belongs_to_prompt, snapshot_path
+        if not snapshot_belongs_to_prompt(
+            school, int(session_id), int(prompt_id), snapshot_id
+        ):
+            abort(404)
         path = snapshot_path(school, class_id, snapshot_id)
         if path is None or not path.is_file():
             abort(404)

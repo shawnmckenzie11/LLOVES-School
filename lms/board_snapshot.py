@@ -47,6 +47,45 @@ def snapshot_url(session_id: int, prompt_id: int, digest: str) -> str:
     )
 
 
+def snapshot_belongs_to_prompt(
+    school: Any, session_id: int, prompt_id: int, digest: str
+) -> bool:
+    """True when ``digest`` is the snapshot id of a board on this prompt's run.
+
+    A snapshot from a different prompt, or a digest that is not a
+    stored board key on this run, does not belong.
+    """
+    token = str(digest or "").strip().lower()
+    if not _HEX.match(token):
+        return False
+    session = school.get_live_session(int(session_id))
+    if session is None:
+        return False
+    with school._lock:
+        row = school.conn.execute(
+            "SELECT live_session_id FROM live_session_prompts WHERE id = ?",
+            (int(prompt_id),),
+        ).fetchone()
+    if row is None or int(row["live_session_id"]) != int(session_id):
+        return False
+    try:
+        from question_board import question_run_key
+    except ImportError:
+        from lms.question_board import question_run_key
+    run_key = question_run_key(str(session.get("run_key") or ""), int(prompt_id))
+    if not run_key:
+        return False
+    seen: set[str] = set()
+    for item in school.boards.load_keys(run_key, None):
+        key = str(item.get("board_key") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        if snapshot_id(run_key, key) == token:
+            return True
+    return False
+
+
 def snapshot_path(school: Any, class_id: int, digest: str) -> Path | None:
     """Filesystem path for a stored board snapshot, or ``None`` if the id is bad."""
     token = str(digest or "").strip().lower()

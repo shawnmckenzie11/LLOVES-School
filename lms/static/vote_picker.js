@@ -166,35 +166,6 @@ function copyBoardThumbs(grid) {
   });
 }
 
-/**
- * Snapshot a picker board card to a PNG data URL when we can.
- * @param {string} optionId
- * @returns {string}
- */
-function snapshotFor(optionId) {
-  const card = document.querySelector(`[data-vote-option="${CSS.escape(optionId)}"]`);
-  if (!card) return "";
-  const image = card.querySelector("img");
-  if (image instanceof HTMLImageElement && image.src && !image.src.startsWith("blob:")) {
-    // Already a stored URL; send that path if it is same-origin.
-    try {
-      const url = new URL(image.src, window.location.origin);
-      if (url.origin === window.location.origin) return url.pathname;
-    } catch {
-      return "";
-    }
-  }
-  const canvas = card.querySelector("canvas");
-  if (canvas instanceof HTMLCanvasElement) {
-    try {
-      return canvas.toDataURL("image/png");
-    } catch {
-      return "";
-    }
-  }
-  return "";
-}
-
 async function buildVote() {
   if (!hooks || !listing) return;
   const n = kept.size;

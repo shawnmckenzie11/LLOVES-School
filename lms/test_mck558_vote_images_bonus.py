@@ -235,5 +235,170 @@ class VoteSnapshotAndBonusTests(VotePickerFixture):
         self.assertTrue(snapshot_is_usable(painted))
 
 
+    def test_snapshot_from_another_prompt_is_not_served(self) -> None:
+        """A digest that is not one of this prompt's boards is 404."""
+        from board_snapshot import ensure_board_snapshot, snapshot_path
+        from question_board import question_run_key
+
+        self._add(
+            {
+                "type": "poll",
+                "text": "Show the graph",
+                "answer_with": "board",
+                "votable": True,
+            }
+        )
+        prompt_a, _item_id = self._publish("Show the graph")
+        self.school.append_question_board_ops(
+            self.session_id, prompt_a, self.ids[0], _stroke("a")
+        )
+        self.school.submit_question_board(self.session_id, prompt_a, self.ids[0], "")
+        with self.school._lock:
+            run = self.school.conn.execute(
+                "SELECT run_key FROM live_class_sessions WHERE id = ?",
+                (self.session_id,),
+            ).fetchone()
+        run_key = question_run_key(str(run["run_key"] or ""), int(prompt_a))
+        url = ensure_board_snapshot(
+            self.school,
+            class_id=self.class_id,
+            session_id=self.session_id,
+            prompt_id=int(prompt_a),
+            run_key=run_key,
+            board_key=f"solo:{self.ids[0]}",
+        )
+        digest = url.rsplit("/", 1)[-1].removesuffix(".png")
+        ok = self.client.get(url)
+        try:
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue(ok.get_data().startswith(b"\x89PNG"))
+        finally:
+            if hasattr(ok, "close"):
+                ok.close()
+        self._add(
+            {
+                "type": "mc",
+                "text": "2+2",
+                "options": ["1", "2", "3", "4"],
+                "correct_index": 3,
+            }
+        )
+        prompt_b, _ = self._publish("2+2")
+        wrong = url.replace(f"/questions/{prompt_a}/", f"/questions/{prompt_b}/")
+        denied = self.client.get(wrong)
+        try:
+            self.assertEqual(denied.status_code, 404, denied.get_data()[:80])
+        finally:
+            if hasattr(denied, "close"):
+                denied.close()
+        path = snapshot_path(self.school, self.class_id, digest)
+        self.assertIsNotNone(path)
+        assert path is not None
+        self.assertTrue(path.is_file())
+
+    def test_rank_submit_after_vote_bonus_does_not_double_count(self) -> None:
+        """A later rank Submit keeps the vote bonus once, matching a no-bonus delta."""
+        from vote_build import vote_bonus_adjustment
+
+        self._use_real_session()
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        letters = {
+            row["text"].casefold(): "AB"[index]
+            for index, row in enumerate(built["options"])
+        }
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[1], {"choice": letters["blue"]}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        winner_before = self.school.student_live_engagement_fields(
+            self.class_id, self.session_id, self.ids[0]
+        )
+        silent_before = self.school.student_live_engagement_fields(
+            self.class_id, self.session_id, self.ids[2]
+        )
+        bonus = vote_bonus_adjustment(
+            self.school,
+            self.class_id,
+            "M1",
+            self.ids[0],
+            counted_runs_only=False,
+        )
+        self.assertGreater(bonus, 0)
+        self.assertEqual(
+            vote_bonus_adjustment(
+                self.school,
+                self.class_id,
+                "M1",
+                self.ids[2],
+                counted_runs_only=False,
+            ),
+            0.0,
+        )
+        rows_before = len(self._bonus_rows())
+        placed = self.school.add_staff_question_to_class_playlist(
+            self.class_id,
+            "M1",
+            "C2",
+            question_type="rank",
+            text="Rank these",
+            page_number=1,
+            options=["wifi", "socks", "chewing"],
+        )
+        option_ids = [row["id"] for row in (placed.get("item") or {}).get("rank_options") or []]
+        self.assertEqual(len(option_ids), 3)
+        self.school.ensure_live_session_items(self.session_id)
+        live_item = next(
+            row
+            for row in self.school.list_live_session_items(self.session_id)
+            if str((row.get("item") or {}).get("text") or "") == "Rank these"
+        )
+        published = self.school.publish_live_session_item(
+            self.session_id, int(live_item["id"]), publish_mode="individual"
+        )
+        prompt_id = int(published["prompt_id"])
+
+        def numerator(text: object) -> float:
+            return float(str(text or "0/0").split("/", 1)[0])
+
+        winner_reply = self.school.submit_live_prompt_response(
+            prompt_id, self.ids[0], {"order": option_ids}
+        )
+        silent_reply = self.school.submit_live_prompt_response(
+            prompt_id, self.ids[2], {"order": list(reversed(option_ids))}
+        )
+        winner_after = self.school.student_live_engagement_fields(
+            self.class_id, self.session_id, self.ids[0]
+        )
+        silent_after = self.school.student_live_engagement_fields(
+            self.class_id, self.session_id, self.ids[2]
+        )
+        self.assertEqual(winner_reply.get("engagement"), winner_after.get("tier1"))
+        self.assertEqual(silent_reply.get("engagement"), silent_after.get("tier1"))
+        self.assertEqual(len(self._bonus_rows()), rows_before)
+        self.assertEqual(
+            vote_bonus_adjustment(
+                self.school,
+                self.class_id,
+                "M1",
+                self.ids[0],
+                counted_runs_only=False,
+            ),
+            bonus,
+        )
+        winner_delta = numerator(winner_after.get("tier1")) - numerator(
+            winner_before.get("tier1")
+        )
+        silent_delta = numerator(silent_after.get("tier1")) - numerator(
+            silent_before.get("tier1")
+        )
+        self.assertGreater(winner_delta, 0)
+        self.assertEqual(winner_delta, silent_delta)
+        # A second bonus folded into the rank reply would stretch the winner only.
+        self.assertNotEqual(winner_delta, bonus)
+
+
 if __name__ == "__main__":
     unittest.main()
