@@ -154,7 +154,9 @@ function copyBoardThumbs(grid) {
     if (!(canvas instanceof HTMLCanvasElement)) return;
     const key = canvas.getAttribute("data-vote-board") || "";
     if (!key) return;
-    const source = document.querySelector(`[data-qboard-key="${CSS.escape(key)}"] canvas, canvas[data-board-key="${CSS.escape(key)}"]`);
+    const source = document.querySelector(
+      `button.wb-live-tile[data-board-key="${CSS.escape(key)}"] canvas, [data-qboard-key="${CSS.escape(key)}"] canvas, canvas[data-board-key="${CSS.escape(key)}"]`
+    );
     if (source instanceof HTMLCanvasElement && source.width && source.height) {
       canvas.width = source.width;
       canvas.height = source.height;
@@ -202,14 +204,9 @@ async function buildVote() {
   const order = (listing.options || [])
     .map((row) => String(row.id))
     .filter((id) => kept.has(id));
-  const images = {};
-  for (const id of order) {
-    const shot = snapshotFor(id);
-    if (shot) images[id] = shot;
-  }
   const payload = await hooks.api(
     `/api/staff/class/${classId}/live-items/${liveItemId}/make-vote-question`,
-    { method: "POST", body: JSON.stringify({ kept: order, images }) }
+    { method: "POST", body: JSON.stringify({ kept: order }) }
   );
   closeVotePicker();
   hooks.onBuilt(payload);

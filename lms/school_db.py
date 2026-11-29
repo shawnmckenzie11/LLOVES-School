@@ -3881,10 +3881,22 @@ class LovesDB:
             stored_map = {}
             saved = self.group_engagement_fractions(cid, run_key=run_key)
         cards: dict[int, dict[str, Any]] = {}
+        try:
+            from vote_build import vote_bonus_adjustment
+        except ImportError:
+            from lms.vote_build import vote_bonus_adjustment
         for sid in student_ids:
             tier = shift_fraction(
                 tier1_engagement_display(rollup_rows, sid),
-                live_card_bonus(self, sid_session, sid, events, run_key=run_key),
+                live_card_bonus(self, sid_session, sid, events, run_key=run_key)
+                + vote_bonus_adjustment(
+                    self,
+                    cid,
+                    "",
+                    sid,
+                    run_key=run_key,
+                    counted_runs_only=False,
+                ),
             )
             if active:
                 earned, possible = live_map.get(sid, (0, 0))

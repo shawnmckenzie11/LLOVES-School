@@ -36,8 +36,8 @@ def _stroke(stroke_id: str) -> list[dict]:
     ]
 
 
-class VotePickerTests(unittest.TestCase):
-    """Poll merge, Show Your Work boards, keep rules, and student payloads."""
+class VotePickerFixture(unittest.TestCase):
+    """Shared staff fixture and helpers for votable picker tests."""
 
     def setUp(self) -> None:
         """Staff fixture, four seats, live on M1 C2."""
@@ -124,6 +124,355 @@ class VotePickerTests(unittest.TestCase):
             json={"kept": kept, "images": images or {}},
         )
 
+    def _bonus_rows(self, source: str | None = None) -> list[dict]:
+        """Participation bonus rows for this class, no names."""
+        sql = """
+            SELECT question_key, student_id, source, answer_json, run_key, live_module
+            FROM participation_answers
+            WHERE class_id = ? AND source IN ('vote_bonus', 'win_bonus')
+        """
+        params: list = [self.class_id]
+        if source is not None:
+            sql += " AND source = ?"
+            params.append(source)
+        with self.school._lock:
+            rows = self.school.conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def _source_answer_count(self, question_key: str) -> int:
+        """How many non-bonus participation rows exist for one question."""
+        with self.school._lock:
+            row = self.school.conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM participation_answers
+                WHERE class_id = ? AND question_key = ?
+                  AND source NOT IN ('vote_bonus', 'win_bonus')
+                """,
+                (self.class_id, question_key),
+            ).fetchone()
+        return int(row["n"] or 0)
+
+    def _reopen_item(self, live_item_id: int) -> None:
+        """Flip a closed item back to active so it can be closed again."""
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE live_session_items
+                SET status = 'active', closed_at = NULL, updated_at = updated_at
+                WHERE id = ? AND live_session_id = ?
+                """,
+                (int(live_item_id), self.session_id),
+            )
+            self.school.conn.commit()
+
+    def _build_colour_vote(
+        self, *, texts: list[str], keep: list[str] | None = None, stem: str = "Favourite colour?"
+    ):
+        """Publish a votable poll, collect answers, and build the vote MC."""
+        self._add(
+            {
+                "type": "poll",
+                "text": stem,
+                "answer_with": "text",
+                "votable": True,
+                "vote_bonus": 0.25,
+                "win_bonus": 0.5,
+            }
+        )
+        source_prompt, source_live_id = self._publish(stem)
+        for sid, text in zip(self.ids, texts):
+            self.school.submit_live_prompt_response(source_prompt, sid, {"text": text})
+        listing = self._options(source_live_id).get_json()
+        options = listing["options"]
+        if keep is None:
+            kept = [row["id"] for row in options]
+        else:
+            wanted = {token.casefold() for token in keep}
+            kept = [row["id"] for row in options if row["text"].casefold() in wanted]
+        rv = self._build(source_live_id, kept)
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True))
+        placement = rv.get_json()["placement"]
+        vote_prompt, vote_live_id = self._publish(placement["item"]["text"])
+        return {
+            "source_live_id": source_live_id,
+            "source_prompt": source_prompt,
+            "source_item_id": str(
+                (self.school.get_live_session_item(self.session_id, source_live_id).get("item") or {}).get("item_id")
+                or (self.school.get_live_session_item(self.session_id, source_live_id).get("item") or {}).get("id")
+                or ""
+            ),
+            "source_placement": str(
+                self.school.get_live_session_item(self.session_id, source_live_id).get("placement_key") or ""
+            ),
+            "vote_prompt": vote_prompt,
+            "vote_live_id": vote_live_id,
+            "placement": placement,
+            "options": [row for row in options if row["id"] in kept],
+        }
+
+    def _use_real_session(self) -> None:
+        """End the test run and open a counted live class on the same roster."""
+        with self.school._lock:
+            row = self.school.conn.execute(
+                "SELECT teacher_user_id FROM live_class_sessions WHERE id = ?",
+                (self.session_id,),
+            ).fetchone()
+        teacher_id = int(row["teacher_user_id"])
+        self.school.end_live_class_session(self.session_id, record_participation=False)
+        live = self.school.start_live_class_session(
+            self.class_id, teacher_id, is_test=False
+        )
+        self.session_id = int(live["id"])
+        self.client.post(
+            f"/api/live-sessions/{self.session_id}/teacher-state",
+            json={"live_module": "M1", "live_slot": "C2", "stage": "round"},
+        )
+        for name, sid in zip(("S1", "S2", "S3", "S4"), self.ids):
+            self.school.join_live_class_session(self.session_id, sid, codename=name)
+
+    def _placement_count(self) -> int:
+        """Playlist rows for this class."""
+        with self.school._lock:
+            row = self.school.conn.execute(
+                "SELECT COUNT(*) AS n FROM class_live_playlist_placements WHERE class_id = ?",
+                (self.class_id,),
+            ).fetchone()
+        return int(row["n"])
+
+
+class VotePickerTests(VotePickerFixture):
+    """Poll merge, Show Your Work boards, keep rules, and student payloads."""
+
+    def test_vote_close_awards_voting_and_winning_bonuses_once(self) -> None:
+        """Voters get 0.25 once. Authors of the top answer get 0.5 once."""
+        built = self._build_colour_vote(texts=["blue", "red", "green"], keep=["blue", "red", "green"])
+        # Option order follows the picker. Map letters to texts.
+        letters = {row["text"].casefold(): "ABC"[index] for index, row in enumerate(built["options"])}
+        # Three votes for blue, none for the others, so blue wins.
+        blue = letters["blue"]
+        self.school.submit_live_prompt_response(built["vote_prompt"], self.ids[0], {"choice": blue})
+        self.school.submit_live_prompt_response(built["vote_prompt"], self.ids[1], {"choice": blue})
+        self.school.submit_live_prompt_response(built["vote_prompt"], self.ids[2], {"choice": blue})
+        closed = self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        self.assertEqual(closed["status"], "closed")
+        voting = self._bonus_rows("vote_bonus")
+        winning = self._bonus_rows("win_bonus")
+        self.assertEqual(len(voting), 3)
+        self.assertEqual({row["student_id"] for row in voting}, set(self.ids[:3]))
+        self.assertTrue(all(json.loads(row["answer_json"]).get("points") == 0.25 for row in voting))
+        # Only the author of the blue card wins. That is ids[0].
+        self.assertEqual({row["student_id"] for row in winning}, {self.ids[0]})
+        self.assertEqual(json.loads(winning[0]["answer_json"]).get("points"), 0.5)
+        vote_keys = {row["question_key"] for row in voting + winning}
+        source_key = f"item:{built['source_placement']}"
+        self.assertTrue(all(key != source_key and key.startswith("item:") for key in vote_keys))
+        # Source-question rows are not written or altered at close.
+        self.assertEqual(self._source_answer_count(source_key), 0)
+        # Re-close after a reopen and a re-vote must not stack.
+        self._reopen_item(built["vote_live_id"])
+        self.school.submit_live_prompt_response(built["vote_prompt"], self.ids[0], {"choice": blue})
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        self.assertEqual(len(self._bonus_rows("vote_bonus")), 3)
+        self.assertEqual(len(self._bonus_rows("win_bonus")), 1)
+        self._reopen_item(built["vote_live_id"])
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        self.assertEqual(len(self._bonus_rows("vote_bonus")), 3)
+        self.assertEqual(len(self._bonus_rows("win_bonus")), 1)
+
+    def test_tied_top_answers_all_win(self) -> None:
+        """Every tied top answer counts as a win."""
+        built = self._build_colour_vote(texts=["blue", "red", "green"], keep=["blue", "red", "green"])
+        letters = {row["text"].casefold(): "ABC"[index] for index, row in enumerate(built["options"])}
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[1], {"choice": letters["red"]}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        voting = self._bonus_rows("vote_bonus")
+        winning = self._bonus_rows("win_bonus")
+        self.assertEqual({row["student_id"] for row in voting}, set(self.ids[:2]))
+        self.assertEqual({row["student_id"] for row in winning}, set(self.ids[:2]))
+        self.assertEqual(len(voting), 2)
+        self.assertEqual(len(winning), 2)
+
+    def test_removing_source_or_vote_wipes_bonus_rows(self) -> None:
+        """wipe_removed_question drops bonus rows in the same transaction."""
+        from board_poll_score import wipe_removed_question
+
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(built["options"])}
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[1], {"choice": letters["blue"]}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        self.assertGreater(len(self._bonus_rows()), 0)
+        vote_item = self.school.get_live_session_item(self.session_id, built["vote_live_id"])
+        vote_item_id = str((vote_item.get("item") or {}).get("item_id") or (vote_item.get("item") or {}).get("id") or "")
+        # A live-style row on the source must survive wiping the vote.
+        source_key = f"item:{built['source_placement']}"
+        with self.school._lock:
+            session = self.school.conn.execute(
+                "SELECT run_key FROM live_class_sessions WHERE id = ?",
+                (self.session_id,),
+            ).fetchone()
+            self.school.conn.execute(
+                """
+                INSERT INTO participation_answers (
+                    class_id, run_key, live_module, question_key, student_id,
+                    source, answer_json, answered_at
+                ) VALUES (?, ?, 'M1', ?, ?, 'live', '{"text":"blue"}', '2026-11-29T03:00:00')
+                """,
+                (self.class_id, str(session["run_key"] or ""), source_key, self.ids[0]),
+            )
+            self.school.conn.commit()
+        wipe_removed_question(self.school, self.class_id, vote_item_id)
+        self.assertEqual(self._bonus_rows(), [])
+        self.assertEqual(self._source_answer_count(source_key), 1)
+
+        # Rebuild a second vote and prove wiping the source also drops bonuses.
+        built2 = self._build_colour_vote(
+            texts=["blue", "red"], keep=["blue", "red"], stem="Second colour poll?"
+        )
+        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(built2["options"])}
+        self.school.submit_live_prompt_response(
+            built2["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            built2["vote_prompt"], self.ids[1], {"choice": letters["red"]}
+        )
+        self.school.close_live_session_item(self.session_id, built2["vote_live_id"])
+        self.assertGreater(len(self._bonus_rows()), 0)
+        wipe_removed_question(self.school, self.class_id, built2["source_item_id"])
+        self.assertEqual(self._bonus_rows(), [])
+
+    def test_end_class_counts_bonuses_and_catchup_skips_the_vote(self) -> None:
+        """Bonuses add to answered after End. The vote is not a catch-up item."""
+        from participation_weight import item_counts_for_participation
+        from vote_build import vote_bonus_adjustment
+
+        self._use_real_session()
+        self._add(
+            {
+                "type": "mc",
+                "text": "2+2",
+                "options": ["1", "2", "3", "4"],
+                "correct_index": 3,
+            }
+        )
+        mc_prompt, _mc_live = self._publish("2+2")
+        for sid in self.ids:
+            self.school.submit_live_prompt_response(mc_prompt, sid, {"choice": "D"})
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(built["options"])}
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[1], {"choice": letters["blue"]}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        vote_placement = str(built["placement"].get("placement_key") or "")
+        before_end = len(self._bonus_rows())
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        self.assertEqual(len(self._bonus_rows()), before_end)
+        vote_item = built["placement"]["item"]
+        self.assertFalse(item_counts_for_participation("mc", vote_item))
+        pairs = self.school.participation_module_counted_pairs(self.class_id, "M1")
+        vote_key = f"item:{vote_placement}"
+        self.assertFalse(any(vote_key in pair for pair in pairs))
+        offered = self.school._individual_module_offered(self.class_id, "M1")
+        self.assertGreaterEqual(offered, 1)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M1", self.ids[0]), 0.75)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M1", self.ids[1]), 0.25)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M1", self.ids[2]), 0.0)
+        winner_answered = self.school.participation_student_module_answered(
+            self.class_id, "M1", self.ids[0]
+        )
+        voter_only = self.school.participation_student_module_answered(
+            self.class_id, "M1", self.ids[1]
+        )
+        silent = self.school.participation_student_module_answered(
+            self.class_id, "M1", self.ids[2]
+        )
+        self.assertEqual(winner_answered, silent + 0.75)
+        self.assertEqual(voter_only, silent + 0.25)
+        self.assertGreaterEqual(silent, 1)
+        links = self.school.list_catchup_links(self.class_id)
+        self.assertTrue(links)
+        token = str(links[0]["token"])
+        for sid in self.ids[:3]:
+            questions = self.school.catchup_questions(token, sid)
+            stems = [str((q.get("content") or {}).get("text") or "") for q in questions]
+            self.assertFalse(any(stem.startswith("Vote:") for stem in stems))
+            self.assertFalse(
+                any((q.get("content") or {}).get("vote_source") for q in questions)
+            )
+
+    def test_end_class_counts_bonuses_on_the_vote_module_not_the_current_one(self) -> None:
+        """Vote in M6, then switch to M7: End still counts the bonuses in M6."""
+        from vote_build import vote_bonus_adjustment
+
+        self._use_real_session()
+        self.client.post(
+            f"/api/live-sessions/{self.session_id}/teacher-state",
+            json={"live_module": "M6", "live_slot": "C2", "stage": "round"},
+        )
+        added = self.client.post(
+            f"/api/staff/class/{self.class_id}/live-lessons/M6/C2/add-question",
+            json={
+                "type": "poll",
+                "text": "Favourite colour?",
+                "answer_with": "text",
+                "votable": True,
+                "vote_bonus": 0.25,
+                "win_bonus": 0.5,
+            },
+        )
+        self.assertLess(added.status_code, 400, added.get_data(as_text=True))
+        source_prompt, source_live_id = self._publish("Favourite colour?")
+        self.school.submit_live_prompt_response(source_prompt, self.ids[0], {"text": "blue"})
+        self.school.submit_live_prompt_response(source_prompt, self.ids[1], {"text": "red"})
+        listing = self._options(source_live_id).get_json()
+        options = listing["options"]
+        kept = [row["id"] for row in options]
+        built = self._build(source_live_id, kept)
+        self.assertEqual(built.status_code, 200, built.get_data(as_text=True))
+        placement = built.get_json()["placement"]
+        self.assertEqual(str(placement.get("module") or "").upper(), "M6")
+        vote_prompt, vote_live_id = self._publish(placement["item"]["text"])
+        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(options)}
+        self.school.submit_live_prompt_response(
+            vote_prompt, self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            vote_prompt, self.ids[1], {"choice": letters["blue"]}
+        )
+        self.client.post(
+            f"/api/live-sessions/{self.session_id}/teacher-state",
+            json={"live_module": "M7", "live_slot": "C2", "stage": "round"},
+        )
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        rows = self._bonus_rows()
+        self.assertGreater(len(rows), 0)
+        self.assertEqual({str(row["live_module"] or "").upper() for row in rows}, {"M6"})
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M6", self.ids[0]), 0.75)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M6", self.ids[1]), 0.25)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M7", self.ids[0]), 0.0)
+        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M7", self.ids[1]), 0.0)
+        self.assertEqual(
+            self.school.participation_student_module_answered(self.class_id, "M6", self.ids[0]),
+            self.school.participation_student_module_answered(self.class_id, "M6", self.ids[2]) + 0.75,
+        )
+        self.assertEqual(
+            self.school.participation_student_module_answered(self.class_id, "M7", self.ids[0]),
+            self.school.participation_student_module_answered(self.class_id, "M7", self.ids[2]),
+        )
+
     def test_parse_bonus_snaps_and_rejects_the_range(self) -> None:
         """0.25 is the default. Values snap to 0.05 and stay in 0..1."""
         from vote_build import parse_bonus
@@ -171,15 +520,6 @@ class VotePickerTests(unittest.TestCase):
         again = self._options(item_id)
         self.assertEqual(again.status_code, 200)
         self.assertEqual(self._placement_count(), before)
-
-    def _placement_count(self) -> int:
-        """Playlist rows for this class."""
-        with self.school._lock:
-            row = self.school.conn.execute(
-                "SELECT COUNT(*) AS n FROM class_live_playlist_placements WHERE class_id = ?",
-                (self.class_id,),
-            ).fetchone()
-        return int(row["n"])
 
     def test_poll_build_keeps_only_selected_and_strips_student_fields(self) -> None:
         """The MC has only the kept texts, no key, and no names in student state."""
@@ -336,6 +676,7 @@ class VotePickerTests(unittest.TestCase):
         self.assertEqual(len(options), 2)
         self.assertTrue(all(row["kind"] == "board" for row in options))
         self.assertTrue(all(row["names"] for row in options))
+        self.assertTrue(all(str(row.get("image_url") or "").startswith("/api/live-sessions/") for row in options))
         blocked = self._build(item_id, [options[0]["id"]], images={})
         self.assertEqual(blocked.status_code, 400)
         kept = [row["id"] for row in options]
@@ -349,11 +690,17 @@ class VotePickerTests(unittest.TestCase):
         self.assertEqual(item["type"], "mc")
         urls = item.get("options_image_urls") or []
         self.assertEqual(len([url for url in urls if url]), 2)
+        for url in urls:
+            self.assertIn("/board-snapshots/", url)
+            self.assertNotIn("data:", url)
+            self.assertNotIn("live-question-images", url)
+        payload = json.dumps(item)
+        self.assertNotIn("data:image", payload)
         cleaned = self.school._student_public_item_payload(item)
         self.assertEqual(len(cleaned.get("options_image_urls") or []), 2)
         self.assertNotIn("vote_option_sources", cleaned)
         for name in ("S1", "S2", "S3", "S4"):
-            self.assertNotIn(name, json.dumps(cleaned.get("options") or []))
+            self.assertNotIn(name, json.dumps(cleaned))
 
     def test_not_votable_or_missing_item_is_rejected(self) -> None:
         """A plain MC cannot open the picker."""
@@ -460,345 +807,6 @@ class VotePickerTests(unittest.TestCase):
         self.assertNotIn("sessionStorage", picker)
         self.assertIn("Pick answers for the vote", (LMS_DIR / "templates" / "staff" / "course.html").read_text(encoding="utf-8"))
         self.assertIn("Start a vote", (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8"))
-
-
-    def _bonus_rows(self, source: str | None = None) -> list[dict]:
-        """Participation bonus rows for this class, no names."""
-        sql = """
-            SELECT question_key, student_id, source, answer_json, run_key, live_module
-            FROM participation_answers
-            WHERE class_id = ? AND source IN ('vote_bonus', 'win_bonus')
-        """
-        params: list = [self.class_id]
-        if source is not None:
-            sql += " AND source = ?"
-            params.append(source)
-        with self.school._lock:
-            rows = self.school.conn.execute(sql, params).fetchall()
-        return [dict(row) for row in rows]
-
-    def _source_answer_count(self, question_key: str) -> int:
-        """How many non-bonus participation rows exist for one question."""
-        with self.school._lock:
-            row = self.school.conn.execute(
-                """
-                SELECT COUNT(*) AS n FROM participation_answers
-                WHERE class_id = ? AND question_key = ?
-                  AND source NOT IN ('vote_bonus', 'win_bonus')
-                """,
-                (self.class_id, question_key),
-            ).fetchone()
-        return int(row["n"] or 0)
-
-    def _reopen_item(self, live_item_id: int) -> None:
-        """Flip a closed item back to active so it can be closed again."""
-        with self.school._lock:
-            self.school.conn.execute(
-                """
-                UPDATE live_session_items
-                SET status = 'active', closed_at = NULL, updated_at = updated_at
-                WHERE id = ? AND live_session_id = ?
-                """,
-                (int(live_item_id), self.session_id),
-            )
-            self.school.conn.commit()
-
-    def _build_colour_vote(
-        self, *, texts: list[str], keep: list[str] | None = None, stem: str = "Favourite colour?"
-    ):
-        """Publish a votable poll, collect answers, and build the vote MC."""
-        self._add(
-            {
-                "type": "poll",
-                "text": stem,
-                "answer_with": "text",
-                "votable": True,
-                "vote_bonus": 0.25,
-                "win_bonus": 0.5,
-            }
-        )
-        source_prompt, source_live_id = self._publish(stem)
-        for sid, text in zip(self.ids, texts):
-            self.school.submit_live_prompt_response(source_prompt, sid, {"text": text})
-        listing = self._options(source_live_id).get_json()
-        options = listing["options"]
-        if keep is None:
-            kept = [row["id"] for row in options]
-        else:
-            wanted = {token.casefold() for token in keep}
-            kept = [row["id"] for row in options if row["text"].casefold() in wanted]
-        rv = self._build(source_live_id, kept)
-        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True))
-        placement = rv.get_json()["placement"]
-        vote_prompt, vote_live_id = self._publish(placement["item"]["text"])
-        return {
-            "source_live_id": source_live_id,
-            "source_prompt": source_prompt,
-            "source_item_id": str(
-                (self.school.get_live_session_item(self.session_id, source_live_id).get("item") or {}).get("item_id")
-                or (self.school.get_live_session_item(self.session_id, source_live_id).get("item") or {}).get("id")
-                or ""
-            ),
-            "source_placement": str(
-                self.school.get_live_session_item(self.session_id, source_live_id).get("placement_key") or ""
-            ),
-            "vote_prompt": vote_prompt,
-            "vote_live_id": vote_live_id,
-            "placement": placement,
-            "options": [row for row in options if row["id"] in kept],
-        }
-
-    def test_vote_close_awards_voting_and_winning_bonuses_once(self) -> None:
-        """Voters get 0.25 once. Authors of the top answer get 0.5 once."""
-        built = self._build_colour_vote(texts=["blue", "red", "green"], keep=["blue", "red", "green"])
-        # Option order follows the picker. Map letters to texts.
-        letters = {row["text"].casefold(): "ABC"[index] for index, row in enumerate(built["options"])}
-        # Three votes for blue, none for the others, so blue wins.
-        blue = letters["blue"]
-        self.school.submit_live_prompt_response(built["vote_prompt"], self.ids[0], {"choice": blue})
-        self.school.submit_live_prompt_response(built["vote_prompt"], self.ids[1], {"choice": blue})
-        self.school.submit_live_prompt_response(built["vote_prompt"], self.ids[2], {"choice": blue})
-        closed = self.school.close_live_session_item(self.session_id, built["vote_live_id"])
-        self.assertEqual(closed["status"], "closed")
-        voting = self._bonus_rows("vote_bonus")
-        winning = self._bonus_rows("win_bonus")
-        self.assertEqual(len(voting), 3)
-        self.assertEqual({row["student_id"] for row in voting}, set(self.ids[:3]))
-        self.assertTrue(all(json.loads(row["answer_json"]).get("points") == 0.25 for row in voting))
-        # Only the author of the blue card wins. That is ids[0].
-        self.assertEqual({row["student_id"] for row in winning}, {self.ids[0]})
-        self.assertEqual(json.loads(winning[0]["answer_json"]).get("points"), 0.5)
-        vote_keys = {row["question_key"] for row in voting + winning}
-        source_key = f"item:{built['source_placement']}"
-        self.assertTrue(all(key != source_key and key.startswith("item:") for key in vote_keys))
-        # Source-question rows are not written or altered at close.
-        self.assertEqual(self._source_answer_count(source_key), 0)
-        # Re-close after a reopen and a re-vote must not stack.
-        self._reopen_item(built["vote_live_id"])
-        self.school.submit_live_prompt_response(built["vote_prompt"], self.ids[0], {"choice": blue})
-        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
-        self.assertEqual(len(self._bonus_rows("vote_bonus")), 3)
-        self.assertEqual(len(self._bonus_rows("win_bonus")), 1)
-        self._reopen_item(built["vote_live_id"])
-        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
-        self.assertEqual(len(self._bonus_rows("vote_bonus")), 3)
-        self.assertEqual(len(self._bonus_rows("win_bonus")), 1)
-
-    def test_tied_top_answers_all_win(self) -> None:
-        """Every tied top answer counts as a win."""
-        built = self._build_colour_vote(texts=["blue", "red", "green"], keep=["blue", "red", "green"])
-        letters = {row["text"].casefold(): "ABC"[index] for index, row in enumerate(built["options"])}
-        self.school.submit_live_prompt_response(
-            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
-        )
-        self.school.submit_live_prompt_response(
-            built["vote_prompt"], self.ids[1], {"choice": letters["red"]}
-        )
-        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
-        voting = self._bonus_rows("vote_bonus")
-        winning = self._bonus_rows("win_bonus")
-        self.assertEqual({row["student_id"] for row in voting}, set(self.ids[:2]))
-        self.assertEqual({row["student_id"] for row in winning}, set(self.ids[:2]))
-        self.assertEqual(len(voting), 2)
-        self.assertEqual(len(winning), 2)
-
-    def test_removing_source_or_vote_wipes_bonus_rows(self) -> None:
-        """wipe_removed_question drops bonus rows in the same transaction."""
-        from board_poll_score import wipe_removed_question
-
-        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
-        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(built["options"])}
-        self.school.submit_live_prompt_response(
-            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
-        )
-        self.school.submit_live_prompt_response(
-            built["vote_prompt"], self.ids[1], {"choice": letters["blue"]}
-        )
-        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
-        self.assertGreater(len(self._bonus_rows()), 0)
-        vote_item = self.school.get_live_session_item(self.session_id, built["vote_live_id"])
-        vote_item_id = str((vote_item.get("item") or {}).get("item_id") or (vote_item.get("item") or {}).get("id") or "")
-        # A live-style row on the source must survive wiping the vote.
-        source_key = f"item:{built['source_placement']}"
-        with self.school._lock:
-            session = self.school.conn.execute(
-                "SELECT run_key FROM live_class_sessions WHERE id = ?",
-                (self.session_id,),
-            ).fetchone()
-            self.school.conn.execute(
-                """
-                INSERT INTO participation_answers (
-                    class_id, run_key, live_module, question_key, student_id,
-                    source, answer_json, answered_at
-                ) VALUES (?, ?, 'M1', ?, ?, 'live', '{"text":"blue"}', '2026-11-29T03:00:00')
-                """,
-                (self.class_id, str(session["run_key"] or ""), source_key, self.ids[0]),
-            )
-            self.school.conn.commit()
-        wipe_removed_question(self.school, self.class_id, vote_item_id)
-        self.assertEqual(self._bonus_rows(), [])
-        self.assertEqual(self._source_answer_count(source_key), 1)
-
-        # Rebuild a second vote and prove wiping the source also drops bonuses.
-        built2 = self._build_colour_vote(
-            texts=["blue", "red"], keep=["blue", "red"], stem="Second colour poll?"
-        )
-        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(built2["options"])}
-        self.school.submit_live_prompt_response(
-            built2["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
-        )
-        self.school.submit_live_prompt_response(
-            built2["vote_prompt"], self.ids[1], {"choice": letters["red"]}
-        )
-        self.school.close_live_session_item(self.session_id, built2["vote_live_id"])
-        self.assertGreater(len(self._bonus_rows()), 0)
-        wipe_removed_question(self.school, self.class_id, built2["source_item_id"])
-        self.assertEqual(self._bonus_rows(), [])
-
-
-    def _use_real_session(self) -> None:
-        """End the test run and open a counted live class on the same roster."""
-        with self.school._lock:
-            row = self.school.conn.execute(
-                "SELECT teacher_user_id FROM live_class_sessions WHERE id = ?",
-                (self.session_id,),
-            ).fetchone()
-        teacher_id = int(row["teacher_user_id"])
-        self.school.end_live_class_session(self.session_id, record_participation=False)
-        live = self.school.start_live_class_session(
-            self.class_id, teacher_id, is_test=False
-        )
-        self.session_id = int(live["id"])
-        self.client.post(
-            f"/api/live-sessions/{self.session_id}/teacher-state",
-            json={"live_module": "M1", "live_slot": "C2", "stage": "round"},
-        )
-        for name, sid in zip(("S1", "S2", "S3", "S4"), self.ids):
-            self.school.join_live_class_session(self.session_id, sid, codename=name)
-
-    def test_end_class_counts_bonuses_and_catchup_skips_the_vote(self) -> None:
-        """Bonuses add to answered after End. The vote is not a catch-up item."""
-        from participation_weight import item_counts_for_participation
-        from vote_build import vote_bonus_adjustment
-
-        self._use_real_session()
-        self._add(
-            {
-                "type": "mc",
-                "text": "2+2",
-                "options": ["1", "2", "3", "4"],
-                "correct_index": 3,
-            }
-        )
-        mc_prompt, _mc_live = self._publish("2+2")
-        for sid in self.ids:
-            self.school.submit_live_prompt_response(mc_prompt, sid, {"choice": "D"})
-        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
-        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(built["options"])}
-        self.school.submit_live_prompt_response(
-            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
-        )
-        self.school.submit_live_prompt_response(
-            built["vote_prompt"], self.ids[1], {"choice": letters["blue"]}
-        )
-        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
-        vote_placement = str(built["placement"].get("placement_key") or "")
-        before_end = len(self._bonus_rows())
-        self.school.end_live_class_session(self.session_id, record_participation=True)
-        self.assertEqual(len(self._bonus_rows()), before_end)
-        vote_item = built["placement"]["item"]
-        self.assertFalse(item_counts_for_participation("mc", vote_item))
-        pairs = self.school.participation_module_counted_pairs(self.class_id, "M1")
-        vote_key = f"item:{vote_placement}"
-        self.assertFalse(any(vote_key in pair for pair in pairs))
-        offered = self.school._individual_module_offered(self.class_id, "M1")
-        self.assertGreaterEqual(offered, 1)
-        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M1", self.ids[0]), 0.75)
-        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M1", self.ids[1]), 0.25)
-        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M1", self.ids[2]), 0.0)
-        winner_answered = self.school.participation_student_module_answered(
-            self.class_id, "M1", self.ids[0]
-        )
-        voter_only = self.school.participation_student_module_answered(
-            self.class_id, "M1", self.ids[1]
-        )
-        silent = self.school.participation_student_module_answered(
-            self.class_id, "M1", self.ids[2]
-        )
-        self.assertEqual(winner_answered, silent + 0.75)
-        self.assertEqual(voter_only, silent + 0.25)
-        self.assertGreaterEqual(silent, 1)
-        links = self.school.list_catchup_links(self.class_id)
-        self.assertTrue(links)
-        token = str(links[0]["token"])
-        for sid in self.ids[:3]:
-            questions = self.school.catchup_questions(token, sid)
-            stems = [str((q.get("content") or {}).get("text") or "") for q in questions]
-            self.assertFalse(any(stem.startswith("Vote:") for stem in stems))
-            self.assertFalse(
-                any((q.get("content") or {}).get("vote_source") for q in questions)
-            )
-
-    def test_end_class_counts_bonuses_on_the_vote_module_not_the_current_one(self) -> None:
-        """Vote in M6, then switch to M7: End still counts the bonuses in M6."""
-        from vote_build import vote_bonus_adjustment
-
-        self._use_real_session()
-        self.client.post(
-            f"/api/live-sessions/{self.session_id}/teacher-state",
-            json={"live_module": "M6", "live_slot": "C2", "stage": "round"},
-        )
-        added = self.client.post(
-            f"/api/staff/class/{self.class_id}/live-lessons/M6/C2/add-question",
-            json={
-                "type": "poll",
-                "text": "Favourite colour?",
-                "answer_with": "text",
-                "votable": True,
-                "vote_bonus": 0.25,
-                "win_bonus": 0.5,
-            },
-        )
-        self.assertLess(added.status_code, 400, added.get_data(as_text=True))
-        source_prompt, source_live_id = self._publish("Favourite colour?")
-        self.school.submit_live_prompt_response(source_prompt, self.ids[0], {"text": "blue"})
-        self.school.submit_live_prompt_response(source_prompt, self.ids[1], {"text": "red"})
-        listing = self._options(source_live_id).get_json()
-        options = listing["options"]
-        kept = [row["id"] for row in options]
-        built = self._build(source_live_id, kept)
-        self.assertEqual(built.status_code, 200, built.get_data(as_text=True))
-        placement = built.get_json()["placement"]
-        self.assertEqual(str(placement.get("module") or "").upper(), "M6")
-        vote_prompt, vote_live_id = self._publish(placement["item"]["text"])
-        letters = {row["text"].casefold(): "AB"[index] for index, row in enumerate(options)}
-        self.school.submit_live_prompt_response(
-            vote_prompt, self.ids[0], {"choice": letters["blue"]}
-        )
-        self.school.submit_live_prompt_response(
-            vote_prompt, self.ids[1], {"choice": letters["blue"]}
-        )
-        self.client.post(
-            f"/api/live-sessions/{self.session_id}/teacher-state",
-            json={"live_module": "M7", "live_slot": "C2", "stage": "round"},
-        )
-        self.school.end_live_class_session(self.session_id, record_participation=True)
-        rows = self._bonus_rows()
-        self.assertGreater(len(rows), 0)
-        self.assertEqual({str(row["live_module"] or "").upper() for row in rows}, {"M6"})
-        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M6", self.ids[0]), 0.75)
-        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M6", self.ids[1]), 0.25)
-        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M7", self.ids[0]), 0.0)
-        self.assertEqual(vote_bonus_adjustment(self.school, self.class_id, "M7", self.ids[1]), 0.0)
-        self.assertEqual(
-            self.school.participation_student_module_answered(self.class_id, "M6", self.ids[0]),
-            self.school.participation_student_module_answered(self.class_id, "M6", self.ids[2]) + 0.75,
-        )
-        self.assertEqual(
-            self.school.participation_student_module_answered(self.class_id, "M7", self.ids[0]),
-            self.school.participation_student_module_answered(self.class_id, "M7", self.ids[2]),
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

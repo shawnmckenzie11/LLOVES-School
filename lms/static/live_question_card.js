@@ -373,6 +373,51 @@ export function liveQuestionHeadHtml(content, fallbackKind, formatQuestionHtml) 
  * @param {string} submitLabel Submit button text.
  * @returns {string}
  */
+/**
+ * Image tiles for a vote (or any image-only MC). Letters sit in the
+ * corner. No names are rendered.
+ * @param {{
+ *   images: string[],
+ *   labels?: string[],
+ *   current?: string,
+ *   thumbnail?: boolean,
+ *   interactive?: boolean,
+ * }} opts
+ * @returns {string}
+ */
+export function voteOptionTilesHtml(opts) {
+  const images = Array.isArray(opts?.images) ? opts.images : [];
+  const labels = Array.isArray(opts?.labels) ? opts.labels : [];
+  const current = String(opts?.current || "—");
+  const thumbnail = Boolean(opts?.thumbnail);
+  const interactive = opts?.interactive !== false;
+  const count = Math.max(images.length, labels.length);
+  const letters = "ABCDEF";
+  const parts = [];
+  for (let index = 0; index < count && index < 6; index += 1) {
+    const letter = letters.charAt(index) || String(index + 1);
+    const label = String(labels[index] || letter);
+    const image = String(images[index] || "").trim();
+    const selected = label === current ? " is-selected" : "";
+    const img = image
+      ? `<img src="${escapeText(image)}" alt="">`
+      : `<span class="vote-option-tile-empty"></span>`;
+    const letterHtml = `<span class="vote-option-tile-letter" aria-hidden="true">${letter}</span>`;
+    if (interactive) {
+      parts.push(
+        `<button type="button" class="prompt-choice vote-option-tile${selected}" data-live-choice="${escapeText(
+          label
+        )}">${letterHtml}${img}</button>`
+      );
+    } else {
+      parts.push(
+        `<div class="vote-option-tile${selected}" data-vote-letter="${letter}">${letterHtml}${img}</div>`
+      );
+    }
+  }
+  return `<div class="vote-option-tiles${thumbnail ? " is-thumb" : ""}">${parts.join("")}</div>`;
+}
+
 export function liveAnswerControlsHtml(kind, content, action, current, submitLabel) {
   const body = content && typeof content === "object" ? content : {};
   if (kind === "mc" || kind === "poll") {
@@ -381,6 +426,14 @@ export function liveAnswerControlsHtml(kind, content, action, current, submitLab
     const optionImages = Array.isArray(body.options_image_urls)
       ? body.options_image_urls
       : [];
+    const hasHtml = optionsHtml.some((row) => String(row || "").trim());
+    const hasImages = optionImages.some((row) => String(row || "").trim());
+    if (hasImages && !hasHtml) {
+      return `<div class="student-live-answer-controls" data-live-action="${action}">
+      ${voteOptionTilesHtml({ images: optionImages, labels: choices, current, thumbnail: false, interactive: true })}
+      <button type="button" class="prompt-submit" data-live-submit="${action}">${submitLabel}</button>
+    </div>`;
+    }
     return `<div class="student-live-answer-controls" data-live-action="${action}">
       ${choices
         .map(

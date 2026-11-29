@@ -170,6 +170,7 @@ const meAvatarEl = document.getElementById("me-avatar");
 const meNameEl = document.getElementById("me-name");
 const meChipEl = document.getElementById("me-meet-chip");
 const meEngagementEl = document.getElementById("me-engagement");
+const meEngagementFlashEl = document.getElementById("me-engagement-flash");
 const meGroupEngagementEl = document.getElementById("me-group-engagement");
 const meRankEl = document.getElementById("me-rank");
 const meRankValueEl = document.getElementById("me-rank-value");
@@ -762,6 +763,72 @@ function pts(value) {
  * Updates identity + stats nodes only — never remounts Save View.
  * @param {any} payload
  */
+/** @type {string} */
+let lastEngagementText = "";
+/** @type {number} */
+let engagementFlashTimer = 0;
+
+/**
+ * Numerator of an ``earned/possible`` label, including tenths.
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function engagementNumerator(value) {
+  const text = String(value || "");
+  const left = text.split("/")[0];
+  const number = Number(left);
+  return Number.isFinite(number) ? number : null;
+}
+
+/**
+ * True when a live engagement label is a valid fraction, including decimals.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isEngagementFraction(value) {
+  return /^\d+(?:\.\d+)?\/\d+$/.test(String(value || ""));
+}
+
+/**
+ * Briefly show the awarded bonus next to the engagement total.
+ * @param {number} delta
+ */
+function flashEngagementBonus(delta) {
+  if (!meEngagementFlashEl || !(delta > 0)) return;
+  const shown = Number(delta.toFixed(2));
+  meEngagementFlashEl.textContent = `+${String(shown)}`;
+  meEngagementFlashEl.hidden = false;
+  if (engagementFlashTimer) window.clearTimeout(engagementFlashTimer);
+  engagementFlashTimer = window.setTimeout(() => {
+    meEngagementFlashEl.hidden = true;
+    meEngagementFlashEl.textContent = "";
+  }, 1400);
+}
+
+/**
+ * Paint the engagement chip, flashing a bonus when the numerator gains a fraction.
+ * @param {unknown} next
+ */
+function paintEngagementChip(next) {
+  if (!meEngagementEl) return;
+  const text = String(next || "0/0");
+  const prevN = engagementNumerator(lastEngagementText);
+  const nextN = engagementNumerator(text);
+  meEngagementEl.textContent = text;
+  if (
+    lastEngagementText &&
+    prevN != null &&
+    nextN != null &&
+    nextN > prevN + 1e-9
+  ) {
+    const delta = Math.round((nextN - prevN) * 100) / 100;
+    if (Math.abs(delta - Math.round(delta)) > 1e-9) {
+      flashEngagementBonus(delta);
+    }
+  }
+  lastEngagementText = text;
+}
+
 function paintMe(payload) {
   if (!meEl) return;
   const me = payload.me || {};
@@ -776,9 +843,7 @@ function paintMe(payload) {
     if (chip) meChipEl.title = "Meet window only";
     else meChipEl.removeAttribute("title");
   }
-  if (meEngagementEl) {
-    meEngagementEl.textContent = String(me.engagement || "0/0");
-  }
+  paintEngagementChip(me.engagement || "0/0");
   if (meGroupEngagementEl) {
     meGroupEngagementEl.textContent = String(me.group_engagement || "0/0");
   }
@@ -7046,9 +7111,9 @@ function ensureStudentNewsWire(sessionId) {
       if (event && event.type === "engagement_self") {
         const meId = Number(lastStudentPayload?.me?.id) || 0;
         if (Number(event.student_id) !== meId) return;
-        const fraction = (value) => /^\d+\/\d+$/.test(String(value || ""));
-        if (fraction(event.engagement) && meEngagementEl) {
-          meEngagementEl.textContent = String(event.engagement);
+        const fraction = isEngagementFraction;
+        if (fraction(event.engagement)) {
+          paintEngagementChip(event.engagement);
           if (lastStudentPayload?.me) lastStudentPayload.me.engagement = String(event.engagement);
         }
         if (fraction(event.group_engagement) && meGroupEngagementEl) {

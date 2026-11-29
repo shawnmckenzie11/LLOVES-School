@@ -977,7 +977,16 @@ def live_card_bonus(
     return bonus
 
 
-def shift_fraction(text: str, add: int) -> str:
+def _count_label(value: float | int) -> str:
+    """Format a numerator so 3 stays 3 and 0.25 stays 0.25."""
+    number = float(value or 0)
+    if abs(number - round(number)) < 1e-9:
+        return str(int(round(number)))
+    text = f"{round(number, 2):.2f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def shift_fraction(text: str, add: float | int) -> str:
     """Add earned points onto an ``earned/possible`` label.
 
     Args:
@@ -988,15 +997,19 @@ def shift_fraction(text: str, add: int) -> str:
         The same shape. The numerator does not go below zero.
     """
     raw = str(text or "0/0")
-    if "/" not in raw or not add:
+    try:
+        amount = float(add or 0)
+    except (TypeError, ValueError):
+        return raw
+    if "/" not in raw or abs(amount) < 1e-12:
         return raw
     left, right = raw.split("/", 1)
     try:
-        earned = int(left)
-        possible = int(right)
+        earned = float(left)
+        possible = int(float(right))
     except ValueError:
         return raw
-    return f"{max(0, earned + int(add))}/{possible}"
+    return f"{_count_label(max(0.0, earned + amount))}/{possible}"
 
 
 def credit_question_keys(school: Any, run_key: str) -> set[str]:
