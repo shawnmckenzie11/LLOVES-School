@@ -319,6 +319,24 @@ function choiceImageHtml(item) {
   return `<ol class="qbank-choices">${visible.map((html) => `<li>${html}</li>`).join("")}</ol>`;
 }
 
+/**
+ * Votable pill on a Poll or Show Your Work bank row.
+ * @param {Record<string, unknown>} item
+ * @returns {string}
+ */
+function votablePillHtml(item) {
+  const payload = item.payload && typeof item.payload === "object" ? item.payload : {};
+  const on = Boolean(item.votable || payload.votable);
+  if (!on) return "";
+  const type = String(item.type || payload.type || item.question_type || "").toLowerCase();
+  const answerWith = String(item.answer_with || payload.answer_with || "").toLowerCase();
+  const showYourWork =
+    answerWith === "board" || answerWith === "both" || type === "show_your_work";
+  const poll = type === "poll" || type === "open";
+  if (!poll && !showYourWork) return "";
+  return `<span class="live-votable-pill">Votable ✓</span>`;
+}
+
 function rowHtml(item) {
   const chip = typeChip(item);
   const key = itemKey(item);
@@ -330,7 +348,7 @@ function rowHtml(item) {
   const kindToken = String(item.kind || item.bank_kind || "");
   return `<tr class="qbank-tr${checked ? " is-checked" : ""}" data-bank-kind="${escapeHtml(kindToken)}" data-qbank-key="${escapeHtml(key)}">
     <td class="qcell qcell-check"><input type="checkbox" data-qbank-check="${escapeHtml(key)}" aria-label="Select question"${checked ? " checked" : ""}></td>
-    <td class="qcell qcell-question"><div class="qbank-line"><span class="chip qbank-type qbank-type-${escapeHtml(chip.token)}">${escapeHtml(chip.label)}</span><div class="qbank-stem">${formatQuestionHtml(stemSource)}</div>${questionImageHtml(item, { variant: "thumb" })}${choiceImageHtml(item)}${
+    <td class="qcell qcell-question"><div class="qbank-line"><span class="chip qbank-type qbank-type-${escapeHtml(chip.token)}">${escapeHtml(chip.label)}</span>${votablePillHtml(item)}<div class="qbank-stem">${formatQuestionHtml(stemSource)}</div>${questionImageHtml(item, { variant: "thumb" })}${choiceImageHtml(item)}${
       String(item.feedback_html || "").trim()
         ? `<div class="qbank-feedback">${item.feedback_html}</div>`
         : ""

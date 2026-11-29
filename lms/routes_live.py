@@ -1041,6 +1041,7 @@ def register_live(app, school, shared):
                 library_id=int(library_id) if library_id else None,
                 rank_key=body.get("rank_key", body.get("rankKey")),
                 live_defaults=_live_defaults_from_body(body),
+                votable=body.get("votable") if "votable" in body else None,
                 extra_item={
                     key: body[key]
                     for key in (

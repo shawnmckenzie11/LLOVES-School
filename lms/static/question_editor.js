@@ -39,6 +39,10 @@ let navIndex = 0;
 let rankKeyRows = [];
 /** Stored poll answer mode on load so legacy ``both`` is not rewritten on save. */
 let initialAnswerWith = "text";
+/** MCK-551: Poll and Show Your Work can be marked for a later vote. */
+let votableOn = false;
+/** Loaded votable value. An edit omits the key until the teacher changes it. */
+let initialVotable = false;
 
 /** Points every new question is written with (the Points field is gone). */
 const NEW_QUESTION_POINTS = 1;
@@ -236,6 +240,30 @@ function equationPreviewHtml(latex) {
 /**
  * Show MC, numeric, or rank fields for the selected type.
  */
+/**
+ * Poll and Show Your Work are the only types that can be marked votable.
+ * @param {string} [kind]
+ * @returns {boolean}
+ */
+function pickerAllowsVotable(kind = selectedPickerType()) {
+  const token = String(kind || "").toLowerCase();
+  return token === "poll" || token === SHOW_YOUR_WORK_PICKER;
+}
+
+/**
+ * Show the votable control, and paint Make it votable / Votable ✓.
+ */
+function paintVotable() {
+  const show = pickerAllowsVotable();
+  const box = $("live-add-q-votable");
+  const button = $("live-add-q-votable-btn");
+  if (box instanceof HTMLElement) box.hidden = !show;
+  if (!(button instanceof HTMLButtonElement)) return;
+  const on = show && votableOn;
+  button.setAttribute("aria-pressed", on ? "true" : "false");
+  button.textContent = on ? "Votable ✓" : "Make it votable";
+}
+
 function syncTypeFields() {
   const kind = selectedPickerType();
   const mc = $("live-add-q-mc-fields");
@@ -246,8 +274,10 @@ function syncTypeFields() {
   if (rank instanceof HTMLElement) rank.hidden = kind !== "rank";
   const pollHint = $("live-add-q-poll-hint");
   if (pollHint instanceof HTMLElement) pollHint.hidden = kind !== "poll";
+  if (!pickerAllowsVotable(kind)) votableOn = false;
   syncBoardImageFields();
   syncRankOptionRows();
+  paintVotable();
 }
 
 /**
@@ -464,6 +494,8 @@ function fillQuestion(question) {
   if (kind === "poll") {
     typeValue = storedWith === "board" || storedWith === "both" ? SHOW_YOUR_WORK_PICKER : "poll";
   }
+  votableOn = Boolean(question.votable || payload.votable);
+  initialVotable = votableOn;
   const typeField = $("live-add-q-type");
   if (typeField instanceof HTMLInputElement) typeField.value = typeValue;
   const text = $("live-add-q-text");
@@ -569,6 +601,8 @@ function fillBlank(scope, type = "mc") {
   currentQuestion = null;
   keptImageUrl = "";
   initialAnswerWith = "text";
+  votableOn = false;
+  initialVotable = false;
   const form = $("live-add-question-form");
   if (form instanceof HTMLFormElement) form.reset();
   rankKeyRows = [];
@@ -762,6 +796,9 @@ async function collectBody() {
     } else {
       body.answer_with = "text";
     }
+    if (mode !== "edit" || votableOn !== initialVotable) {
+      body.votable = votableOn;
+    }
   }
   if (mode === "add") {
     body.live_points = NEW_QUESTION_POINTS;
@@ -899,6 +936,11 @@ function bindEditor() {
       formTouched = true;
       pill.focus();
     });
+  });
+  $("live-add-q-votable-btn")?.addEventListener("click", () => {
+    if (!pickerAllowsVotable()) return;
+    votableOn = !votableOn;
+    paintVotable();
   });
   $("live-add-q-image")?.addEventListener("change", () => syncBoardImageFields());
   $("live-add-q-rank-add")?.addEventListener("click", () => {

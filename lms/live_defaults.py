@@ -44,6 +44,56 @@ def ensure_question_editor_columns(conn: sqlite3.Connection) -> None:
     # The row is kept so past live results and overlays are not cascaded away.
     if "removed_at" not in cols:
         conn.execute("ALTER TABLE questions ADD COLUMN removed_at TEXT")
+    ensure_votable_column(conn)
+
+
+def _connection_is_sqlite(conn: Any) -> bool:
+    """True when ``conn`` is a sqlite connection.
+
+    Args:
+        conn: Open database connection.
+    """
+    return type(conn).__module__.startswith("sqlite3")
+
+
+def ensure_votable_column(conn: Any) -> None:
+    """Add ``questions.votable``. Safe on sqlite and postgres, and on a second call.
+
+    Sqlite checks ``PRAGMA table_info`` before ``ALTER TABLE``. Postgres
+    checks ``information_schema.columns``, then ``ADD COLUMN IF NOT EXISTS``.
+    Existing rows stay 0, which means not votable. The flag does not
+    change scoring.
+
+    Args:
+        conn: Open sqlite or postgres connection that has ``questions``.
+    """
+    if _connection_is_sqlite(conn):
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(questions)")}
+        if "votable" not in cols:
+            conn.execute(
+                "ALTER TABLE questions ADD COLUMN votable INTEGER NOT NULL DEFAULT 0"
+            )
+        return
+    found = conn.execute(
+        """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'questions'
+          AND column_name = 'votable'
+        """
+    ).fetchall()
+    names: set[str] = set()
+    for row in found:
+        if isinstance(row, dict):
+            names.add(str(row.get("column_name") or ""))
+        else:
+            names.add(str(row[0]))
+    if "votable" not in names:
+        conn.execute(
+            "ALTER TABLE questions ADD COLUMN IF NOT EXISTS "
+            "votable INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def _parse_show_results(raw: Any) -> bool | None:

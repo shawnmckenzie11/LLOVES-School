@@ -6219,6 +6219,21 @@ function liveQuestionTypeLabel(item, card) {
   return "";
 }
 
+/**
+ * Votable pill for a Poll or Show Your Work row. Other types stay blank.
+ * @param {any} item
+ * @param {any} [card]
+ * @returns {string}
+ */
+function liveVotablePill(item, card) {
+  const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+  const on = Boolean(item?.votable || card?.votable || payload.votable);
+  if (!on) return "";
+  const label = liveQuestionTypeLabel(item, card);
+  if (label !== "Poll" && label !== "Show Your Work") return "";
+  return `<span class="live-votable-pill">Votable ✓</span>`;
+}
+
 /** @type {Map<number, {seq: number, rows: any[], at: number}>} */
 const rankDisplayHold = new Map();
 
@@ -6845,6 +6860,7 @@ function paintLiveQuestionCards() {
                 : `<span class="live-question-type-sep" aria-hidden="true">·</span>`
             }
             <span class="live-question-stem">${stemShown}</span>
+            ${liveVotablePill(item, card)}
           </div>
           ${thumb}
           ${liveQuestionEquationHtml(item, card)}
