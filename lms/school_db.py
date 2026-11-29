@@ -1374,6 +1374,27 @@ def _now() -> str:
     return datetime.now().replace(microsecond=0).isoformat()
 
 
+def ensure_catchup_closed_at_column(conn: Any) -> None:
+    """Add nullable ``catchup_links.closed_at``. A second call changes nothing.
+
+    Sqlite checks ``PRAGMA table_info`` and skips the ``ALTER`` when the
+    column is already there. Postgres uses ``ADD COLUMN IF NOT EXISTS``.
+    Rows that already exist stay NULL. This does not backfill a close time.
+
+    Args:
+        conn: Open sqlite connection, or a psycopg connection whose
+            search path already contains ``catchup_links``.
+    """
+    if isinstance(conn, sqlite3.Connection):
+        names = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(catchup_links)")
+        }
+        if "closed_at" not in names:
+            conn.execute("ALTER TABLE catchup_links ADD COLUMN closed_at TEXT")
+        return
+    conn.execute("ALTER TABLE catchup_links ADD COLUMN IF NOT EXISTS closed_at TEXT")
+
+
 def _toronto_saved_label(stamp: str) -> str:
     """Short Toronto time for a stored class, e.g. ``Wed, Nov 4, 3:13 PM``.
 
@@ -2649,6 +2670,7 @@ class LovesDB:
             self._ensure_live_session_identity_schema()
             self._ensure_test_live_class_schema()
             self._ensure_catchup_auto_close_schema()
+            self._ensure_catchup_closed_at()
             self._ensure_live_item_schema()
             self._ensure_group_engagement_schema()
             self._ensure_rank_race_schema()
@@ -5249,6 +5271,14 @@ class LovesDB:
         if "open_until" not in cols:
             self.conn.execute("ALTER TABLE catchup_links ADD COLUMN open_until TEXT")
         self._backfill_catchup_open_until()
+
+    def _ensure_catchup_closed_at(self) -> None:
+        """Add nullable ``closed_at``. Existing rows stay NULL.
+
+        Safe on every boot. A second call does not rewrite the column and
+        does not invent close times for links closed before this column.
+        """
+        ensure_catchup_closed_at_column(self.conn)
 
     def _backfill_catchup_open_until(self) -> None:
         """Fill blank catch-up deadlines once. Does not touch a stored window.
@@ -45240,6 +45270,7 @@ class SchoolDB(LovesDB):
         auto-close setting. ``refresh_window`` rewrites that deadline when
         End runs again. Other updates keep the deadline already stored, so
         changing the setting does not move classes that already ended.
+        The conflict update opens the row and clears ``closed_at`` together.
 
         Args:
             is_test: True for a rehearsal run (MCK-269).
@@ -45302,6 +45333,7 @@ class SchoolDB(LovesDB):
             ON CONFLICT(class_id, live_module, live_slot, is_test) DO UPDATE SET
                 run_key = excluded.run_key,
                 is_open = 1,
+                closed_at = NULL,
                 updated_at = excluded.updated_at,
                 live_session_id = excluded.live_session_id,
                 open_until = CASE
@@ -48090,7 +48122,7 @@ class SchoolDB(LovesDB):
             rows = self.conn.execute(
                 """
                 SELECT c.class_id, c.token, c.run_key, c.live_module, c.live_slot, c.is_open,
-                       c.created_at, c.portal_join_code, c.open_until,
+                       c.created_at, c.portal_join_code, c.open_until, c.closed_at,
                        COALESCE(r.discarded, 0) AS discarded,
                        COALESCE(r.is_real, 0) AS is_real,
                        r.run_key AS participation_run_key
@@ -48191,9 +48223,12 @@ class SchoolDB(LovesDB):
     def set_catchup_link_open(self, class_id: int, token: str, is_open: bool) -> bool:
         """Open or close one catch-up row. Does not delete student answers.
 
-        Closing only sets ``is_open`` to 0. Reopening a row that is closed
-        or past its deadline writes a fresh ``open_until`` from now plus
-        the class's current auto-close setting. The token is not logged.
+        A close while the window is still open writes ``closed_at``. A
+        close after the deadline leaves ``closed_at`` alone. Reopening
+        clears ``closed_at`` in the same update that sets ``is_open`` and,
+        when the row is closed or past its deadline, writes a fresh
+        ``open_until`` from now plus the class's current auto-close
+        setting. The token is not logged.
 
         Args:
             class_id: Game-show ``classes.id``. The update is limited to
@@ -48203,7 +48238,7 @@ class SchoolDB(LovesDB):
                 on the server.
             is_open: True to open, False to close.
         """
-        from catchup_landing import close_from_now, link_still_open
+        from catchup_landing import close_from_now, link_still_open, manual_close_stamp
 
         secret = str(token or "")[:80]
         cid = int(class_id)
@@ -48216,15 +48251,25 @@ class SchoolDB(LovesDB):
                 return False
             link = dict(row)
             refresh = bool(is_open) and not link_still_open(self, link)
+            early_close = (not is_open) and link_still_open(self, link)
             if refresh:
                 until = close_from_now(self._catchup_auto_close_days_unlocked(cid))
                 cur = self.conn.execute(
                     """
                     UPDATE catchup_links
-                    SET is_open = 1, open_until = ?, updated_at = ?
+                    SET is_open = 1, open_until = ?, closed_at = NULL, updated_at = ?
                     WHERE class_id = ? AND token = ?
                     """,
                     (until, _now(), cid, secret),
+                )
+            elif early_close:
+                cur = self.conn.execute(
+                    """
+                    UPDATE catchup_links
+                    SET is_open = 0, closed_at = ?, updated_at = ?
+                    WHERE class_id = ? AND token = ?
+                    """,
+                    (manual_close_stamp(), _now(), cid, secret),
                 )
             else:
                 cur = self.conn.execute(
@@ -49454,11 +49499,18 @@ class SchoolDB(LovesDB):
         return token
 
     def reopen_catchup_link(self, link_id: int) -> bool:
-        """Set ``is_open=1`` on an existing link row without changing its token."""
+        """Set ``is_open=1`` and clear ``closed_at`` without changing the token.
+
+        Both columns change in this one update.
+        """
         now = _now()
         with self._lock:
             cur = self.conn.execute(
-                "UPDATE catchup_links SET is_open = 1, updated_at = ? WHERE id = ?",
+                """
+                UPDATE catchup_links
+                SET is_open = 1, closed_at = NULL, updated_at = ?
+                WHERE id = ?
+                """,
                 (now, int(link_id)),
             )
             if self.conn.in_transaction:

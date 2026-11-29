@@ -4,7 +4,7 @@
 import { api, escapeHtml, formatQuestionHtml, questionImageHtml, renderLiveQuestionMath } from "/static/common.js";
 import { bindQuestionBankBot } from "/static/bank_bot.js";
 import { mountTypeChips } from "/static/bank_type_chips.js";
-import { configureQuestionEditor, openQuestionEditor } from "/static/question_editor.js";
+import { configureQuestionEditor, openQuestionEditor, showTypeMenu } from "/static/question_editor.js";
 import { questionPointsValue } from "/static/question_points.js";
 
 const root = document.getElementById("catalog-root");
@@ -292,7 +292,7 @@ function renderList() {
     all.indeterminate = picked > 0 && picked < keys.length;
   }
   document.getElementById("qbank-clear-filters")?.addEventListener("click", clearFilters);
-  document.getElementById("qbank-empty-add")?.addEventListener("click", () => openAdd());
+  document.getElementById("qbank-empty-add")?.addEventListener("click", (event) => openAdd(event.currentTarget));
   if (rows.length) renderLiveQuestionMath(list);
   paintBulk();
 }
@@ -354,8 +354,8 @@ function emptyRowHtml(filtered, courseHasQuestions) {
   const message = filtered
     ? 'No questions match these filters. <button type="button" id="qbank-clear-filters">Clear filters</button>'
     : courseHasQuestions
-      ? '<p>No questions in this module yet.</p><button type="button" id="qbank-empty-add">+ Add question</button>'
-      : `<p>${escapeHtml(EMPTY_BANKS)}</p><button type="button" id="qbank-empty-add">+ Add question</button>`;
+      ? '<p>No questions in this module yet.</p><button type="button" id="qbank-empty-add">Add New ▾</button>'
+      : `<p>${escapeHtml(EMPTY_BANKS)}</p><button type="button" id="qbank-empty-add">Add New ▾</button>`;
   return `<tr class="qbank-tr"><td class="qcell qbank-empty" colspan="8">${message}</td></tr>`;
 }
 
@@ -533,14 +533,19 @@ function addScope() {
 }
 
 /**
- * Open Add question with Save to bank locked.
+ * Open the "Choose a type" menu, then Add New with Save to bank locked.
+ * @param {EventTarget | null} anchor Button the menu hangs from.
  */
-function openAdd() {
-  openQuestionEditor({
-    mode: "add",
-    lockSave: true,
-    scope: addScope(),
-    scopeKnown: true,
+function openAdd(anchor) {
+  if (!(anchor instanceof HTMLElement)) return;
+  showTypeMenu(anchor, (type) => {
+    openQuestionEditor({
+      mode: "add",
+      type,
+      lockSave: true,
+      scope: addScope(),
+      scopeKnown: true,
+    });
   });
 }
 
@@ -726,7 +731,7 @@ searchEl?.addEventListener("input", () => {
     loadLiveBank().catch(() => {});
   }, 200);
 });
-document.getElementById("qbank-add")?.addEventListener("click", () => openAdd());
+document.getElementById("qbank-add")?.addEventListener("click", (event) => openAdd(event.currentTarget));
 document.getElementById("qbank-clear-selection")?.addEventListener("click", () => clearSelection());
 list?.addEventListener("click", (event) => {
   const target = event.target;

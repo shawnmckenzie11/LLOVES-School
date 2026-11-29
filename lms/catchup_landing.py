@@ -194,6 +194,23 @@ def close_from_now(days: int, *, now: datetime | None = None) -> str:
     return close.isoformat(timespec="seconds")
 
 
+def manual_close_stamp(*, now: datetime | None = None) -> str:
+    """Toronto timestamp stored when a teacher closes catch-up early.
+
+    Args:
+        now: Clock override for tests. Naive values are Toronto.
+
+    Returns:
+        Aware ISO timestamp with seconds and no microseconds.
+    """
+    current = now or datetime.now(tz=TORONTO)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=TORONTO)
+    else:
+        current = current.astimezone(TORONTO)
+    return current.replace(microsecond=0).isoformat(timespec="seconds")
+
+
 def class_row_label(
     live_module: str, live_slot: str, ended_at: str
 ) -> str:
@@ -341,10 +358,14 @@ def catchup_access_view(
             "catchup_label": f"Open · closes {day}" if day else "Open",
             "catchup_can_toggle": True,
         }
-    # No closed_at: a close before the deadline shows plain "Closed",
-    # because the stored deadline would be misleading. After the
-    # deadline, show "Closed · <date>".
-    if day and catchup_deadline_passed(school, link, now=now):
+    # A manual early close stores closed_at. That date wins, including
+    # while the deadline is still ahead. Rows with no closed_at keep the
+    # previous label: the deadline date once it has passed, otherwise
+    # plain "Closed".
+    closed_on = format_month_day(str(link.get("closed_at") or ""))
+    if closed_on:
+        label = f"Closed · {closed_on}"
+    elif day and catchup_deadline_passed(school, link, now=now):
         label = f"Closed · {day}"
     else:
         label = "Closed"

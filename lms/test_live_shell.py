@@ -426,23 +426,30 @@ class LiveShellTests(unittest.TestCase):
         self.assertIn('id="ap-media-stem"', html)
         self.assertIn('id="live-add-question-btn"', html)
         self.assertIn('id="live-add-question-dialog"', html)
-        type_row = html[
-            html.index('class="live-add-type-chip-row"') : html.index('id="live-add-q-text"')
+        # MCK-550: a hidden type field, a header pill and a "Choose a type" menu.
+        self.assertIn('id="live-add-q-type" value="mc"', html)
+        self.assertIn('id="live-add-q-type-pill"', html)
+        menu = html[html.index('id="live-add-type-menu"') :]
+        menu = menu[: menu.index("</div>")]
+        self.assertIn("Choose a type", menu)
+        order = [
+            ('data-add-type="mc"', "<b>MC</b>"),
+            ('data-add-type="numeric"', "<b>Numeric</b>"),
+            ('data-add-type="poll"', "<b>Poll</b>"),
+            ('data-add-type="show_your_work"', "<b>Show Your Work</b>"),
+            ('data-add-type="rank"', "<b>Ranking</b>"),
         ]
-        self.assertIn('name="live-add-q-type" value="mc" checked', type_row)
-        self.assertIn('name="live-add-q-type" value="numeric"', type_row)
-        self.assertIn('name="live-add-q-type" value="poll"', type_row)
-        self.assertIn('name="live-add-q-type" value="show_your_work"', type_row)
-        self.assertIn(">mc</span>", type_row)
-        self.assertIn(">numeric</span>", type_row)
-        self.assertIn(">Poll</span>", type_row)
-        self.assertIn(">Show Your Work</span>", type_row)
-        self.assertIn('name="live-add-q-type" value="rank"', type_row)
-        self.assertIn(">Rank</span>", type_row)
-        self.assertNotIn('value="essay"', type_row)
-        self.assertNotIn("Multiple choice", type_row)
+        last = -1
+        for attr, label in order:
+            at = menu.index(attr)
+            self.assertGreater(at, last)
+            self.assertIn(label, menu[at : at + 400])
+            last = at
+        self.assertEqual(menu.count("data-add-type="), 5)
+        self.assertNotIn('value="essay"', menu)
+        self.assertNotIn("Multiple choice", menu)
+        self.assertNotIn('name="live-add-q-type"', html)
         self.assertNotIn('name="live-add-q-answer-with"', html)
-        self.assertEqual(type_row.count('name="live-add-q-type"'), 5)
         self.assertIn('id="live-add-q-equation-preview"', html)
         self.assertIn('data-eq-insert="\\frac{a}{b}"', html)
         self.assertIn('id="live-add-q-bank-scope-select"', html)

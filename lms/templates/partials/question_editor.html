@@ -1,75 +1,30 @@
 <dialog id="live-add-question-dialog" class="live-relocate-dialog" aria-labelledby="live-add-question-title">
   <form id="live-add-question-form" class="live-relocate-dialog-card live-add-question-card">
     <header class="live-relocate-head">
-      <h2 id="live-add-question-title" class="live-pane-title">Add New question <span id="live-add-question-note" class="hint" hidden>same dialog as Run Live Class — Add New</span></h2>
+      <h2 id="live-add-question-title" class="live-pane-title">Add New <span id="live-add-question-note" class="hint" hidden>same dialog as Run Live Class — Add New</span></h2>
+      <input type="hidden" id="live-add-q-type" value="mc">
+      <button type="button" id="live-add-q-type-pill" class="live-add-q-type-pill" aria-haspopup="menu" aria-expanded="false" aria-label="Question type"><span id="live-add-q-type-label">MC</span><span class="live-add-q-type-caret" aria-hidden="true"> ▾</span></button>
       <div class="live-add-q-nav">
         <button type="button" class="secondary live-q-btn" data-question-editor-prev hidden aria-label="Previous question">‹</button>
         <button type="button" class="secondary live-q-btn" data-question-editor-next hidden aria-label="Next question">›</button>
-        <button type="button" class="secondary live-q-btn" data-live-add-question-close aria-label="Close">Close</button>
+        <button type="button" class="secondary live-q-btn" data-live-add-question-close aria-label="Close">×</button>
       </div>
     </header>
     <div class="live-add-q-body">
-      <fieldset class="live-add-q-type live-add-q-side live-add-type-chips">
-        <legend class="live-relocate-move-field">Type</legend>
-        <div class="live-add-type-chip-row" role="radiogroup" aria-label="Type">
-          <label class="live-add-type-chip">
-            <input type="radio" name="live-add-q-type" value="mc" checked>
-            <span>mc</span>
-          </label>
-          <label class="live-add-type-chip">
-            <input type="radio" name="live-add-q-type" value="numeric">
-            <span>numeric</span>
-          </label>
-          <label class="live-add-type-chip">
-            <input type="radio" name="live-add-q-type" value="poll">
-            <span>Poll</span>
-          </label>
-          <label class="live-add-type-chip">
-            <input type="radio" name="live-add-q-type" value="show_your_work">
-            <span>Show Your Work</span>
-          </label>
-          <label class="live-add-type-chip">
-            <input type="radio" name="live-add-q-type" value="rank">
-            <span>Rank</span>
-          </label>
-        </div>
-      </fieldset>
-      <label class="live-add-q-kind live-add-q-side" for="live-add-q-bank-kind">Kind
-        <select id="live-add-q-bank-kind" aria-label="Kind">
-          {% if course_simple %}<option value="" selected>Course</option>{% else %}<option value="" selected>Core Math</option>{% endif %}
-          <option value="standard">Custom</option>
-          <option value="contest">Contest</option>
-          <option value="warmup">Warmup</option>
-        </select>
-      </label>
       <div class="live-add-q-stem live-add-q-main">
         <label class="live-relocate-move-field" for="live-add-q-text">Question text</label>
         <textarea id="live-add-q-text" rows="3" maxlength="2000" required></textarea>
       </div>
-      <fieldset class="live-add-q-equation-block live-add-q-main">
-        <legend class="live-relocate-move-field">Equation (optional, shown below the question)</legend>
-        <p class="hint compact">Separate from the question text. Insert LaTeX, then check the preview.</p>
-        <div class="live-add-q-eq-toolbar" role="group" aria-label="Equation shortcuts">
-          <button type="button" class="secondary live-q-btn" data-eq-insert="\frac{a}{b}">frac</button>
-          <button type="button" class="secondary live-q-btn" data-eq-insert="\sqrt{}">sqrt</button>
-          <button type="button" class="secondary live-q-btn" data-eq-insert="^{}">^</button>
-          <button type="button" class="secondary live-q-btn" data-eq-insert="_{}">_</button>
-        </div>
-        <label class="live-relocate-move-field" for="live-add-q-equation">LaTeX</label>
-        <textarea id="live-add-q-equation" rows="2" maxlength="1000" placeholder="e.g. y = x^2"></textarea>
-        <p class="live-relocate-move-field">Preview</p>
-        <div id="live-add-q-equation-preview" class="live-add-q-equation-preview" aria-live="polite"></div>
-      </fieldset>
-      <div class="live-add-q-fields live-add-q-side">
+      <div class="live-add-q-fields live-add-q-main">
         <div id="live-add-q-mc-fields" class="live-add-q-type-fields">
-          <p class="live-relocate-section-label">Four options — mark the correct one</p>
-          <label class="live-add-q-option"><input type="radio" name="live-add-q-key" value="0" checked> <input id="live-add-q-opt-0" type="text" maxlength="240" placeholder="A"></label>
-          <label class="live-add-q-option"><input type="radio" name="live-add-q-key" value="1"> <input id="live-add-q-opt-1" type="text" maxlength="240" placeholder="B"></label>
-          <label class="live-add-q-option"><input type="radio" name="live-add-q-key" value="2"> <input id="live-add-q-opt-2" type="text" maxlength="240" placeholder="C"></label>
-          <label class="live-add-q-option"><input type="radio" name="live-add-q-key" value="3"> <input id="live-add-q-opt-3" type="text" maxlength="240" placeholder="D"></label>
+          <p class="live-relocate-section-label">Choices</p>
+          <div class="live-add-q-option"><span class="live-add-q-letter" aria-hidden="true">A</span><input id="live-add-q-opt-0" type="text" maxlength="240" aria-label="Choice A"><label class="live-add-q-key"><input type="radio" name="live-add-q-key" value="0" checked><span class="live-add-q-key-on">Correct</span><span class="live-add-q-key-off">Mark correct</span></label></div>
+          <div class="live-add-q-option"><span class="live-add-q-letter" aria-hidden="true">B</span><input id="live-add-q-opt-1" type="text" maxlength="240" aria-label="Choice B"><label class="live-add-q-key"><input type="radio" name="live-add-q-key" value="1"><span class="live-add-q-key-on">Correct</span><span class="live-add-q-key-off">Mark correct</span></label></div>
+          <div class="live-add-q-option"><span class="live-add-q-letter" aria-hidden="true">C</span><input id="live-add-q-opt-2" type="text" maxlength="240" aria-label="Choice C"><label class="live-add-q-key"><input type="radio" name="live-add-q-key" value="2"><span class="live-add-q-key-on">Correct</span><span class="live-add-q-key-off">Mark correct</span></label></div>
+          <div class="live-add-q-option"><span class="live-add-q-letter" aria-hidden="true">D</span><input id="live-add-q-opt-3" type="text" maxlength="240" aria-label="Choice D"><label class="live-add-q-key"><input type="radio" name="live-add-q-key" value="3"><span class="live-add-q-key-on">Correct</span><span class="live-add-q-key-off">Mark correct</span></label></div>
         </div>
         <div id="live-add-q-rank-fields" class="live-add-q-type-fields" hidden>
-          <p class="live-relocate-section-label">Options — 3 to 6</p>
+          <p class="live-relocate-section-label">Options (3 to 6)</p>
           <div id="live-add-q-rank-list">
             <label class="live-add-rank-row"><input id="live-add-q-rank-0" type="text" maxlength="240" placeholder="Option 1"><button type="button" class="secondary live-q-btn" data-rank-remove aria-label="Remove option">×</button></label>
             <label class="live-add-rank-row"><input id="live-add-q-rank-1" type="text" maxlength="240" placeholder="Option 2"><button type="button" class="secondary live-q-btn" data-rank-remove aria-label="Remove option">×</button></label>
@@ -97,18 +52,40 @@
             </select>
           </div>
         </div>
+        <p id="live-add-q-poll-hint" class="hint compact" hidden>Students answer by typing.</p>
       </div>
+      <details id="live-add-q-equation-details" class="live-add-q-equation-block live-add-q-main">
+        <summary>+ Add an equation</summary>
+        <p class="hint compact">Separate from the question text. Insert LaTeX, then check the preview.</p>
+        <div class="live-add-q-eq-toolbar" role="group" aria-label="Equation shortcuts">
+          <button type="button" class="secondary live-q-btn" data-eq-insert="\frac{a}{b}">frac</button>
+          <button type="button" class="secondary live-q-btn" data-eq-insert="\sqrt{}">sqrt</button>
+          <button type="button" class="secondary live-q-btn" data-eq-insert="^{}">^</button>
+          <button type="button" class="secondary live-q-btn" data-eq-insert="_{}">_</button>
+        </div>
+        <label class="live-relocate-move-field" for="live-add-q-equation">LaTeX</label>
+        <textarea id="live-add-q-equation" rows="2" maxlength="1000" placeholder="e.g. y = x^2"></textarea>
+        <p class="live-relocate-move-field">Preview</p>
+        <div id="live-add-q-equation-preview" class="live-add-q-equation-preview" aria-live="polite"></div>
+      </details>
       <div class="live-add-q-image live-add-q-main">
-        <label class="live-relocate-move-field" for="live-add-q-image">Image (optional)</label>
+        <label class="live-relocate-move-field" for="live-add-q-image">Add image</label>
         <input id="live-add-q-image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
         <label id="live-add-q-image-bg" class="live-add-q-image-bg" hidden>
-          <input id="live-add-q-image-bg-check" type="checkbox" checked> Use image as the board background <span class="live-question-new-chip">new</span>
+          <input id="live-add-q-image-bg-check" type="checkbox" checked> Use image as the board background
         </label>
-        <p id="live-add-q-image-bg-hint" class="hint compact" hidden>Only shows when an image is added on Show Your Work.</p>
       </div>
-      <div class="live-add-q-save live-add-q-side">
+      <div class="live-add-q-save live-add-q-main">
         <label class="live-add-q-bank">
           <input id="live-add-q-save-bank" type="checkbox"> Save to bank
+        </label>
+        <label id="live-add-q-bank-kind-label" class="live-add-q-kind" for="live-add-q-bank-kind" hidden>Kind
+          <select id="live-add-q-bank-kind" aria-label="Kind">
+            {% if course_simple %}<option value="" selected>Course</option>{% else %}<option value="" selected>Core Math</option>{% endif %}
+            <option value="standard">Custom</option>
+            <option value="contest">Contest</option>
+            <option value="warmup">Warmup</option>
+          </select>
         </label>
         <label id="live-add-q-bank-scope" class="live-add-q-bank-scope" for="live-add-q-bank-scope-select" hidden>
           <span class="live-relocate-move-field">Bank scope</span>
@@ -120,14 +97,6 @@
           </select>
         </label>
         <p id="live-add-q-bank-scope-hint" class="hint compact" hidden>Using Module 1 — set live module if wrong.</p>
-        <div class="live-add-q-defaults" id="live-add-q-defaults">
-          <span class="live-relocate-move-field">Live defaults</span>
-          <label><input type="radio" name="live-add-q-response" value="individual" checked> Individual</label>
-          <label><input type="radio" name="live-add-q-response" value="group"> Group</label>
-          <p id="live-add-q-group-hint" class="hint compact" hidden>Group gives each team one shared board.</p>
-          <label id="live-add-q-show-results-label"><input type="checkbox" id="live-add-q-show-results" checked> Show results</label>
-          <label class="live-add-q-points-label">Points <input id="live-add-q-points" type="text" inputmode="decimal" value="1"></label>
-        </div>
       </div>
     </div>
     <div class="live-add-q-footer">
@@ -136,9 +105,28 @@
         <button type="button" class="danger live-q-btn" id="live-add-q-remove" hidden>Remove</button>
         <div class="live-relocate-move-row">
           <p id="live-add-q-save-hint" class="hint compact" hidden>Saves to this course’s copy</p>
+          <button type="button" class="secondary live-q-btn" data-live-add-question-close>Cancel</button>
           <button type="submit" class="live-q-btn" id="live-add-q-submit">Add to this page</button>
         </div>
       </div>
+    </div>
+  </form>
+</dialog>
+
+<div id="live-add-type-menu" class="live-add-type-menu" role="menu" aria-label="Choose a type" popover="manual">
+  <p class="live-add-type-menu-title">Choose a type</p>
+  <button type="button" role="menuitem" data-add-type="mc"><span class="live-add-type-icon" aria-hidden="true">◉</span><span><b>MC</b><small>Pick one of four</small></span></button>
+  <button type="button" role="menuitem" data-add-type="numeric"><span class="live-add-type-icon" aria-hidden="true">#</span><span><b>Numeric</b><small>Type a number</small></span></button>
+  <button type="button" role="menuitem" data-add-type="poll"><span class="live-add-type-icon" aria-hidden="true">▥</span><span><b>Poll</b><small>Open text answer</small></span></button>
+  <button type="button" role="menuitem" data-add-type="show_your_work"><span class="live-add-type-icon" aria-hidden="true">✎</span><span><b>Show Your Work</b><small>Answer on a board</small></span></button>
+  <button type="button" role="menuitem" data-add-type="rank"><span class="live-add-type-icon" aria-hidden="true">≡</span><span><b>Ranking</b><small>Put in order</small></span></button>
+</div>
+<dialog id="live-add-q-discard-dialog" class="live-relocate-dialog" aria-labelledby="live-add-q-discard-title">
+  <form method="dialog" class="live-relocate-dialog-card">
+    <h2 id="live-add-q-discard-title" class="live-pane-title">Discard this question?</h2>
+    <div class="live-relocate-move-row">
+      <button type="submit" value="keep" class="secondary live-q-btn">Keep editing</button>
+      <button type="submit" value="discard" class="danger live-q-btn">Discard</button>
     </div>
   </form>
 </dialog>
