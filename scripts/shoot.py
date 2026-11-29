@@ -7208,6 +7208,120 @@ def shoot_mck529(base: str, out_dir: Path, path: Path) -> list[Path]:
     return written
 
 
+def shoot_mck551(base: str, state_path: Path, out_dir: Path, db: Path) -> list[Path]:
+    """MCK-551: Add New votable control and the question-row pill at 1280px.
+
+    Uses the seeded local class. The shots are the dialog and one question
+    card. Join codes and roster names are hidden before the capture.
+
+    Args:
+        base: Loopback LMS origin.
+        state_path: Staff Playwright storageState.
+        out_dir: Directory for PNG files.
+        db: LMS sqlite path, used to find the seeded class.
+
+    Returns:
+        PNG paths written.
+    """
+    from playwright.sync_api import sync_playwright
+
+    class_id = shawn_class_id(db)
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    form_shot = out_dir / "mck551-add-form-1280.png"
+    row_shot = out_dir / "mck551-question-row-1280.png"
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        context = browser.new_context(
+            storage_state=str(state_path),
+            viewport={"width": 1280, "height": 900},
+        )
+        page = context.new_page()
+        started = page.request.post(
+            f"{origin}/staff/class/{class_id}/run-live",
+            max_redirects=0,
+        )
+        location = str(started.headers.get("location") or "")
+        if location.startswith("/"):
+            location = origin + location
+        if location:
+            parsed = urllib.parse.urlparse(location)
+            query = urllib.parse.parse_qs(parsed.query)
+            query.pop("run", None)
+            location = urllib.parse.urlunparse(
+                parsed._replace(query=urllib.parse.urlencode(query, doseq=True))
+            )
+        if not location:
+            con = sqlite3.connect(db)
+            try:
+                row = con.execute(
+                    """
+                    SELECT id FROM live_class_sessions
+                    WHERE class_id = ? AND status = 'active'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (class_id,),
+                ).fetchone()
+            finally:
+                con.close()
+            if row is None:
+                raise SystemExit("no live class to open")
+            location = (
+                f"{origin}/staff/class/{class_id}?tab=live&live_session_id={int(row[0])}"
+            )
+        page.goto(location, wait_until="domcontentloaded", timeout=60000)
+        session_id = urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query).get(
+            "live_session_id", [""]
+        )[0]
+        if session_id:
+            page.evaluate(
+                """async (sessionId) => {
+                  await fetch(`/api/live-sessions/${sessionId}/teacher-state`, {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: {"Content-Type": "application/json", Accept: "application/json"},
+                    body: JSON.stringify({
+                      live_module: "M1",
+                      live_slot: "C2",
+                      stage: "round",
+                      page_id: "round_1",
+                    }),
+                  });
+                }""",
+                session_id,
+            )
+        _mck281_blank_identity(page)
+        page.locator("#live-add-question-btn").click()
+        page.locator("#live-add-question-dialog").wait_for(state="visible", timeout=10000)
+        page.locator('input[name="live-add-q-type"][value="show_your_work"]').check()
+        page.locator("#live-add-q-votable").wait_for(state="visible", timeout=5000)
+        page.locator("#live-add-q-votable-btn").click()
+        note = page.locator(".live-add-q-votable-note")
+        if note.inner_text().strip() != "Pick answers for the class to vote on.":
+            raise SystemExit("votable explanation copy changed")
+        if page.locator("#live-add-q-votable-btn").inner_text().strip() != "Votable ✓":
+            raise SystemExit("votable button did not turn on")
+        dialog_text = page.locator("#live-add-question-dialog").inner_text()
+        if "@" in dialog_text or "Maple" in dialog_text or "PROPOSAL" in dialog_text:
+            raise SystemExit("add form includes a name, email, or placeholder")
+        page.locator("#live-add-question-dialog").screenshot(path=str(form_shot))
+        page.locator('input[name="live-add-q-type"][value="poll"]').check()
+        page.locator("#live-add-q-text").fill("Which graph fits?")
+        if page.locator("#live-add-q-votable-btn").inner_text().strip() != "Votable ✓":
+            page.locator("#live-add-q-votable-btn").click()
+        page.locator("#live-add-q-submit").click()
+        page.locator("#live-add-question-dialog").wait_for(state="hidden", timeout=15000)
+        card = page.locator("#live-question-list .live-question-card", has_text="Votable")
+        card.first.wait_for(state="visible", timeout=20000)
+        card_text = card.first.inner_text()
+        if "@" in card_text or "Maple" in card_text:
+            raise SystemExit("question row includes a name or email")
+        card.first.screenshot(path=str(row_shot))
+        context.close()
+        browser.close()
+    return [row_shot, form_shot]
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry: seed, log in once, then shoot URLs or the catch-up scenario."""
     parser = argparse.ArgumentParser(description="Headless local LMS screenshots.")
@@ -7266,6 +7380,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck529",
             "mck547",
             "mck548",
+            "mck551",
         ),
         default="",
         help=(
@@ -7386,6 +7501,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck526(args.base, state, out, path))
         if args.scenario == "mck529":
             written.extend(shoot_mck529(args.base, out, path))
+        if args.scenario == "mck551":
+            written.extend(shoot_mck551(args.base, state, out, path))
         if args.scenario == "mck497":
             written.extend(shoot_mck497(out))
         if args.scenario == "mck494":

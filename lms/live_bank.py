@@ -12,8 +12,10 @@ from typing import Any
 
 try:
     from bank_edit import create_staff_bank_question
+    from votable import accepts_votable, parse_votable, set_votable_column
 except ImportError:
     from lms.bank_edit import create_staff_bank_question
+    from lms.votable import accepts_votable, parse_votable, set_votable_column
 
 LIVE_BANK_TYPES = frozenset({"mc", "numeric", "poll", "rank", "team_draw"})
 
@@ -152,12 +154,22 @@ def create_live_bank_question(
         kind_token = str(body.get("tolerance_kind") or body.get("toleranceKind") or "absolute").strip().lower()
         if kind_token in {"absolute", "percent"}:
             payload["tolerance_kind"] = kind_token
+    votable_flag = parse_votable(body)
+    if votable_flag is not None:
+        answer_with = body.get("answer_with", body.get("answerWith", payload.get("answer_with")))
+        if not accepts_votable(kind, str(answer_with or "")):
+            raise ValueError("Only Poll and Show Your Work can be votable.")
+        payload["votable"] = bool(votable_flag)
     school.update_library_question_payload(
         int(library_id),
         int(question["id"]),
         title=str(question.get("title") or "Staff question"),
         payload=payload,
     )
+    if votable_flag is not None:
+        set_votable_column(
+            school, int(library_id), int(question["id"]), bool(votable_flag)
+        )
     try:
         from live_defaults import normalize_scope_token, parse_live_defaults
     except ImportError:

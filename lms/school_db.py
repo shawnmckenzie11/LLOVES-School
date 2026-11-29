@@ -22,6 +22,11 @@ from collections import OrderedDict
 from typing import Any, Callable, Iterator
 
 from formative_live_board import strip_shown_board_names
+
+try:
+    from votable import parse_votable as _parse_votable_flag
+except ImportError:
+    from lms.votable import parse_votable as _parse_votable_flag
 from name_match import loose_name_key, name_key, same_name  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -4591,6 +4596,7 @@ class LovesDB:
                 live_show_results INTEGER,
                 live_points REAL,
                 bank_scope TEXT,
+                votable INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(bank_id, import_key)
             );
 
@@ -20498,6 +20504,7 @@ class SchoolDB(LovesDB):
         extra_item: dict[str, Any] | None = None,
         rank_key: list[Any] | None = None,
         live_defaults: dict[str, Any] | None = None,
+        votable: bool | None = None,
     ) -> dict[str, Any]:
         """Add one staff-authored question to the current class overlay page.
 
@@ -20533,9 +20540,12 @@ class SchoolDB(LovesDB):
                 zero-based indices, a permutation of the options. Stored as
                 ``rank_key`` (option ids); students never receive it.
             live_defaults: MCK-254. Keys actually set in the editor
-                (``live_response_mode``, ``live_show_results``, ``live_points``).
+                (                ``live_response_mode``, ``live_show_results``, ``live_points``).
                 Omitted keys are not written. Applied to the live item and,
                 when saving to the bank, to the question row.
+            votable: MCK-551. ``True`` or ``False`` marks a Poll or Show
+                Your Work question for a later vote. ``None`` leaves the
+                flag off. Other types reject the key. Scoring is unchanged.
 
         Returns:
             Inserted placement row including parsed ``item`` payload.
@@ -20659,6 +20669,12 @@ class SchoolDB(LovesDB):
                 item_payload["show_live_results"] = False
                 item_payload["live_show_results"] = False
             del image_is_background
+        if votable is not None:
+            if not isinstance(votable, bool):
+                votable = _parse_votable_flag({"votable": votable})
+            if kind != "poll":
+                raise ValueError("Only Poll and Show Your Work can be votable.")
+            item_payload["votable"] = bool(votable)
         try:
             from bank_kinds import apply_stored_bank_kind
         except ImportError:
@@ -20733,6 +20749,16 @@ class SchoolDB(LovesDB):
                 self.set_question_live_defaults(
                     int(library_id), int(source_question_id), live_defaults
                 )
+            if "votable" in item_payload:
+                with self._lock:
+                    self.conn.execute(
+                        "UPDATE questions SET votable = ? WHERE id = ?",
+                        (
+                            1 if item_payload.get("votable") else 0,
+                            int(source_question_id),
+                        ),
+                    )
+                    self.conn.commit()
             item_payload["source_question_id"] = source_question_id
             item_payload["import_source"] = "module_bank"
 
@@ -31365,6 +31391,7 @@ class SchoolDB(LovesDB):
             # MCK-154 S2 / MCK-163: the "New" chip is teacher-only.
             cleaned.pop("added_live_session_id", None)
             cleaned.pop("added_live_run_key", None)
+            cleaned.pop("votable", None)
             cleaned.pop(RANK_DISPLAY_ORDER_FIELD, None)
             cleaned.pop(RANK_DISPLAY_PENDING_FIELD, None)
         viewing: int | None
