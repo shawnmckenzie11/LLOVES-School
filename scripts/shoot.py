@@ -23,6 +23,7 @@ import inspect
 import json
 import os
 import sqlite3
+import uuid
 import subprocess
 import sys
 import tempfile
@@ -4325,7 +4326,8 @@ def prepare_mck548(path: Path) -> tuple[int, str]:
     try:
         con.row_factory = sqlite3.Row
         for n in range(1, 9):
-            uid = f"demo-548-{n}"
+            # Same 32-hex shape as real roster uids, so the uid migration accepts it.
+            uid = uuid.uuid5(uuid.NAMESPACE_URL, f"lloves-demo-548-{n}").hex
             if con.execute("SELECT 1 FROM students WHERE row_uid = ?", (uid,)).fetchone() is None:
                 con.execute(
                     "INSERT INTO students (class_id, last_display, first_name, row_uid, codename, "
@@ -4495,6 +4497,7 @@ def shoot_mck548(base: str, state_path: Path, out_dir: Path, path: Path, widths:
             panel.locator(".ls-chip").nth(3).click()
             panel.locator("canvas.ls-review-board").wait_for(state="visible")
             panel.locator(".ls-feedback textarea").wait_for(state="visible")
+            panel.locator(".ls-review-body").evaluate("node => { node.scrollTop = 0; }")
             page.evaluate(mask)
             dest = out_dir / f"mck548-review-board-{width}.png"
             panel.screenshot(path=str(dest))

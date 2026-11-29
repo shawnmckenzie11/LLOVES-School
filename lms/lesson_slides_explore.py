@@ -633,36 +633,35 @@ def give_full_participation(
     run_key: str,
     *,
     changed_by: int | None,
-    student_ids: list[int] | None = None,
+    student_ids: list[int],
 ) -> dict[str, Any]:
     """Bulk: one change per missed question with weight above 0. One transaction.
 
-    Only grid students (test students are never in the grid), and only
-    the selected ones when ``student_ids`` is given. Answered cells and
-    cells already marked Participated are left alone. An existing change
-    keeps its Correct value. Weight-0 items (a group board) get no row.
+    Only the selected grid students (test students are never in the grid).
+    An empty or missing selection is refused, so this never applies to the
+    whole grid by accident. Answered cells and cells already marked
+    Participated are left alone. An existing change keeps its Correct
+    value. Weight-0 items (a group board) get no row. The cells are read
+    inside the same lock as the write.
     """
     from school_db import _now
 
-    _run_open_for_changes(school, class_id, run_key)
-    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0]
-    students = run_students(school, class_id, run_key)
-    if student_ids is not None:
-        wanted = {int(s) for s in student_ids}
-        students = [s for s in students if s["student_id"] in wanted]
-    cells = read_run_cells(
-        school, class_id, run_key, student_ids=[s["student_id"] for s in students], questions=qs
-    )
-    missed = [
-        (sid, qkey)
-        for (sid, qkey), cell in cells.items()
-        if not cell["adjusted"]["participated"]
-    ]
+    if not isinstance(student_ids, (list, tuple)) or not student_ids:
+        raise ExploreError("Select at least one student.")
+    wanted = {int(s) for s in student_ids}
     now = _now()
+    conn = school.conn
     with school._lock:
+        # The connection is autocommit (isolation_level=None), so one
+        # explicit BEGIN IMMEDIATE holds SQLite's write lock across the read
+        # and every insert. Any failure rolls all of them back.
+        own = not conn.in_transaction
+        if own:
+            conn.execute("BEGIN IMMEDIATE")
         try:
+            missed = _bulk_missed_unlocked(school, class_id, run_key, wanted)
             for sid, qkey in missed:
-                school.conn.execute(
+                conn.execute(
                     """
                     INSERT INTO participation_cell_changes (
                         class_id, run_key, question_key, student_id,
@@ -675,15 +674,36 @@ def give_full_participation(
                     """,
                     (int(class_id), str(run_key), qkey, int(sid), changed_by, now),
                 )
-            school.conn.commit()
-        except sqlite3.Error:
-            school.conn.rollback()
+            if own:
+                if not conn.in_transaction:
+                    raise RuntimeError("Give full participation lost its transaction.")
+                conn.execute("COMMIT")
+        except BaseException:
+            if own and conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
     return {
         "ok": True,
         "changed": len(missed),
         "students": len({sid for sid, _ in missed}),
     }
+
+
+def _bulk_missed_unlocked(
+    school: Any, class_id: int, run_key: str, wanted: set[int]
+) -> list[tuple[int, str]]:
+    """Missed weight>0 cells of the selected grid students. Caller holds the transaction."""
+    _run_open_for_changes(school, class_id, run_key)
+    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0]
+    students = [s for s in run_students(school, class_id, run_key) if s["student_id"] in wanted]
+    cells = read_run_cells(
+        school, class_id, run_key, student_ids=[s["student_id"] for s in students], questions=qs
+    )
+    return [
+        (sid, qkey)
+        for (sid, qkey), cell in cells.items()
+        if not cell["adjusted"]["participated"]
+    ]
 
 
 def missed_summary(school: Any, class_id: int, run_key: str) -> dict[str, int]:

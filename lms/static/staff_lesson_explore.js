@@ -309,7 +309,14 @@ export async function openExplore(classId, row) {
     nameTh.textContent = "Student";
     const partTh = document.createElement("th");
     partTh.className = "ls-pin ls-pin-part";
-    partTh.textContent = "Participation";
+    const partLong = document.createElement("span");
+    partLong.className = "ls-long";
+    partLong.textContent = "Participation";
+    const partShort = document.createElement("span");
+    partShort.className = "ls-short";
+    partShort.textContent = "Part.";
+    partShort.setAttribute("aria-hidden", "true");
+    partTh.append(partLong, partShort);
     hr.append(allTh, nameTh, partTh);
     for (const q of questions) {
       const th = document.createElement("th");

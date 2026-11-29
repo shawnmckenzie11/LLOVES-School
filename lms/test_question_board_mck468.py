@@ -371,13 +371,44 @@ class QuestionBoardFollowupTests(unittest.TestCase):
         self.assertIn("submit_ready", board)
         self.assertIn("dataset.questionSkip", board)
         self.assertIn("Skip for this question", board)
-        # MCK-549: Submissions opens the shared step-through panel, which
-        # paints the stored board and posts feedback to the same board route.
-        panel = (LMS_DIR / "static" / "lesson_review_panel.js").read_text(encoding="utf-8")
-        self.assertIn("openSubmissions", slides)
-        self.assertIn("paintBoardView", panel)
-        self.assertIn("boards/", panel)
         self.assertIn("mountTeacherGrid", board)
+        self.assertIn("ls-submissions", slides)
+
+    def test_submissions_button_opens_the_shared_panel(self) -> None:
+        """MCK-549: Submissions opens the shared panel on a board and posts feedback.
+
+        Runs ``openSubmissions`` in node with a small fake DOM: it reads the
+        Explore payload, opens ``#ls-review-dialog`` on the first student with
+        a board, shows only Show Your Work chips, and Send feedback POSTs to
+        the board route that ``save_lesson_board_feedback`` serves. The
+        dashboard's Submissions button handler must call that opener.
+        """
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required")
+        result = subprocess.run(
+            [
+                node,
+                str(LMS_DIR / "fixtures" / "submissions_panel_check.mjs"),
+                str(LMS_DIR / "fixtures" / "fake_dom.mjs"),
+                str(LMS_DIR / "static" / "staff_lesson_explore.js"),
+                str(LMS_DIR / "static" / "staff_lesson_slides.js"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertTrue(result.stdout.startswith("ok"), result.stdout)
+        rule = next(
+            r for r in self.app.url_map.iter_rules()
+            if r.rule == "/api/classes/<int:class_id>/lesson-slides/boards/<path:gallery_key>"
+        )
+        self.assertIn("POST", rule.methods)
 
 
     def _fraction(self, student_id: int) -> str:

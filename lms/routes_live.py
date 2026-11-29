@@ -6647,14 +6647,12 @@ def register_live(app, school, shared):
         if not run_key:
             return jsonify({"ok": False, "error": "Missing class."}), 400
         raw_ids = body.get("student_ids")
-        student_ids = None
-        if raw_ids is not None:
-            if not isinstance(raw_ids, list):
-                return jsonify({"ok": False, "error": "Missing students."}), 400
-            try:
-                student_ids = [int(x) for x in raw_ids]
-            except (TypeError, ValueError):
-                return jsonify({"ok": False, "error": "Missing students."}), 400
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return jsonify({"ok": False, "error": "Select at least one student."}), 400
+        try:
+            student_ids = [int(x) for x in raw_ids]
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "Select at least one student."}), 400
         try:
             payload = give_full_participation(
                 school,

@@ -47442,6 +47442,48 @@ class SchoolDB(LovesDB):
         )
         return total + nudge
 
+    def participation_module_change_delta(
+        self, class_id: int, live_module: str, student_id: int
+    ) -> int:
+        """Weighted teacher Explore change for one student's module count (MCK-548).
+
+        Adds to a raw answered count, so a student view can show the
+        adjusted number without the change rows themselves.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            live_module: Module label.
+            student_id: Roster id.
+        """
+        from lesson_slides_explore import class_has_changes
+        from participation_exclusion import sql_exclude_non_counted_participation_run
+
+        cid = int(class_id)
+        if not class_has_changes(self, cid):
+            return 0
+        mod = str(live_module or "").strip().upper()
+        pairs = self.participation_module_counted_pairs(cid, mod)
+        if not pairs:
+            return 0
+        pair_expr = "UPPER(p.live_slot) || char(31) || p.question_key"
+        real_run_clause = sql_exclude_non_counted_participation_run("p.class_id", "p.run_key")
+        placeholders = ",".join("?" * len(pairs))
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT DISTINCT {pair_expr} AS pair_key
+                FROM participation_answers a
+                INNER JOIN participation_items p
+                    ON p.class_id = a.class_id AND p.run_key = a.run_key
+                   AND p.question_key = a.question_key
+                WHERE p.class_id = ? AND p.live_module = ? AND a.student_id = ?
+                  AND {pair_expr} IN ({placeholders}){real_run_clause}
+                """,
+                (cid, mod, int(student_id), *sorted(pairs)),
+            ).fetchall()
+        answered = {str(r["pair_key"] or "") for r in rows}
+        return self._participation_cell_change_delta(cid, mod, int(student_id), pairs, answered)
+
     def _participation_cell_change_delta(
         self,
         class_id: int,
@@ -48045,6 +48087,9 @@ class SchoolDB(LovesDB):
                 }
             )
         mod_ans = answered_mod.get((sid, str(current)), {"n": 0})["n"]
+        # MCK-548: a teacher's Explore change shows in the student's own
+        # count. Only the number changes; no change flag or who changed it.
+        mod_ans = max(0, int(mod_ans) + self.participation_module_change_delta(cid, str(current), sid))
         mod_off = self.participation_module_offered(
             cid, str(current), include_individual=True, include_group=False
         )

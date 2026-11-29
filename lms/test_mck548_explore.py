@@ -166,7 +166,9 @@ class ExploreTests(RealVsTestFlowTests):
         payload = ex.explore_payload(self.school, self.class_id, RUN)
         for sid in (ava, ben):
             self.assertEqual(self._student(payload, sid)["participation"], {"n": 6, "of": 6})
-        again = ex.give_full_participation(self.school, self.class_id, RUN, changed_by=None)
+        again = ex.give_full_participation(
+            self.school, self.class_id, RUN, changed_by=None, student_ids=[ava, ben]
+        )
         self.assertEqual(again["changed"], 0)
 
     def test_bulk_respects_selection(self) -> None:
@@ -175,9 +177,80 @@ class ExploreTests(RealVsTestFlowTests):
         ex.give_full_participation(self.school, self.class_id, RUN, changed_by=None, student_ids=[ben])
         self.assertEqual({r[3] for r in self._rows()}, {ben})
 
+    def test_bulk_needs_a_selection(self) -> None:
+        """No list or an empty list is refused (400 on the route); nothing is written."""
+        for ids in (None, []):
+            with self.assertRaises(ex.ExploreError):
+                ex.give_full_participation(
+                    self.school, self.class_id, RUN, changed_by=None, student_ids=ids
+                )
+        client = self._teacher_client()
+        url = f"/api/classes/{self.class_id}/lesson-slides/explore/full-participation"
+        for body in ({"run_key": RUN}, {"run_key": RUN, "student_ids": []},
+                     {"run_key": RUN, "student_ids": "all"}):
+            with self.subTest(body=body):
+                self.assertEqual(client.post(url, json=body).status_code, 400)
+        self.assertEqual(self._rows(), [])
+        ok = client.post(url, json={"run_key": RUN, "student_ids": [self.students[1]]})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual({r[3] for r in self._rows()}, {self.students[1]})
+
+    def test_bulk_failure_mid_way_writes_nothing(self) -> None:
+        """A failing insert after earlier ones rolls the whole bulk back (0 rows)."""
+        import sqlite3
+
+        ava, ben = self.students
+        c = self.school.conn
+        c.execute(
+            f"""
+            CREATE TEMP TRIGGER fail_mid_bulk BEFORE INSERT ON participation_cell_changes
+            WHEN NEW.student_id = {int(ben)} AND NEW.question_key = 'item:syw'
+            BEGIN SELECT RAISE(ABORT, 'forced mid-bulk failure'); END
+            """
+        )
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                ex.give_full_participation(
+                    self.school, self.class_id, RUN, changed_by=None, student_ids=[ava, ben]
+                )
+            self.assertFalse(c.in_transaction)
+            self.assertEqual(self._rows(), [])
+        finally:
+            c.execute("DROP TRIGGER IF EXISTS fail_mid_bulk")
+        out = ex.give_full_participation(
+            self.school, self.class_id, RUN, changed_by=None, student_ids=[ava, ben]
+        )
+        self.assertEqual(out["changed"], 5)
+
+    def test_bulk_overwrites_a_teacher_not_participated(self) -> None:
+        """Bulk is an explicit action: a teacher-set 'not participated' becomes participated."""
+        ava = self.students[0]
+        ex.set_cell_change(
+            self.school, self.class_id, RUN, "item:mc", ava,
+            participated=False, correct=False, changed_by=None,
+        )
+        ex.give_full_participation(self.school, self.class_id, RUN, changed_by=None, student_ids=[ava])
+        row = next(r for r in self._rows() if r[2] == "item:mc")
+        self.assertEqual((row[4], row[5]), (1, 0))
+
+    def test_remove_completely_drops_changes_on_that_question(self) -> None:
+        """Remove completely wipes the removed question's changes and keeps the others."""
+        from board_poll_score import wipe_removed_question
+
+        ben = self.students[1]
+        for key in ("item:mc", "item:num"):
+            ex.set_cell_change(
+                self.school, self.class_id, RUN, key, ben,
+                participated=True, correct=True, changed_by=None,
+            )
+        wipe_removed_question(self.school, self.class_id, "mc")
+        self.assertEqual([r[2] for r in self._rows()], ["item:num"])
+
     def test_discard_deletes_changes(self) -> None:
         """Discarding the run removes its change rows."""
-        ex.give_full_participation(self.school, self.class_id, RUN, changed_by=None)
+        ex.give_full_participation(
+            self.school, self.class_id, RUN, changed_by=None, student_ids=self.students
+        )
         self.assertTrue(self._rows())
         self.school.set_participation_run_discarded(self.class_id, RUN, True)
         self.assertEqual(self._rows(), [])
@@ -186,7 +259,9 @@ class ExploreTests(RealVsTestFlowTests):
         """The MCK-542 attendance recompute never reads or writes change rows."""
         from mck542_attendance_recompute import apply_recompute, plan_recompute
 
-        ex.give_full_participation(self.school, self.class_id, RUN, changed_by=None)
+        ex.give_full_participation(
+            self.school, self.class_id, RUN, changed_by=None, student_ids=self.students
+        )
         before = self._rows()
         apply_recompute(self.school, plan_recompute(self.school, "2026-01-01"))
         self.assertEqual(self._rows(), before)
@@ -238,6 +313,27 @@ class ModuleRollupTests(RealVsTestFlowTests):
         grid = self.school.class_participation(self.class_id)
         row = next(r for r in grid["students"] if r["student_id"] == ben)
         self.assertEqual(row["modules"]["M1"]["answered"], after)
+
+    def test_student_dashboard_shows_the_adjusted_count(self) -> None:
+        """The student's 'this module' card counts the change, with no change details."""
+        run_key = self._end_run("M1", "C1", ended_iso="2026-10-28T14:30:00")
+        ben = self.students[1]
+        before = self.school.student_dashboard_payload(self.class_id, ben)
+        qkey = self.school.conn.execute(
+            "SELECT question_key FROM participation_items WHERE class_id = ? AND run_key = ?",
+            (self.class_id, run_key),
+        ).fetchone()[0]
+        ex.set_cell_change(
+            self.school, self.class_id, run_key, qkey, ben,
+            participated=True, correct=None, changed_by=int(self.teacher["id"]),
+        )
+        after = self.school.student_dashboard_payload(self.class_id, ben)
+        self.assertEqual(before["this_module"]["answered"], 0)
+        self.assertEqual(after["this_module"]["answered"], 1)
+        self.assertEqual(after["individual_engagement"], "1/1")
+        text = json.dumps(after, default=str)
+        for leak in ("changed_by", "changed_at", "participation_cell_changes", '"changed"'):
+            self.assertNotIn(leak, text)
 
 
 if __name__ == "__main__":
