@@ -6494,9 +6494,12 @@ def register_live(app, school, shared):
         denied = _require_class_staff(class_id)
         if denied:
             return denied
-        from lesson_slides_table import build_lesson_slides_table
+        from lesson_slides_table import build_lesson_slides_runs, build_lesson_slides_table
 
-        payload = build_lesson_slides_table(school, class_id)
+        if request.args.get("runs_only") == "1":
+            payload = build_lesson_slides_runs(school, class_id)
+        else:
+            payload = build_lesson_slides_table(school, class_id)
         response = jsonify(payload)
         response.headers["Cache-Control"] = "no-store"
         return response

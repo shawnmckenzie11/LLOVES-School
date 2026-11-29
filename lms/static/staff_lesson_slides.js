@@ -7,7 +7,7 @@
 const root = document.getElementById("lesson-slides-root");
 const classId = root?.dataset.classId;
 let tableRows = [];
-let activeFilter = "all";
+let attendanceCaveat = "";
 
 /**
  * Format an ISO timestamp for teachers (local date + time).
@@ -53,27 +53,6 @@ function formatRunTime(iso) {
 }
 
 /**
- * Summary strip text for expanded questions.
- * @param {Record<string, unknown>} summary
- * @returns {string}
- */
-function summaryStrip(summary) {
-  const modes = summary?.by_mode || {};
-  const types = summary?.by_type || {};
-  const typeBits = Object.entries(types)
-    .map(([label, count]) => `${count} ${label}`)
-    .join(" · ");
-  return [
-    `${modes.individual || 0} individual`,
-    `${modes.group || 0} group`,
-    typeBits,
-    `total weight ${summary?.total_weight ?? 0}`,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-}
-
-/**
  * Live done text. Group questions count teams; other questions count students.
  * @param {Record<string, unknown>} question
  * @returns {string}
@@ -114,127 +93,22 @@ export function catchupAvailabilityLabel(question) {
   return question?.in_catchup ? "yes" : "no";
 }
 
-/**
- * Filter question rows client-side.
- * @param {Array<Record<string, unknown>>} questions
- * @returns {Array<Record<string, unknown>>}
- */
-function filteredQuestions(questions) {
-  const list = Array.isArray(questions) ? questions : [];
-  if (activeFilter === "individual") {
-    return list.filter((q) => String(q.mode || "").toLowerCase() === "individual");
-  }
-  if (activeFilter === "group") {
-    return list.filter((q) => String(q.mode || "").toLowerCase() === "group");
-  }
-  if (activeFilter === "weighted") {
-    return list.filter((q) => Number(q.weight || 0) > 0);
-  }
-  return list;
-}
-
-/**
- * Build the questions detail block for one row.
- * @param {Record<string, unknown>} row
- * @returns {HTMLTableRowElement}
- */
-function questionsDetailRow(row) {
-  const tr = document.createElement("tr");
-  tr.className = "ls-questions-row";
-  const td = document.createElement("td");
-  td.colSpan = 6;
-  const questions = filteredQuestions(row.questions);
-  const strip = document.createElement("p");
-  strip.className = "ls-summary-strip hint compact";
-  strip.textContent = summaryStrip(row.summary);
-  td.appendChild(strip);
-  if (!questions.length) {
-    const empty = document.createElement("p");
-    empty.className = "hint";
-    empty.textContent = row.has_run
-      ? "No questions match this filter."
-      : "Run this class to capture the live deck.";
-    td.appendChild(empty);
-    tr.appendChild(td);
-    return tr;
-  }
-  const table = document.createElement("table");
-  table.className = "ls-questions-sheet sheet";
-  table.innerHTML = `
-    <thead>
-      <tr>
-        <th>Page</th>
-        <th>Stem</th>
-        <th>Type</th>
-        <th>Mode</th>
-        <th>Weight</th>
-        <th>Catch-up</th>
-        <th>Lint</th>
-        <th>Live done</th>
-        <th>Catch-up done</th>
-      </tr>
-    </thead>
-  `;
-  const body = document.createElement("tbody");
-  for (const q of questions) {
-    const qtr = document.createElement("tr");
-    const lint = q.lint_ok ? "OK" : (Array.isArray(q.lint_codes) ? q.lint_codes.join(", ") : "—");
-    const cells = [
-      q.page ?? "",
-      String(q.stem || "").slice(0, 120),
-      q.type_label || q.type || "",
-      q.mode || "",
-      weightLabel(q),
-      catchupAvailabilityLabel(q),
-      lint,
-      liveDoneLabel(q),
-      q.catchup_completed ?? 0,
-    ];
-    cells.forEach((value, index) => {
-      const cell = document.createElement("td");
-      cell.textContent = String(value);
-      const answerWith = String(q.answer_with || "");
-      if (
-        index === 1 &&
-        (answerWith === "board" || answerWith === "both") &&
-        row.run_key &&
-        q.question_key
-      ) {
-        cell.appendChild(document.createTextNode(" "));
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "secondary";
-        button.textContent = "Submissions";
-        button.addEventListener("click", () => {
-          openSubmissionDialog(row, q);
-        });
-        cell.appendChild(button);
-      }
-      qtr.appendChild(cell);
-    });
-    body.appendChild(qtr);
-  }
-  table.appendChild(body);
-  td.appendChild(table);
-  tr.appendChild(td);
-  return tr;
-}
-
 /** @type {{stop: () => void} | null} */
 let submissionGallery = null;
 
 /**
  * Open one class's board submissions in the live teacher gallery.
+ * A class with several Show Your Work questions gets a button per question.
  * @param {Record<string, unknown>} row
- * @param {Record<string, unknown>} question
+ * @param {Array<{question_key: string, page: unknown}>} questions
  */
-async function openSubmissionDialog(row, question) {
+async function openSubmissionDialog(row, questions) {
   let dialog = document.getElementById("ls-board-dialog");
   if (!(dialog instanceof HTMLDialogElement)) {
     dialog = document.createElement("dialog");
     dialog.id = "ls-board-dialog";
     dialog.className = "end-live-dialog ls-board-dialog";
-    dialog.innerHTML = `<form method="dialog"><button type="submit" class="secondary">Close</button></form><div id="ls-board-slot"></div>`;
+    dialog.innerHTML = `<form method="dialog"><button type="submit" class="secondary">Close</button></form><div id="ls-board-picker"></div><div id="ls-board-slot"></div>`;
     document.body.appendChild(dialog);
     dialog.addEventListener("close", () => {
       submissionGallery?.stop?.();
@@ -242,14 +116,29 @@ async function openSubmissionDialog(row, question) {
     });
   }
   const slot = dialog.querySelector("#ls-board-slot");
-  if (!(slot instanceof HTMLElement) || !classId) return;
+  const picker = dialog.querySelector("#ls-board-picker");
+  if (!(slot instanceof HTMLElement) || !(picker instanceof HTMLElement) || !classId) return;
   const { mountSubmissionDashboard } = await import("./question_board_ui.js");
-  submissionGallery?.stop?.();
-  submissionGallery = mountSubmissionDashboard(slot, {
-    classId: String(classId),
-    runKey: String(row.run_key || ""),
-    questionKey: String(question.question_key || ""),
-  });
+  const show = (question) => {
+    submissionGallery?.stop?.();
+    submissionGallery = mountSubmissionDashboard(slot, {
+      classId: String(classId),
+      runKey: String(row.run_key || ""),
+      questionKey: String(question.question_key || ""),
+    });
+  };
+  picker.replaceChildren();
+  if (questions.length > 1) {
+    questions.forEach((question, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = `Show Your Work ${index + 1}`;
+      button.addEventListener("click", () => show(question));
+      picker.appendChild(button);
+    });
+  }
+  show(questions[0]);
   if (typeof dialog.showModal === "function") dialog.showModal();
 }
 
@@ -350,18 +239,42 @@ function bindLessonSlideRowMenu(wrap, row) {
 document.addEventListener("click", () => closeLessonSlideRowMenus());
 
 /**
- * Paint the main table from cached payload rows.
+ * Add one plain text cell to a row.
+ * @param {HTMLTableRowElement} tr
+ * @param {string} text
+ * @param {string} [className]
+ * @returns {HTMLTableCellElement}
+ */
+function textCell(tr, text, className = "") {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (className) td.className = className;
+  tr.appendChild(td);
+  return td;
+}
+
+/**
+ * Paint the main table from cached payload rows. Every row is a class that ran.
  * @returns {void}
  */
 function paintTable() {
   const body = document.getElementById("ls-run-table-body");
   if (!body) return;
   body.replaceChildren();
+  const showOther = tableRows.some((row) => Number(row.type_counts?.other || 0) > 0);
+  const otherHead = document.getElementById("ls-other-th");
+  if (otherHead) otherHead.hidden = !showOther;
+  document.getElementById("ls-questions-group")?.setAttribute("colspan", showOther ? "6" : "5");
+  const caveat = document.getElementById("ls-attendance-caveat");
+  if (caveat) {
+    caveat.textContent = attendanceCaveat;
+    caveat.hidden = !attendanceCaveat;
+  }
   if (!tableRows.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
-    td.colSpan = 6;
-    td.textContent = "No live classes found for this course.";
+    td.colSpan = showOther ? 14 : 13;
+    td.textContent = "No classes yet. Run a class and it shows up here.";
     tr.appendChild(td);
     body.appendChild(tr);
     return;
@@ -428,20 +341,18 @@ function paintTable() {
       title.appendChild(tag);
     }
     tr.appendChild(label);
-    const ran = document.createElement("td");
-    ran.textContent = row.has_run ? formatRunTime(row.last_run_at) : "Not run yet";
-    tr.appendChild(ran);
-    const code = document.createElement("td");
-    code.className = "ls-join-code";
-    code.textContent = row.has_run ? String(row.join_code || "—") : "—";
-    tr.appendChild(code);
-    const summary = document.createElement("td");
-    const details = document.createElement("details");
-    const sum = document.createElement("summary");
-    sum.textContent = String(row.question_summary || "—");
-    details.appendChild(sum);
-    summary.appendChild(details);
-    tr.appendChild(summary);
+    textCell(tr, formatRunTime(row.last_run_at));
+    textCell(tr, String(row.join_code || "—"), "ls-join-code");
+    textCell(tr, row.attended_count == null ? "–" : String(row.attended_count), "ls-num");
+    const counts = row.type_counts || {};
+    const buckets = showOther
+      ? ["mc", "numeric", "poll", "ranking", "syw", "other"]
+      : ["mc", "numeric", "poll", "ranking", "syw"];
+    for (const bucket of buckets) {
+      const n = Number(counts[bucket] || 0);
+      const cell = textCell(tr, n ? String(n) : "–", n ? "ls-num" : "ls-num ls-zero");
+      if (bucket === "syw" && n) cell.classList.add("ls-syw");
+    }
     const deck = document.createElement("td");
     if (row.deck_url) {
       const link = document.createElement("a");
@@ -455,41 +366,44 @@ function paintTable() {
       deck.textContent = "—";
     }
     tr.appendChild(deck);
-    tr.appendChild(catchupCell(row));
+    appendCatchupCells(tr, row);
+    const actions = document.createElement("td");
+    actions.className = "ls-actions-cell";
+    const sywQuestions = Array.isArray(row.syw_questions) ? row.syw_questions : [];
+    if (sywQuestions.length && row.run_key) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary ls-submissions";
+      button.textContent = "Submissions";
+      button.addEventListener("click", () => {
+        openSubmissionDialog(row, sywQuestions).catch(() => {});
+      });
+      actions.appendChild(button);
+    }
+    tr.appendChild(actions);
     body.appendChild(tr);
-    details.addEventListener("toggle", () => {
-      const next = tr.nextElementSibling;
-      if (details.open) {
-        if (!next || !next.classList.contains("ls-questions-row")) {
-          body.insertBefore(questionsDetailRow(row), tr.nextSibling);
-        } else {
-          next.replaceWith(questionsDetailRow(row));
-        }
-      } else if (next?.classList.contains("ls-questions-row")) {
-        next.remove();
-      }
-    });
   }
 }
 
 /**
- * Catch-up status and Close or Reopen for one live class.
- * A Quit row and a class that never ended show "none" and no button.
+ * Catch-up status cell, then the Reopen or Close button in its own cell.
+ * A Quit row and a class that never ended read "None" and have no button.
  * The request names the lesson slot. It does not send a join code or token.
+ * @param {HTMLTableRowElement} tr
  * @param {Record<string, unknown>} row
- * @returns {HTMLTableCellElement}
+ * @returns {void}
  */
-function catchupCell(row) {
-  const td = document.createElement("td");
-  td.className = "ls-catchup-cell";
+function appendCatchupCells(tr, row) {
   const access = String(row.catchup_access || "none");
-  td.dataset.catchupAccess = access;
-  const label = document.createElement("span");
-  label.className = "ls-catchup-label";
-  label.textContent = String(row.catchup_label || "none");
-  td.appendChild(label);
+  const status = document.createElement("td");
+  status.className = "ls-catchup-cell";
+  status.dataset.catchupAccess = access;
+  status.textContent = String(row.catchup_label || "None");
+  tr.appendChild(status);
+  const action = document.createElement("td");
+  tr.appendChild(action);
   if (access !== "open" && access !== "closed") {
-    return td;
+    return;
   }
   const button = document.createElement("button");
   button.type = "button";
@@ -504,8 +418,7 @@ function catchupCell(row) {
   button.addEventListener("click", () => {
     toggleCatchup(row, button).catch(() => {});
   });
-  td.appendChild(button);
-  return td;
+  action.appendChild(button);
 }
 
 /**
@@ -619,7 +532,7 @@ async function loadTable() {
   const status = document.getElementById("ls-table-status");
   if (!classId) return;
   try {
-    const res = await fetch(`/api/classes/${classId}/lesson-slides/table`, {
+    const res = await fetch(`/api/classes/${classId}/lesson-slides/table?runs_only=1`, {
       credentials: "same-origin",
     });
     const data = await res.json().catch(() => ({}));
@@ -633,6 +546,7 @@ async function loadTable() {
       return;
     }
     tableRows = Array.isArray(data.rows) ? data.rows : [];
+    attendanceCaveat = String(data.attendance_caveat || "");
     paintAutoCloseDays(data.catchup_auto_close_days);
     if (status) status.hidden = true;
     paintTable();
@@ -643,22 +557,6 @@ async function loadTable() {
       status.textContent = "Could not load Lesson Slides.";
     }
     paintTable();
-  }
-}
-
-/**
- * Wire filter chips and initial load.
- * @returns {void}
- */
-function bindFilters() {
-  for (const button of document.querySelectorAll("[data-ls-filter]")) {
-    button.addEventListener("click", () => {
-      activeFilter = String(button.getAttribute("data-ls-filter") || "all");
-      for (const peer of document.querySelectorAll(".ls-filter")) {
-        peer.classList.toggle("on", peer === button);
-      }
-      paintTable();
-    });
   }
 }
 
@@ -680,7 +578,6 @@ function bindAutoCloseDays() {
 }
 
 if (root && classId) {
-  bindFilters();
   bindAutoCloseDays();
   loadTable().catch(() => {});
 }

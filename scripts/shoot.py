@@ -18,6 +18,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import functools
+import inspect
 import json
 import os
 import sqlite3
@@ -61,11 +63,68 @@ def db_path() -> Path:
     return Path(os.environ.get("LLOVES_DB") or DEFAULT_DB)
 
 
+
+def assert_local_screenshot_db(path: Path) -> Path:
+    """Refuse a production database before any screenshot seed writes.
+
+    Uses ``production_reason`` from the MCK-542 script: Fly, production
+    Flask, or a path on ``/data`` are refused. Nothing is opened or written.
+
+    Args:
+        path: Sqlite path the caller is about to write.
+
+    Returns:
+        The same path when it is local.
+
+    Raises:
+        SystemExit: The path or environment looks like production.
+    """
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from mck542_recompute_attendance import production_reason
+
+    reason = production_reason(Path(path))
+    if reason:
+        raise SystemExit(
+            f"Refusing screenshot seed ({reason}). Nothing was written."
+        )
+    return Path(path)
+
+
+def _local_db_only(fn):
+    """Wrap a prepare_* function so it checks the database path first."""
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        bound = inspect.signature(fn).bind(*args, **kwargs)
+        bound.apply_defaults()
+        assert_local_screenshot_db(Path(bound.arguments["path"]))
+        return fn(*args, **kwargs)
+
+    return wrapped
+
+
+def _guard_screenshot_prepares() -> None:
+    """Wrap every prepare_* that takes a path, once, at import."""
+    for name, fn in list(globals().items()):
+        if not name.startswith("prepare_") or not callable(fn):
+            continue
+        if getattr(fn, "_local_db_guarded", False):
+            continue
+        if "path" not in inspect.signature(fn).parameters:
+            continue
+        guarded = _local_db_only(fn)
+        guarded._local_db_guarded = True  # type: ignore[attr-defined]
+        globals()[name] = guarded
+
+
 def seed_demo() -> None:
     """Run the idempotent local-dev seed against the local sqlite.
 
     Requires ``LOCAL_DEV_LOGIN``. Does not talk to Fly or alc.
     """
+    assert_local_screenshot_db(db_path())
     env = os.environ.copy()
     env["LOCAL_DEV_LOGIN"] = "1"
     script = LMS_DIR / "local_dev_seed.py"
@@ -1347,7 +1406,7 @@ def shoot_mck222(base: str, out_dir: Path, path: Path, widths: list[int]) -> lis
 
 
 def shoot_catchup(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
-    """Save empty, mixed, and expanded catch-up cards at desktop width.
+    """Save empty and mixed catch-up cards at desktop width.
 
     Args:
         base: Loopback origin.
@@ -1367,7 +1426,6 @@ def shoot_catchup(base: str, state_path: Path, out_dir: Path, path: Path) -> lis
     shots = {
         "empty": out_dir / "catchup-empty.png",
         "mixed": out_dir / "catchup-mixed.png",
-        "earlier": out_dir / "catchup-earlier.png",
     }
     with sync_playwright() as playwright:
         browser = _launch(playwright)
@@ -1388,9 +1446,6 @@ def shoot_catchup(base: str, state_path: Path, out_dir: Path, path: Path) -> lis
         page.locator("#ls-run-table-body tr").first.wait_for(state="visible", timeout=15000)
         page.locator(".lesson-slides-table-card").screenshot(path=str(shots["mixed"]))
 
-        page.locator("#ls-run-table details summary").first.click()
-        page.locator("table.ls-questions-sheet").first.wait_for(state="visible", timeout=15000)
-        page.locator(".lesson-slides-table-card").screenshot(path=str(shots["earlier"]))
         context.close()
         browser.close()
     return list(shots.values())
@@ -4048,13 +4103,13 @@ def shoot_mck289(base: str, state_path: Path, out_dir: Path, path: Path, widths:
             page = context.new_page()
             page.goto(url, wait_until="domcontentloaded")
             page.locator("#ls-catchup-days").wait_for(state="visible", timeout=30000)
-            page.locator(".ls-catchup-label").first.wait_for(state="visible", timeout=30000)
-            labels = page.locator(".ls-catchup-label").all_inner_texts()
-            if not any(text.startswith("Open until ") for text in labels):
+            page.locator(".ls-catchup-cell").first.wait_for(state="visible", timeout=30000)
+            labels = page.locator(".ls-catchup-cell").all_inner_texts()
+            if not any(text.startswith("Open · closes ") for text in labels):
                 raise SystemExit("Catch-up column is missing an open row")
-            if "Closed" not in labels:
+            if not any(text.startswith("Closed · ") for text in labels):
                 raise SystemExit("Catch-up column is missing a closed row")
-            if "none" not in labels:
+            if "None" not in labels:
                 raise SystemExit("Catch-up column is missing a none row")
             card = page.locator(".lesson-slides-table-card")
             if int(width) < 800:
@@ -4072,6 +4127,177 @@ def shoot_mck289(base: str, state_path: Path, out_dir: Path, path: Path, widths:
                 "nodes => nodes.forEach((node) => { node.textContent = '\\u2014'; })"
             )
             dest = out_dir / f"mck289-lesson-slides-catchup-{width}.png"
+            page.locator(".lesson-slides-table-card").screenshot(path=str(dest))
+            written.append(dest)
+            context.close()
+        browser.close()
+    return written
+
+
+def prepare_mck547(path: Path) -> int:
+    """Seed eight demo runs for the Lesson Slides dashboard (fake data only).
+
+    Runs M1 C1 to M3 C2 get a mix of question types, catch-up open, closed and
+    none, and attendees on the first six. The last two have no session, so
+    Attended shows a dash. Join codes are made-up ``FAKE-nn`` values.
+
+    Args:
+        path: LMS sqlite path.
+
+    Returns:
+        Shawn's class id.
+    """
+    class_id = shawn_class_id(path)
+    con = sqlite3.connect(path)
+    try:
+        con.row_factory = sqlite3.Row
+        _ensure_demo_deck(con, class_id)
+        offering_id = int(
+            con.execute("SELECT offering_id FROM classes WHERE id = ?", (class_id,)).fetchone()[0]
+        )
+        roster = [
+            int(r[0])
+            for r in con.execute(
+                "SELECT id FROM students WHERE class_id = ? ORDER BY id", (class_id,)
+            ).fetchall()
+        ]
+        for table in ("catchup_links", "lesson_slides_latest", "participation_runs"):
+            con.execute(f"DELETE FROM {table} WHERE class_id = ?", (class_id,))
+        con.execute(
+            "DELETE FROM live_session_attendees WHERE live_session_id IN "
+            "(SELECT id FROM live_class_sessions WHERE class_id = ?)",
+            (class_id,),
+        )
+        con.execute("DELETE FROM live_class_sessions WHERE class_id = ?", (class_id,))
+
+        def q(idx: int, kind: str, **extra: object) -> dict:
+            """One demo question dict."""
+            return {
+                "question_key": f"item:q{idx}",
+                "page": idx,
+                "stem": f"Demo question {idx}",
+                "type": kind,
+                "type_label": kind,
+                "mode": "individual",
+                "weight": 1,
+                "in_catchup": True,
+                **extra,
+            }
+
+        mixes = [
+            (6, 2, 1, 0, 0),
+            (5, 3, 2, 1, 1),
+            (7, 1, 1, 1, 2),
+            (4, 2, 0, 2, 0),
+            (6, 2, 2, 0, 1),
+            (5, 2, 1, 1, 2),
+            (8, 1, 0, 0, 0),
+            (5, 3, 1, 2, 1),
+        ]
+        slots = [("M1", "C1"), ("M1", "C2"), ("M1", "C3"), ("M2", "C1"),
+                 ("M2", "C2"), ("M2", "C3"), ("M3", "C1"), ("M3", "C2")]
+        access = ["closed", "closed", "closed", "closed", "closed", "open", "open", "none"]
+        for n, ((module, slot), mix, mode) in enumerate(zip(slots, mixes, access), start=1):
+            day = 2 + n * 3
+            ended = f"2026-10-{day:02d}T18:10:00"
+            run_key = f"demo-run-{n}"
+            questions: list[dict] = []
+            # Counts are MC, Numeric, Poll, Ranking, then Show Your Work (a poll on a board).
+            kinds = ("mc", "numeric", "poll", "rank", "poll")
+            for position, (kind, count) in enumerate(zip(kinds, mix)):
+                extra = {"answer_with": "board"} if position == 4 else {}
+                for _ in range(count):
+                    questions.append(q(len(questions) + 1, kind, **extra))
+            con.execute(
+                "INSERT OR REPLACE INTO participation_runs (class_id, run_key, is_real, "
+                "auto_is_real, discarded) VALUES (?, ?, 1, 1, 0)",
+                (class_id, run_key),
+            )
+            con.execute(
+                """
+                INSERT OR REPLACE INTO lesson_slides_latest (
+                    class_id, live_module, live_slot, run_key, session_code, ended_at,
+                    presentation_url, questions_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (class_id, module, slot, run_key, f"FAKE-{n:02d}", ended,
+                 "https://example.invalid/deck" if n != 5 else "", json.dumps(questions), ended),
+            )
+            if mode != "none":
+                # M1 C1 is closed early: deadline still ahead, so the
+                # label is plain "Closed". Other closed rows are past
+                # their deadline and show "Closed · <date>".
+                until = (
+                    "2026-12-20T18:00:00-05:00"
+                    if mode == "open" or n == 1
+                    else f"2026-10-{day + 7:02d}T18:00:00-04:00"
+                )
+                con.execute(
+                    "INSERT INTO catchup_links (token, class_id, run_key, live_module, "
+                    "live_slot, is_open, open_until, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (f"demo-token-{n}", class_id, run_key, module, slot,
+                     1 if mode == "open" else 0, until, ended, ended),
+                )
+            if n <= 6:
+                cur = con.execute(
+                    "INSERT INTO live_class_sessions (class_id, offering_id, session_code, "
+                    "status, started_at, ended_at, run_key) VALUES (?, ?, ?, 'ended', ?, ?, ?)",
+                    (class_id, offering_id, f"FAKE-{n:02d}", ended, ended, run_key),
+                )
+                for index, student_id in enumerate(roster[: max(1, len(roster) - n % 3)]):
+                    con.execute(
+                        "INSERT INTO live_session_attendees (live_session_id, student_id, "
+                        "participant_uuid, joined_at) VALUES (?, ?, ?, ?)",
+                        (cur.lastrowid, student_id, f"demo-{n}-{index}", ended),
+                    )
+        con.commit()
+    finally:
+        con.close()
+    return class_id
+
+
+def shoot_mck547(base: str, state_path: Path, out_dir: Path, path: Path, widths: list[int]) -> list[Path]:
+    """Screenshot the Lesson Slides dashboard with seeded demo runs.
+
+    Args:
+        base: Loopback origin.
+        state_path: Shawn's storageState.
+        out_dir: Artifact directory.
+        path: LMS sqlite path.
+        widths: Viewport widths.
+
+    Returns:
+        PNG paths.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    class_id = prepare_mck547(path)
+    url = assert_loopback(f"{origin}/staff/class/{class_id}?tab=lesson-slides")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for width in widths:
+            context = browser.new_context(
+                storage_state=str(state_path),
+                viewport={"width": int(width), "height": 900},
+            )
+            page = context.new_page()
+            page.goto(url, wait_until="domcontentloaded")
+            page.locator("#ls-run-table-body .ls-run-row").first.wait_for(
+                state="visible", timeout=30000
+            )
+            if page.locator("#ls-run-table-body .ls-run-row").count() != 8:
+                raise SystemExit("Dashboard should show only the eight run classes")
+            card = page.locator(".lesson-slides-table-card")
+            if card.locator("details").count() or card.locator("[data-ls-filter]").count():
+                raise SystemExit("Expand and filter chips should be gone")
+            page.locator(".ls-join-code").evaluate_all(
+                "nodes => nodes.forEach((node, i) => { node.textContent = 'FAKE-0' + (i + 1); })"
+            )
+            dest = out_dir / f"mck547-lesson-slides-dashboard-{width}.png"
             page.locator(".lesson-slides-table-card").screenshot(path=str(dest))
             written.append(dest)
             context.close()
@@ -4301,9 +4527,9 @@ def shoot_mck290(base: str, state_path: Path, out_dir: Path, path: Path, widths:
             ran = row.first.locator("td").nth(1).inner_text()
             if "Not run yet" in ran or "Oct 19" not in ran:
                 raise SystemExit("Ended class is missing from Lesson Slides")
-            catchup = row.first.locator(".ls-catchup-label").inner_text()
-            if catchup.strip() != "none":
-                raise SystemExit("Ended class without answers should show catch-up none")
+            catchup = row.first.locator(".ls-catchup-cell").inner_text()
+            if catchup.strip() != "None":
+                raise SystemExit("Ended class without answers should show catch-up None")
             page.locator(".ls-join-code").evaluate_all(
                 "nodes => nodes.forEach((node) => { node.textContent = '\\u2014'; })"
             )
@@ -6834,6 +7060,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck504",
             "mck526",
             "mck529",
+            "mck547",
         ),
         default="",
         help=(
@@ -6925,6 +7152,9 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck249(args.base, state, out, path, widths))
         if args.scenario == "mck281":
             written.extend(shoot_mck281(args.base, state, out, path))
+        if args.scenario == "mck547":
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck547(args.base, state, out, path, widths))
         if args.scenario == "mck289":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck289(args.base, state, out, path, widths))
@@ -6984,6 +7214,8 @@ def main(argv: list[str] | None = None) -> int:
         if owns_state:
             state.unlink(missing_ok=True)
 
+
+_guard_screenshot_prepares()
 
 if __name__ == "__main__":
     raise SystemExit(main())

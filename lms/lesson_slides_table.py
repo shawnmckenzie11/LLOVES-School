@@ -771,6 +771,125 @@ def build_lesson_slides_table(school: Any, class_id: int) -> dict[str, Any]:
     }
 
 
+# Attendance counts from this date on may be too high until the MCK-542 apply runs.
+ATTENDANCE_CAVEAT_SINCE = "2026-10-21"
+ATTENDANCE_CAVEAT = "Attendance since Oct 21 may be too high. A fix is coming."
+_BOARD_ANSWER_WITH = frozenset({"board", "both"})
+_POLL_TYPE_TOKENS = frozenset({"poll", "share", "open", "open_ended"})
+_RANKING_TYPE_TOKENS = frozenset({"rank", "ranking", "team_rank"})
+
+
+def lesson_slide_type_bucket(question: dict[str, Any]) -> str:
+    """Dashboard count column for one question.
+
+    Returns ``syw`` (Show Your Work: a poll answered on a board), ``poll``,
+    ``mc`` (multiple choice or true/false), ``numeric``, ``ranking``, or
+    ``other``. Does not reuse ``_MC_TYPE_TOKENS``, which counts a poll as MC
+    for group engagement.
+
+    Args:
+        question: One Lesson Slides question dict.
+    """
+    token = str(question.get("type") or question.get("kind") or "").strip().lower()
+    if token in _RANKING_TYPE_TOKENS:
+        return "ranking"
+    if token in _POLL_TYPE_TOKENS:
+        board = str(question.get("answer_with") or "").strip().lower() in _BOARD_ANSWER_WITH
+        return "syw" if board else "poll"
+    try:
+        kind = bank_question_type(question, payload=question)
+    except Exception:  # noqa: BLE001
+        kind = token
+    if kind == "rank":
+        return "ranking"
+    if kind in {"mc", "true_false"}:
+        return "mc"
+    if kind == "numeric":
+        return "numeric"
+    return "other"
+
+
+def lesson_slide_run_counts(questions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Per-type question counts and the Show Your Work questions of one run.
+
+    Args:
+        questions: Question dicts from ``lesson_slides_question_rows``.
+
+    Returns:
+        ``type_counts`` (mc, numeric, poll, ranking, syw, other) and
+        ``syw_questions`` (``question_key`` and ``page`` of each Show Your Work).
+    """
+    counts = {"mc": 0, "numeric": 0, "poll": 0, "ranking": 0, "syw": 0, "other": 0}
+    syw: list[dict[str, Any]] = []
+    for question in questions:
+        bucket = lesson_slide_type_bucket(question)
+        counts[bucket] += 1
+        key = str(question.get("question_key") or "")
+        if bucket == "syw" and key:
+            syw.append({"question_key": key, "page": question.get("page")})
+    return {"type_counts": counts, "syw_questions": syw}
+
+
+def attended_count(school: Any, class_id: int, run_key: str) -> int | None:
+    """Students present in one run, or ``None`` when its attendance is gone.
+
+    Counts through ``present_student_ids_for_live_class`` with the run key
+    (MCK-541), never by ``live_session_id`` alone. A run whose session has
+    no attendee rows at all (wiped, quit, restored) returns ``None`` so the
+    page shows a dash instead of 0.
+
+    Args:
+        school: ``SchoolDB`` instance.
+        class_id: Game-show ``classes.id``.
+        run_key: Participation run key of the row.
+    """
+    cid = int(class_id)
+    key = str(run_key or "").strip()
+    session_ids = school._live_session_ids_for_run(cid, run_key=key) if key else []
+    if not session_ids:
+        return None
+    marks = ",".join("?" * len(session_ids))
+    with school._lock:
+        has_rows = school.conn.execute(
+            f"SELECT 1 FROM live_session_attendees WHERE live_session_id IN ({marks}) LIMIT 1",
+            session_ids,
+        ).fetchone()
+    if has_rows is None:
+        return None
+    return len(school.present_student_ids_for_live_class(cid, run_key=key))
+
+
+def build_lesson_slides_runs(school: Any, class_id: int) -> dict[str, Any]:
+    """Lesson Slides dashboard payload: only classes that were run.
+
+    Uses the ``has_run`` flag ``build_lesson_slides_table`` already stamps, so
+    the class count matches the engagement report. Placeholder rows are only
+    hidden here; the stored rows stay for restore and backfill. Each row gets
+    ``type_counts``, ``syw_questions`` and ``attended_count`` and drops its
+    ``questions`` list.
+
+    Args:
+        school: ``SchoolDB`` instance.
+        class_id: Game-show ``classes.id``.
+    """
+    payload = build_lesson_slides_table(school, class_id)
+    rows = []
+    for row in payload["rows"]:
+        if not row.get("has_run"):
+            continue
+        row = dict(row)
+        row.update(lesson_slide_run_counts(row.pop("questions", [])))
+        row["attended_count"] = attended_count(school, class_id, str(row.get("run_key") or ""))
+        rows.append(row)
+    payload["rows"] = rows
+    payload["attendance_caveat"] = (
+        ATTENDANCE_CAVEAT
+        if any(str(r.get("last_run_at") or "") >= ATTENDANCE_CAVEAT_SINCE for r in rows)
+        else ""
+    )
+    return payload
+
+
 def _test_catchup_for_run(
     school: Any, class_id: int, run_key: str, live_session_id: Any
 ) -> dict[str, Any] | None:
