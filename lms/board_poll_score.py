@@ -1143,59 +1143,77 @@ def wipe_removed_question(school: Any, class_id: int, item_id: str) -> None:
         if ended:
             store.delete_rollup_runs(int(class_id), sorted(run_keys))
     with school._lock:
-        if prompt_ids:
-            marks = ",".join("?" * len(prompt_ids))
-            # Leave the answer rows. A later import of the same bank
-            # question must not inherit them, and the old prompt keeps
-            # the answers it already stored. Scores live in the events
-            # and participation tables, which this wipe removes.
-            school.conn.execute(
-                f"DELETE FROM board_poll_credit WHERE prompt_id IN ({marks})",
-                tuple(sorted(prompt_ids)),
-            )
-        if question_keys:
-            marks = ",".join("?" * len(question_keys))
-            keys = tuple(sorted(question_keys))
-            if run_keys:
-                # Bank items are shared across sections; only this class's runs.
-                runs = tuple(sorted(run_keys))
-                run_marks = ",".join("?" * len(runs))
+        # The connection autocommits, so these deletes share one
+        # BEGIN IMMEDIATE. An open caller transaction is reused.
+        own = not school.conn.in_transaction
+        if own:
+            school.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if prompt_ids:
+                marks = ",".join("?" * len(prompt_ids))
+                # Leave the answer rows. A later import of the same bank
+                # question must not inherit them, and the old prompt keeps
+                # the answers it already stored. Scores live in the events
+                # and participation tables, which this wipe removes.
+                school.conn.execute(
+                    f"DELETE FROM board_poll_credit WHERE prompt_id IN ({marks})",
+                    tuple(sorted(prompt_ids)),
+                )
+            if question_keys:
+                marks = ",".join("?" * len(question_keys))
+                keys = tuple(sorted(question_keys))
+                if run_keys:
+                    # Bank items are shared across sections; only this class's runs.
+                    runs = tuple(sorted(run_keys))
+                    run_marks = ",".join("?" * len(runs))
+                    school.conn.execute(
+                        f"""
+                        DELETE FROM board_poll_credit
+                        WHERE question_key IN ({marks}) AND run_key IN ({run_marks})
+                        """,
+                        (*keys, *runs),
+                    )
                 school.conn.execute(
                     f"""
-                    DELETE FROM board_poll_credit
-                    WHERE question_key IN ({marks}) AND run_key IN ({run_marks})
+                    DELETE FROM participation_answers
+                    WHERE class_id = ? AND question_key IN ({marks})
                     """,
-                    (*keys, *runs),
+                    (int(class_id), *keys),
                 )
-            school.conn.execute(
-                f"""
-                DELETE FROM participation_answers
-                WHERE class_id = ? AND question_key IN ({marks})
-                """,
-                (int(class_id), *keys),
-            )
-            school.conn.execute(
-                f"""
-                DELETE FROM participation_items
-                WHERE class_id = ? AND question_key IN ({marks})
-                """,
-                (int(class_id), *keys),
-            )
-            school.conn.execute(
-                f"""
-                DELETE FROM group_engagement
-                WHERE class_id = ? AND question_key IN ({marks})
-                """,
-                (int(class_id), *keys),
-            )
-            school.conn.execute(
-                f"""
-                DELETE FROM group_engagement_items
-                WHERE class_id = ? AND question_key IN ({marks})
-                """,
-                (int(class_id), *keys),
-            )
-        school.conn.commit()
+                school.conn.execute(
+                    f"""
+                    DELETE FROM live_question_skips
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
+                    DELETE FROM participation_items
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
+                    DELETE FROM group_engagement
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
+                    DELETE FROM group_engagement_items
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+        except BaseException:
+            if own and school.conn.in_transaction:
+                school.conn.execute("ROLLBACK")
+            raise
+        if own:
+            school.conn.execute("COMMIT")
     forget = getattr(school, "forget_board_group_cache", None)
     if callable(forget):
         if run_keys:

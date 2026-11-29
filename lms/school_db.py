@@ -8644,6 +8644,7 @@ class LovesDB:
         Roster PIN material lives on ``students`` and is removed with the
         game graph. Participation, catch-up, Lesson Slides, and engagement
         rows are removed by the run key of a session this account removes.
+        Question skips for these classes go in the same transaction.
         A row whose run key belongs to a session that stays is left, even
         when its class id is one of these classes.
 
@@ -8770,6 +8771,47 @@ class LovesDB:
             self.conn.execute(
                 f"DELETE FROM {table} WHERE {clause}", clause_params
             )
+        if "live_question_skips" in present:
+            for owned_id in class_ids:
+                self._delete_question_skips_unlocked(int(owned_id), whole_class=True)
+
+    def _delete_question_skips_unlocked(
+        self,
+        class_id: int,
+        run_keys: list[str] | None = None,
+        *,
+        whole_class: bool = False,
+    ) -> None:
+        """Delete skip rows inside the caller's write transaction.
+
+        Class delete sets ``whole_class`` and removes every skip for that
+        class. A run cleanup passes ``run_keys`` and removes only those
+        class-and-run rows. Blank keys are ignored. The live session id
+        is not a delete key, because a later class reuses it.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            run_keys: Run keys whose answers this cleanup is removing.
+            whole_class: Remove every skip row stored for ``class_id``.
+        """
+        if whole_class:
+            self.conn.execute(
+                "DELETE FROM live_question_skips WHERE class_id = ?",
+                (int(class_id),),
+            )
+            return
+        keys: list[str] = []
+        for raw in run_keys or []:
+            key = str(raw or "").strip()
+            if key and key not in keys:
+                keys.append(key)
+        if not keys:
+            return
+        marks = ",".join("?" * len(keys))
+        self.conn.execute(
+            f"DELETE FROM live_question_skips WHERE class_id = ? AND run_key IN ({marks})",
+            (int(class_id), *keys),
+        )
 
     def _delete_board_rows(self, board_keys: list[str], present: set[str]) -> None:
         """Delete sqlite board ops for these run keys.
@@ -43692,21 +43734,42 @@ class SchoolDB(LovesDB):
             student_ids: Removed ``students.id`` values.
 
         Returns:
-            Rows deleted.
+            Snapshot rows deleted.
+
+        The snapshot delete and the skip delete commit together. The
+        connection autocommits, so ``commit()`` would not hold them in
+        one transaction. A failure rolls both back.
         """
         ids = sorted({int(x) for x in student_ids})
         if not ids:
             return 0
         placeholders = ",".join("?" * len(ids))
+        params = (int(class_id), *ids)
         with self._lock:
-            cur = self.conn.execute(
-                f"""
-                DELETE FROM live_result_snapshots
-                WHERE class_id = ? AND student_id IN ({placeholders})
-                """,
-                (int(class_id), *ids),
-            )
-            self.conn.commit()
+            own = not self.conn.in_transaction
+            if own:
+                self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    f"""
+                    DELETE FROM live_result_snapshots
+                    WHERE class_id = ? AND student_id IN ({placeholders})
+                    """,
+                    params,
+                )
+                self.conn.execute(
+                    f"""
+                    DELETE FROM live_question_skips
+                    WHERE class_id = ? AND student_id IN ({placeholders})
+                    """,
+                    params,
+                )
+            except BaseException:
+                if own and self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+            if own:
+                self.conn.execute("COMMIT")
         return int(cur.rowcount or 0)
 
     # MCK-116 S1: Celebrations avatar rewards ------------------------------
@@ -50595,8 +50658,10 @@ class SchoolDB(LovesDB):
         same transaction (MCK-45), so End leaves a results record.
 
         Quit passes ``discard=True``. That deletes responses, attendees,
-        and board ops immediately and does not copy answers, participation,
-        or a catch-up link. The clear does not wait for the next Start.
+        board ops, and that run's question skips immediately and does not
+        copy answers, participation, or a catch-up link. The clear does
+        not wait for the next Start. Skips are matched by class and run
+        key, not by the live session id.
 
         Args:
             session_id: ``live_class_sessions.id``.
@@ -50655,6 +50720,18 @@ class SchoolDB(LovesDB):
                         """,
                         (int(session_id),),
                     )
+                    session_row = self.conn.execute(
+                        """
+                        SELECT id, class_id, run_key, started_at
+                        FROM live_class_sessions WHERE id = ?
+                        """,
+                        (int(session_id),),
+                    ).fetchone()
+                    if session_row is not None:
+                        self._delete_question_skips_unlocked(
+                            int(session_row["class_id"]),
+                            [self._session_run_key(dict(session_row))],
+                        )
                 else:
                     # A snapshot failure must never block End: roll back just the
                     # snapshot and delete as before.
@@ -51514,9 +51591,12 @@ class SchoolDB(LovesDB):
         """Delete live sessions and their data for a class.
 
         Teacher Quit / new-run recovery: hung sessions plus leftover
-        attendees, prompts, responses, observations, slides, and active
-        media are removed so Run Live Class can start clean. Roster,
-        gradebook, and lesson-slide decks stay intact.
+        attendees, prompts, responses, question skips, observations,
+        slides, and active media are removed so Run Live Class can start
+        clean. Skips match the class and the run keys of the sessions
+        being wiped, including a wipe of every session. A skip whose run
+        key is not one of those sessions stays. Roster, gradebook, and
+        lesson-slide decks stay intact.
 
         Quit passes ``purge_kept=True``. That deletes this session's
         engagement events, engagement rollup, observation history,
@@ -51562,119 +51642,142 @@ class SchoolDB(LovesDB):
         except Exception:  # noqa: BLE001 — roster moods are best-effort
             pass
         with self._lock:
-            if session_ids:
-                placeholders = ",".join("?" * len(session_ids))
-                prompt_rows = self.conn.execute(
-                    f"""
-                    SELECT id FROM live_session_prompts
-                    WHERE live_session_id IN ({placeholders})
-                    """,
-                    session_ids,
-                ).fetchall()
-                prompt_ids = [int(row["id"]) for row in prompt_rows]
-                if prompt_ids:
-                    prompt_ph = ",".join("?" * len(prompt_ids))
-                    self.conn.execute(
+            own = not self.conn.in_transaction
+            if own:
+                self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if session_ids:
+                    placeholders = ",".join("?" * len(session_ids))
+                    prompt_rows = self.conn.execute(
                         f"""
-                        DELETE FROM live_session_responses
-                        WHERE prompt_id IN ({prompt_ph})
+                        SELECT id FROM live_session_prompts
+                        WHERE live_session_id IN ({placeholders})
                         """,
-                        prompt_ids,
-                    )
-                self.conn.execute(
-                    f"""
-                    DELETE FROM live_session_prompts
-                    WHERE live_session_id IN ({placeholders})
-                    """,
-                    session_ids,
-                )
-                run_keys = self._run_keys_for_sessions_unlocked(session_ids)
-                self._delete_board_assignments_unlocked(session_ids, run_keys)
-                if purge_kept:
-                    # Quit drops notes and engagement. A reused session id
-                    # must not inherit them. This overrides keep-on-Quit.
-                    self._delete_observation_history_unlocked(
-                        int(class_id), session_ids, run_keys
-                    )
-                    self._delete_engagement_rows(
                         session_ids,
-                        run_keys,
-                        class_id=int(class_id),
-                        require_session=True,
-                    )
-                    self._delete_quit_owned_rows_unlocked(
-                        int(class_id), session_ids, run_keys
-                    )
-                else:
-                    # Next Start after End still keeps notes from that run.
-                    self._keep_observation_history_unlocked(session_ids)
-                obs_rows = self.conn.execute(
-                    f"""
-                    SELECT id FROM observations
-                    WHERE live_session_id IN ({placeholders})
-                    """,
-                    session_ids,
-                ).fetchall()
-                obs_ids = [int(row["id"]) for row in obs_rows]
-                if obs_ids:
-                    obs_ph = ",".join("?" * len(obs_ids))
+                    ).fetchall()
+                    prompt_ids = [int(row["id"]) for row in prompt_rows]
+                    if prompt_ids:
+                        prompt_ph = ",".join("?" * len(prompt_ids))
+                        self.conn.execute(
+                            f"""
+                            DELETE FROM live_session_responses
+                            WHERE prompt_id IN ({prompt_ph})
+                            """,
+                            prompt_ids,
+                        )
                     self.conn.execute(
                         f"""
-                        DELETE FROM observation_subjects
-                        WHERE observation_id IN ({obs_ph})
+                        DELETE FROM live_session_prompts
+                        WHERE live_session_id IN ({placeholders})
                         """,
-                        obs_ids,
+                        session_ids,
+                    )
+                    run_keys = self._run_keys_for_sessions_unlocked(session_ids)
+                    skip_keys = list(run_keys)
+                    id_marks = ",".join("?" * len(session_ids))
+                    for row in self.conn.execute(
+                        f"""
+                        SELECT id, class_id, run_key, started_at
+                        FROM live_class_sessions
+                        WHERE id IN ({id_marks})
+                        """,
+                        [int(sid) for sid in session_ids],
+                    ):
+                        fallback = self._session_run_key(dict(row))
+                        if fallback and fallback not in skip_keys:
+                            skip_keys.append(fallback)
+                    self._delete_question_skips_unlocked(int(class_id), skip_keys)
+                    self._delete_board_assignments_unlocked(session_ids, run_keys)
+                    if purge_kept:
+                        # Quit drops notes and engagement. A reused session id
+                        # must not inherit them. This overrides keep-on-Quit.
+                        self._delete_observation_history_unlocked(
+                            int(class_id), session_ids, run_keys
+                        )
+                        self._delete_engagement_rows(
+                            session_ids,
+                            run_keys,
+                            class_id=int(class_id),
+                            require_session=True,
+                        )
+                        self._delete_quit_owned_rows_unlocked(
+                            int(class_id), session_ids, run_keys
+                        )
+                    else:
+                        # Next Start after End still keeps notes from that run.
+                        self._keep_observation_history_unlocked(session_ids)
+                    obs_rows = self.conn.execute(
+                        f"""
+                        SELECT id FROM observations
+                        WHERE live_session_id IN ({placeholders})
+                        """,
+                        session_ids,
+                    ).fetchall()
+                    obs_ids = [int(row["id"]) for row in obs_rows]
+                    if obs_ids:
+                        obs_ph = ",".join("?" * len(obs_ids))
+                        self.conn.execute(
+                            f"""
+                            DELETE FROM observation_subjects
+                            WHERE observation_id IN ({obs_ph})
+                            """,
+                            obs_ids,
+                        )
+                        self.conn.execute(
+                            f"""
+                            DELETE FROM observation_processes
+                            WHERE observation_id IN ({obs_ph})
+                            """,
+                            obs_ids,
+                        )
+                    self.conn.execute(
+                        f"""
+                        DELETE FROM observations
+                        WHERE live_session_id IN ({placeholders})
+                        """,
+                        session_ids,
                     )
                     self.conn.execute(
                         f"""
-                        DELETE FROM observation_processes
-                        WHERE observation_id IN ({obs_ph})
+                        DELETE FROM live_session_attendees
+                        WHERE live_session_id IN ({placeholders})
                         """,
-                        obs_ids,
+                        session_ids,
+                    )
+                self._remember_seq_floors_unlocked(int(class_id))
+                if purge_kept and session_ids:
+                    # Names and student ids sit in Postgres presence. Delete
+                    # them before the session row so a failed delete can be
+                    # retried while the session is still the live run.
+                    self._delete_presence_sessions(session_ids)
+                if session_ids:
+                    # Quit deletes the session row. Flags must go with it so a
+                    # reused id cannot inherit another class's notes.
+                    try:
+                        from live_fix import delete_session_rows
+                    except ImportError:
+                        from lms.live_fix import delete_session_rows
+                    delete_session_rows(self, session_ids)
+                    # Only the ids passed in are deleted. Start does not call
+                    # this. Quit passes the active session of this class.
+                    self.conn.execute(
+                        f"DELETE FROM live_class_sessions WHERE class_id = ? "
+                        f"AND id IN ({','.join('?' * len(session_ids))})",
+                        (int(class_id), *session_ids),
                     )
                 self.conn.execute(
-                    f"""
-                    DELETE FROM observations
-                    WHERE live_session_id IN ({placeholders})
+                    """
+                    DELETE FROM live_class_feedback
+                    WHERE class_id = ? AND submitted_at IS NULL
                     """,
-                    session_ids,
+                    (int(class_id),),
                 )
-                self.conn.execute(
-                    f"""
-                    DELETE FROM live_session_attendees
-                    WHERE live_session_id IN ({placeholders})
-                    """,
-                    session_ids,
-                )
-            self._remember_seq_floors_unlocked(int(class_id))
-            if purge_kept and session_ids:
-                # Names and student ids sit in Postgres presence. Delete
-                # them before the session row so a failed delete can be
-                # retried while the session is still the live run.
-                self._delete_presence_sessions(session_ids)
-            if session_ids:
-                # Quit deletes the session row. Flags must go with it so a
-                # reused id cannot inherit another class's notes.
-                try:
-                    from live_fix import delete_session_rows
-                except ImportError:
-                    from lms.live_fix import delete_session_rows
-                delete_session_rows(self, session_ids)
-                # Only the ids passed in are deleted. Start does not call
-                # this. Quit passes the active session of this class.
-                self.conn.execute(
-                    f"DELETE FROM live_class_sessions WHERE class_id = ? "
-                    f"AND id IN ({','.join('?' * len(session_ids))})",
-                    (int(class_id), *session_ids),
-                )
-            self.conn.execute(
-                """
-                DELETE FROM live_class_feedback
-                WHERE class_id = ? AND submitted_at IS NULL
-                """,
-                (int(class_id),),
-            )
-            self.conn.commit()
+            except BaseException:
+                if own and self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+            if own:
+                self.conn.execute("COMMIT")
         return {
             "ok": True,
             "class_id": int(class_id),
@@ -53944,6 +54047,7 @@ class SchoolDB(LovesDB):
                     (int(class_id), mod, sl, flag, key),
                 )
                 purged = self._purge_instance_metrics_unlocked(int(class_id), key)
+                self._delete_question_skips_unlocked(int(class_id), [key])
                 session_ids = [int(sid) for sid in purged["session_ids"]]
             except BaseException:
                 if self.conn.in_transaction:
@@ -54065,6 +54169,9 @@ class SchoolDB(LovesDB):
                 "This class has real student or response data and cannot be deleted as a test run."
             )
         run_key = str(row["run_key"] or "").strip()
+        # A blank key is filled in later in this delete. Capture the
+        # session:id:started_at fallback first, which is what skip rows use.
+        skip_run_keys = [self._session_run_key(dict(row))]
         tracker_id = row["mgs_session_id"]
         tracker_ids = set()
         if tracker_id not in (None, ""):
@@ -54108,7 +54215,9 @@ class SchoolDB(LovesDB):
                 self.conn.execute("COMMIT")
             self.conn.execute("BEGIN IMMEDIATE")
             try:
-                self._delete_test_school_rows_unlocked(int(class_id), sid, run_key)
+                self._delete_test_school_rows_unlocked(
+                    int(class_id), sid, run_key, skip_run_keys
+                )
                 if owned_tracker or run_key:
                     self._delete_test_tracker_rows(run_key, owned_tracker)
                 self._assert_test_session_gone_unlocked(
@@ -54176,7 +54285,11 @@ class SchoolDB(LovesDB):
         return names
 
     def _delete_test_school_rows_unlocked(
-        self, class_id: int, session_id: int, run_key: str
+        self,
+        class_id: int,
+        session_id: int,
+        run_key: str,
+        skip_run_keys: list[str] | None = None,
     ) -> None:
         """Delete school rows for one test session. Caller holds the write txn.
 
@@ -54184,6 +54297,9 @@ class SchoolDB(LovesDB):
             class_id: Game-show ``classes.id`` that owns the test run.
             session_id: ``live_class_sessions.id``.
             run_key: That session's run key, possibly blank.
+            skip_run_keys: Run keys for this session's skip rows, captured
+                before a blank key is filled in. Includes
+                ``session:<id>:<started_at>`` when the stored key is blank.
         """
         from live_deck_test_storage import test_deck_storage_slot
 
@@ -54274,7 +54390,7 @@ class SchoolDB(LovesDB):
         pending = [
             table
             for table in self._sqlite_tables_with_column("live_session_id")
-            if table != "live_class_sessions"
+            if table not in {"live_class_sessions", "live_question_skips"}
         ]
         for _ in range(8):
             if not pending:
@@ -54332,6 +54448,10 @@ class SchoolDB(LovesDB):
                 """,
                 (key,),
             )
+        skip_keys = list(skip_run_keys or [])
+        if key and key not in skip_keys:
+            skip_keys.append(key)
+        self._delete_question_skips_unlocked(int(class_id), skip_keys)
         self.conn.execute(
             "DELETE FROM catchup_links WHERE live_session_id = ?",
             (sid,),
@@ -54413,6 +54533,8 @@ class SchoolDB(LovesDB):
         sid = int(session_id)
         leftover = 0
         for table in self._sqlite_tables_with_column("live_session_id"):
+            if table == "live_question_skips":
+                continue
             row = self.conn.execute(
                 f'SELECT COUNT(*) AS n FROM "{table}" WHERE live_session_id = ?',
                 (sid,),
@@ -54443,6 +54565,14 @@ class SchoolDB(LovesDB):
                     (key,),
                 ).fetchone()
                 leftover += int(row["n"] or 0)
+            skip_left = self.conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM live_question_skips
+                WHERE class_id = ? AND run_key = ?
+                """,
+                (int(class_id), key),
+            ).fetchone()
+            leftover += int(skip_left["n"] or 0)
             slides = self.conn.execute(
                 """
                 SELECT COUNT(*) AS n FROM lesson_slides_latest
