@@ -45,6 +45,7 @@ TEACHER_ONLY_FIELDS = (
     "win_bonus",
     "vote_source",
     "vote_option_sources",
+    "participation_grade",
 )
 
 # Display fields a student choice or option dict may keep. Anything else

@@ -35,7 +35,14 @@ TEACHER_VOTE_FIELDS = (
     "vote_source",
     "vote_option_sources",
     "votable",
+    "participation_grade",
 )
+VOTE_BONUS_SOURCE = "vote_bonus"
+WIN_BONUS_SOURCE = "win_bonus"
+VOTE_BONUS_KEY_SUFFIX = "~vote_bonus"
+WIN_BONUS_KEY_SUFFIX = "~win_bonus"
+PARTICIPATION_GRADE_KEY = "participation_grade"
+CHOICE_LETTERS = "ABCDEF"
 
 _DATA_URL = re.compile(
     r"^data:image/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=\s]+)$",
@@ -508,7 +515,7 @@ def add_vote_mc(
     bonuses: dict[str, float],
     source_live_item_id: int,
 ) -> dict[str, Any]:
-    """Insert an unpublished no-key MC onto the source question's page."""
+    """Insert an unpublished, ungraded no-key MC onto the source question's page."""
     coords = _placement_coords(school, int(class_id), source_item)
     module_key = coords["module"]
     slot_key = coords["slot"]
@@ -539,7 +546,7 @@ def add_vote_mc(
         "options_image_urls": list(image_urls),
         "show_live_results": True,
         "live_show_results": True,
-        "live_points": 1,
+        PARTICIPATION_GRADE_KEY: False,
         "vote_bonus": bonuses["vote_bonus"],
         "win_bonus": bonuses["win_bonus"],
         "vote_source": {
@@ -669,3 +676,366 @@ def build_vote_question(
     )
 
 
+
+
+def participation_item_key(item: dict[str, Any]) -> str:
+    """Return the ``item:<placement>`` key used for one live playlist row."""
+    placement = str(item.get("placement_key") or "").strip()
+    if not placement:
+        payload = _item_payload(item)
+        placement = str(payload.get("placement_key") or "").strip()
+    if not placement:
+        return ""
+    if placement.startswith("item:"):
+        return placement
+    return f"item:{placement}"
+
+
+def bonus_question_key(base_key: str, source: str) -> str:
+    """Return the participation key for one bonus kind on a vote question."""
+    token = str(base_key or "").strip()
+    if token and not token.startswith("item:"):
+        token = f"item:{token}"
+    suffix = (
+        VOTE_BONUS_KEY_SUFFIX if source == VOTE_BONUS_SOURCE else WIN_BONUS_KEY_SUFFIX
+    )
+    return f"{token}{suffix}" if token else ""
+
+
+def is_vote_mc(payload: Any) -> bool:
+    """True when this question is the generated vote multiple choice."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get(PARTICIPATION_GRADE_KEY) is False:
+        return True
+    return isinstance(payload.get("vote_source"), dict)
+
+
+def _choice_letter(response: Any) -> str:
+    """Return A-F from a stored multiple-choice response, else blank."""
+    if not isinstance(response, dict):
+        return ""
+    raw = response.get("choice", response.get("value"))
+    token = str(raw or "").strip().upper()
+    if not token:
+        return ""
+    letter = token[0]
+    return letter if letter in CHOICE_LETTERS else ""
+
+
+def _option_authors(sources: list[Any], letter: str) -> list[int]:
+    """Student ids who authored the original answer for one vote option."""
+    if letter not in CHOICE_LETTERS:
+        return []
+    index = CHOICE_LETTERS.index(letter)
+    if index >= len(sources):
+        return []
+    row = sources[index]
+    if not isinstance(row, dict):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for raw in row.get("student_ids") or []:
+        try:
+            sid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if sid <= 0 or sid in seen:
+            continue
+        seen.add(sid)
+        out.append(sid)
+    return out
+
+
+def _session_run_and_module(school: Any, session_id: int) -> tuple[int, str, str]:
+    """Class id, run key, and live module for one session."""
+    session = school.get_live_session(int(session_id))
+    if session is None:
+        raise KeyError(f"live session {session_id}")
+    class_id = int(session["class_id"])
+    run_key = str(session.get("run_key") or "").strip()
+    if not run_key:
+        run_key = f"session:{int(session_id)}:{session.get('started_at') or ''}"
+    teacher = {}
+    payload_fn = getattr(school, "live_session_teacher_state_payload", None)
+    if callable(payload_fn):
+        teacher = payload_fn(int(session_id)) or {}
+    module = str((teacher or {}).get("live_module") or "").strip().upper()
+    return class_id, run_key, module
+
+
+def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> None:
+    """Write voting and winning bonus rows for one closed vote MC.
+
+    Each bonus is its own ``participation_answers`` row on a key derived
+    from the vote question. Source-question rows are left alone. A second
+    close or a later End Class call does not stack points. Winning rows
+    follow the current top answers, including ties.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+        item: Lifecycle row, including ``item`` payload and ``prompt_id``.
+    """
+    payload = _item_payload(item)
+    if not is_vote_mc(payload):
+        return
+    prompt_id = item.get("prompt_id")
+    if prompt_id in (None, ""):
+        return
+    base_key = participation_item_key(item)
+    if not base_key:
+        return
+    bonuses = stored_bonuses(payload)
+    class_id, run_key, module = _session_run_and_module(school, int(session_id))
+    vote_key = bonus_question_key(base_key, VOTE_BONUS_SOURCE)
+    win_key = bonus_question_key(base_key, WIN_BONUS_SOURCE)
+    sources = list(payload.get("vote_option_sources") or [])
+    with school._lock:
+        rows = school.conn.execute(
+            """
+            SELECT student_id, response_json, updated_at
+            FROM live_session_responses
+            WHERE prompt_id = ? AND student_id IS NOT NULL
+            """,
+            (int(prompt_id),),
+        ).fetchall()
+        voters: list[tuple[int, str, str]] = []
+        tallies: dict[str, int] = {}
+        for row in rows:
+            try:
+                body = json.loads(row["response_json"] or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                body = {}
+            letter = _choice_letter(body if isinstance(body, dict) else {})
+            if not letter:
+                continue
+            try:
+                student_id = int(row["student_id"])
+            except (TypeError, ValueError):
+                continue
+            when = str(row["updated_at"] or "") or _stamp()
+            voters.append((student_id, letter, when))
+            tallies[letter] = tallies.get(letter, 0) + 1
+        winners: list[int] = []
+        if tallies:
+            top = max(tallies.values())
+            seen_winners: set[int] = set()
+            for letter, count in tallies.items():
+                if count != top:
+                    continue
+                for author in _option_authors(sources, letter):
+                    if author in seen_winners:
+                        continue
+                    seen_winners.add(author)
+                    winners.append(author)
+        own = not school.conn.in_transaction
+        if own:
+            school.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if bonuses["vote_bonus"] > 0:
+                for student_id, _letter, when in voters:
+                    school.conn.execute(
+                        """
+                        INSERT OR IGNORE INTO participation_answers (
+                            class_id, run_key, live_module, question_key,
+                            student_id, source, answer_json, answered_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            class_id,
+                            run_key,
+                            module,
+                            vote_key,
+                            student_id,
+                            VOTE_BONUS_SOURCE,
+                            json.dumps(
+                                {"points": bonuses["vote_bonus"], "kind": VOTE_BONUS_SOURCE}
+                            ),
+                            when,
+                        ),
+                    )
+            school.conn.execute(
+                """
+                DELETE FROM participation_answers
+                WHERE class_id = ? AND run_key = ? AND question_key = ?
+                  AND source = ?
+                """,
+                (class_id, run_key, win_key, WIN_BONUS_SOURCE),
+            )
+            if bonuses["win_bonus"] > 0:
+                when = _stamp()
+                payload_json = json.dumps(
+                    {"points": bonuses["win_bonus"], "kind": WIN_BONUS_SOURCE}
+                )
+                for student_id in winners:
+                    school.conn.execute(
+                        """
+                        INSERT OR IGNORE INTO participation_answers (
+                            class_id, run_key, live_module, question_key,
+                            student_id, source, answer_json, answered_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            class_id,
+                            run_key,
+                            module,
+                            win_key,
+                            student_id,
+                            WIN_BONUS_SOURCE,
+                            payload_json,
+                            when,
+                        ),
+                    )
+        except BaseException:
+            if own and school.conn.in_transaction:
+                school.conn.execute("ROLLBACK")
+            raise
+        if own:
+            school.conn.execute("COMMIT")
+
+
+def award_session_vote_bonuses(school: Any, session_id: int) -> None:
+    """Award bonuses for every vote MC in a session (idempotent)."""
+    items = school.list_live_session_items(int(session_id))
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        award_vote_bonuses(school, int(session_id), item)
+
+
+def vote_bonus_adjustment(
+    school: Any, class_id: int, live_module: str, student_id: int
+) -> float:
+    """Sum voting and winning bonus points for one student in one module.
+
+    These add to the participation numerator only. The vote itself is
+    ungraded and is not an offered question.
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        live_module: Module label.
+        student_id: Roster id.
+    """
+    from participation_exclusion import sql_exclude_non_counted_participation_run
+
+    mod = str(live_module or "").strip().upper()
+    if not mod:
+        return 0.0
+    real = sql_exclude_non_counted_participation_run("a.class_id", "a.run_key")
+    with school._lock:
+        row = school.conn.execute(
+            f"""
+            SELECT COALESCE(SUM(json_extract(a.answer_json, '$.points')), 0) AS n
+            FROM participation_answers a
+            WHERE a.class_id = ? AND a.live_module = ? AND a.student_id = ?
+              AND a.source IN (?, ?)
+              {real}
+            """,
+            (
+                int(class_id),
+                mod,
+                int(student_id),
+                VOTE_BONUS_SOURCE,
+                WIN_BONUS_SOURCE,
+            ),
+        ).fetchone()
+    try:
+        return float(row["n"] or 0) if row else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def bonus_question_keys_to_wipe(
+    school: Any,
+    class_id: int,
+    token: str,
+    placements: set[str],
+    refs: set[str],
+) -> set[str]:
+    """Bonus keys for a removed vote, or for votes built from a removed source.
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        token: Playlist item id or placement passed to wipe.
+        placements: Placement keys already tied to the removed item.
+        refs: Lifecycle ids and other refs collected for the removed item.
+    """
+    keys: set[str] = set()
+
+    def add_for(placement: str) -> None:
+        base = participation_item_key({"placement_key": placement})
+        if not base:
+            return
+        keys.add(bonus_question_key(base, VOTE_BONUS_SOURCE))
+        keys.add(bonus_question_key(base, WIN_BONUS_SOURCE))
+
+    add_for(str(token or ""))
+    for placement in placements:
+        add_for(placement)
+
+    needle_placements = {str(p).strip() for p in placements if str(p).strip()}
+    bare = str(token or "").strip()
+    if bare:
+        needle_placements.add(bare)
+
+    needle_refs = {str(r).strip() for r in refs if str(r).strip()}
+
+    def source_matches(payload: dict[str, Any]) -> bool:
+        src = payload.get("vote_source")
+        if not isinstance(src, dict):
+            return False
+        src_place = str(src.get("placement_key") or "").strip()
+        src_live = str(src.get("live_item_id") or "").strip()
+        if src_place and src_place in needle_placements:
+            return True
+        if src_live and src_live in needle_refs:
+            return True
+        return False
+
+    with school._lock:
+        live_rows = school.conn.execute(
+            """
+            SELECT i.placement_key, i.item_id, i.id, i.item_json, pr.payload
+            FROM live_session_items i
+            INNER JOIN live_class_sessions s ON s.id = i.live_session_id
+            LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
+            WHERE s.class_id = ?
+            """,
+            (int(class_id),),
+        ).fetchall()
+        place_rows = school.conn.execute(
+            """
+            SELECT placement_key, item_id, item_json
+            FROM class_live_playlist_placements
+            WHERE class_id = ?
+            """,
+            (int(class_id),),
+        ).fetchall()
+    for row in list(live_rows) + list(place_rows):
+        keys_avail = set(row.keys())
+        raw = row["item_json"] or ""
+        if "payload" in keys_avail and str(row["payload"] or "").strip() not in ("", "{}"):
+            raw = row["payload"]
+        try:
+            payload = json.loads(raw or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            continue
+        placement = str(row["placement_key"] or "")
+        item_id = str(row["item_id"] or "") if "item_id" in keys_avail else ""
+        row_id = str(row["id"] or "") if "id" in keys_avail else ""
+        if is_vote_mc(payload) and (
+            placement in needle_placements
+            or item_id == bare
+            or (row_id and row_id in needle_refs)
+            or source_matches(payload)
+        ):
+            add_for(placement)
+    keys.discard(VOTE_BONUS_KEY_SUFFIX)
+    keys.discard(WIN_BONUS_KEY_SUFFIX)
+    keys.discard("item:")
+    return keys

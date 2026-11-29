@@ -51,7 +51,7 @@ let initialWinBonus = 0.25;
 let questionHasAnswers = false;
 
 const VOTE_BONUS_COPY =
-  "Bonus points are added to participation. Voting earns the first value once. The student whose answer wins earns the second.";
+  "These add to participation. Every student who votes gets the voting bonus once. The student whose answer wins gets the winning bonus. If answers tie, each one counts as a win.";
 const COPY_NOTE =
   "Students have already answered. Saving this change makes a copy, and those answers stay on the original.";
 

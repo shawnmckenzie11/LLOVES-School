@@ -25270,6 +25270,12 @@ class SchoolDB(LovesDB):
                 )
             self.conn.commit()
         closed = self.get_live_session_item(session_id, int(item["id"]))
+        try:
+            from vote_build import award_vote_bonuses
+        except ImportError:
+            from lms.vote_build import award_vote_bonuses
+
+        award_vote_bonuses(self, int(session_id), closed)
         # MCK-171: no award here. Points land when the teacher reaches the
         # points step on the projector (set_rank_race_step), or at End.
         active_prompt = self.get_active_live_prompt(session_id)
@@ -31432,6 +31438,7 @@ class SchoolDB(LovesDB):
             cleaned.pop("win_bonus", None)
             cleaned.pop("vote_source", None)
             cleaned.pop("vote_option_sources", None)
+            cleaned.pop("participation_grade", None)
             cleaned.pop(RANK_DISPLAY_ORDER_FIELD, None)
             cleaned.pop(RANK_DISPLAY_PENDING_FIELD, None)
         viewing: int | None
@@ -44234,6 +44241,12 @@ class SchoolDB(LovesDB):
                 from lms.question_board import copy_group_participation
 
             copy_group_participation(self, sid)
+            try:
+                from vote_build import award_session_vote_bonuses
+            except ImportError:
+                from lms.vote_build import award_session_vote_bonuses
+
+            award_session_vote_bonuses(self, sid)
             self._upsert_participation_run_kind_unlocked(
                 class_id,
                 run_key,
@@ -44298,6 +44311,12 @@ class SchoolDB(LovesDB):
             from lms.question_board import copy_group_participation
 
         copy_group_participation(self, sid)
+        try:
+            from vote_build import award_session_vote_bonuses
+        except ImportError:
+            from lms.vote_build import award_session_vote_bonuses
+
+        award_session_vote_bonuses(self, sid)
         offered = self.conn.execute(
             "SELECT 1 FROM participation_items WHERE class_id = ? AND run_key = ? LIMIT 1",
             (class_id, run_key),
@@ -47544,6 +47563,13 @@ class SchoolDB(LovesDB):
                 pairs.add(f"{slot}\x1f{qkey}")
         return pairs
 
+    def _as_participation_count(self, value: float | int) -> float | int:
+        """Keep whole participation totals as ints so 3/3 stays 3/3."""
+        number = float(value or 0)
+        if abs(number - round(number)) < 1e-9:
+            return int(round(number))
+        return round(number, 2)
+
     def participation_student_module_answered(
         self, class_id: int, live_module: str, student_id: int
     ) -> int:
@@ -47558,10 +47584,16 @@ class SchoolDB(LovesDB):
             from lms.board_poll_score import module_adjustment
 
         mod = str(live_module or "").strip().upper()
+        try:
+            from vote_build import vote_bonus_adjustment
+        except ImportError:
+            from lms.vote_build import vote_bonus_adjustment
+
         pairs = self.participation_module_counted_pairs(class_id, mod)
         nudge = module_adjustment(self, int(class_id), mod, int(student_id))
+        bonus = vote_bonus_adjustment(self, int(class_id), mod, int(student_id))
         if not pairs:
-            return nudge
+            return self._as_participation_count(nudge + bonus)
         pair_expr = "UPPER(p.live_slot) || char(31) || p.question_key"
         real_run_clause = sql_exclude_non_counted_participation_run(
             "p.class_id", "p.run_key"
@@ -47598,7 +47630,8 @@ class SchoolDB(LovesDB):
         total += self._participation_cell_change_delta(
             int(class_id), mod, int(student_id), pairs, seen
         )
-        return total + nudge
+        total += bonus
+        return self._as_participation_count(total + nudge)
 
     def participation_module_change_delta(
         self, class_id: int, live_module: str, student_id: int
@@ -50202,6 +50235,10 @@ class SchoolDB(LovesDB):
             except (TypeError, ValueError):
                 item = {}
             item = item if isinstance(item, dict) else {}
+            if item.get("participation_grade") is False or isinstance(
+                item.get("vote_source"), dict
+            ):
+                continue
             board = uses_board(item)
             if r["source"] == "live" and not board:
                 continue
