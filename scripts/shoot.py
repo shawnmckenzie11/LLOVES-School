@@ -4509,6 +4509,113 @@ def shoot_mck548(base: str, state_path: Path, out_dir: Path, path: Path, widths:
     return written
 
 
+
+def shoot_mck554(base: str, state_path: Path, out_dir: Path, path: Path, widths: list[int]) -> list[Path]:
+    """Lesson Slides without Submissions, Explore SYW header, and the review board.
+
+    Reuses the MCK-548 demo run (fake names only). Student labels are
+    replaced with ``Student N`` before each shot.
+
+    Returns:
+        PNG paths.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    class_id, _run_key = prepare_mck548(path)
+    url = assert_loopback(f"{origin}/staff/class/{class_id}?tab=lesson-slides")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    mask = """() => {
+      window.__maskNames = window.__maskNames || new Map();
+      const names = window.__maskNames;
+      const masked = new Set(names.values());
+      const label = (text) => {
+        const key = String(text || '').trim();
+        if (!key || masked.has(key)) return key;
+        if (!names.has(key)) names.set(key, 'Student ' + (names.size + 1));
+        return names.get(key);
+      };
+      document.querySelectorAll('.ls-pin-name').forEach((td) => {
+        const first = td.firstChild;
+        if (first && first.nodeType === 3 && td.tagName === 'TD') first.textContent = label(first.textContent);
+      });
+      document.querySelectorAll('.ls-review-student span:first-child').forEach((n) => { n.textContent = label(n.textContent); });
+      document.querySelectorAll('.ls-review-who').forEach((n) => { n.textContent = label(n.textContent); });
+      document.querySelectorAll('.ls-join-code').forEach((n, i) => { n.textContent = 'FAKE-0' + (i + 1); });
+    }"""
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for width in widths:
+            context = browser.new_context(
+                storage_state=str(state_path),
+                viewport={"width": int(width), "height": 900},
+            )
+            page = context.new_page()
+            errors: list[str] = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.goto(url, wait_until="domcontentloaded")
+            rows = page.locator("#ls-run-table-body .ls-run-row")
+            rows.first.wait_for(state="visible", timeout=30000)
+            target = rows.filter(has_text="M1C3").first
+            if target.locator(".ls-submissions").count():
+                raise SystemExit("Submissions button is still on the Lesson Slides row")
+            target.locator(".ls-explore").wait_for(state="visible")
+            page.evaluate(
+                """() => {
+                  const btn = document.querySelector(
+                    '#ls-run-table-body .ls-run-row .ls-explore'
+                  );
+                  if (!btn) return;
+                  const wrap = btn.closest('.table-wrap, .lesson-slides-table-card');
+                  if (wrap) {
+                    const r = btn.getBoundingClientRect();
+                    const w = wrap.getBoundingClientRect();
+                    if (r.right > w.right || r.left < w.left) {
+                      wrap.scrollLeft += r.right - w.right + 12;
+                    }
+                  }
+                }"""
+            )
+            page.evaluate(mask)
+            dest = out_dir / f"mck554-lesson-slides-row-{width}.png"
+            # The full row is wider than a 390 viewport, so capture the
+            # actions cell there (Explore, no Submissions). Wider widths
+            # still get the whole row.
+            shot = (
+                target.locator("td.ls-actions-cell")
+                if int(width) < 700
+                else target
+            )
+            shot.screenshot(path=str(dest))
+            written.append(dest)
+
+            target.locator(".ls-explore").click()
+            dialog = page.locator("#ls-explore-dialog")
+            dialog.locator("table.ls-explore-table tbody tr").first.wait_for(state="visible", timeout=15000)
+            header = dialog.locator("button.ls-q-head-btn").first
+            header.wait_for(state="visible")
+            header.hover()
+            page.evaluate(mask)
+            dest = out_dir / f"mck554-explore-syw-header-{width}.png"
+            dialog.screenshot(path=str(dest))
+            written.append(dest)
+
+            header.click()
+            panel = page.locator("#ls-review-dialog")
+            panel.locator("canvas.ls-review-board").wait_for(state="visible", timeout=15000)
+            panel.locator(".ls-review-back").wait_for(state="visible")
+            page.evaluate(mask)
+            dest = out_dir / f"mck554-review-board-{width}.png"
+            panel.screenshot(path=str(dest))
+            written.append(dest)
+            if errors:
+                raise SystemExit(f"Page errors: {errors}")
+            context.close()
+        browser.close()
+    return written
+
+
 def prepare_mck290(path: Path) -> int:
     """Show one ended template class and one deletable test entry.
 
@@ -7577,6 +7684,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck529",
             "mck547",
             "mck548",
+            "mck554",
             "mck551",
         ),
         default="",
@@ -7675,6 +7783,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.scenario == "mck548":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck548(args.base, state, out, path, widths))
+        if args.scenario == "mck554":
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck554(args.base, state, out, path, widths))
         if args.scenario == "mck289":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck289(args.base, state, out, path, widths))

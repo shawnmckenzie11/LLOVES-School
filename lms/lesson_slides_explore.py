@@ -211,6 +211,19 @@ def run_questions(school: Any, class_id: int, run_key: str) -> list[dict[str, An
     return out
 
 
+def _board_pointer(body: dict[str, Any]) -> dict[str, Any]:
+    """Return ``body`` when it names a stored board copy, else ``{}``.
+
+    Args:
+        body: Participation or snapshot answer JSON.
+    """
+    if not isinstance(body, dict):
+        return {}
+    if body.get("copy_run_key") and (body.get("copy_board_key") or body.get("board_key")):
+        return body
+    return {}
+
+
 def _answers_by_cell(
     school: Any, class_id: int, run_key: str
 ) -> dict[tuple[int, str], dict[str, Any]]:
@@ -246,8 +259,13 @@ def _answers_by_cell(
         if cell in out:
             continue
         body = _loads(row["answer_json"])
-        pointer = body if ("copy_board_key" in body or "copy_run_key" in body) else {}
-        answer = snapshot.get(cell) or {
+        snap = snapshot.get(cell) or {}
+        # End used to store participation_answers as {}. The board pointer
+        # still lives on the End snapshot (and on later End rows once the
+        # capture writes response_json). Prefer the participation row, then
+        # the snapshot, so already-ended runs show their boards.
+        pointer = _board_pointer(body) or _board_pointer(snap)
+        answer = snap or {
             k: v for k, v in body.items() if k not in {"copy_board_key", "copy_run_key", "board_key"}
         }
         out[cell] = {"source": str(row["source"] or ""), "answer": answer, "pointer": pointer}

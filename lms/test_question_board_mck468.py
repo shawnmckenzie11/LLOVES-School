@@ -372,16 +372,16 @@ class QuestionBoardFollowupTests(unittest.TestCase):
         self.assertIn("dataset.questionSkip", board)
         self.assertIn("Skip for this question", board)
         self.assertIn("mountTeacherGrid", board)
-        self.assertIn("ls-submissions", slides)
+        self.assertNotIn("ls-submissions", slides)
+        self.assertNotIn("openSubmissionDialog", slides)
 
-    def test_submissions_button_opens_the_shared_panel(self) -> None:
-        """MCK-549: Submissions opens the shared panel on a board and posts feedback.
+    def test_explore_syw_column_opens_the_shared_panel(self) -> None:
+        """MCK-554: Explore SYW header and cell open the shared panel.
 
-        Runs ``openSubmissions`` in node with a small fake DOM: it reads the
-        Explore payload, opens ``#ls-review-dialog`` on the first student with
-        a board, shows only Show Your Work chips, and Send feedback POSTs to
-        the board route that ``save_lesson_board_feedback`` serves. The
-        dashboard's Submissions button handler must call that opener.
+        Runs ``openExplore`` in node with a small fake DOM: the SYW header
+        tooltip is exact, a header click starts at the first student, a cell
+        click opens that student, and Back to Explore returns to the grid.
+        Lesson Slides no longer wires a Submissions button.
         """
         import shutil
         import subprocess
@@ -392,7 +392,7 @@ class QuestionBoardFollowupTests(unittest.TestCase):
         result = subprocess.run(
             [
                 node,
-                str(LMS_DIR / "fixtures" / "submissions_panel_check.mjs"),
+                str(LMS_DIR / "fixtures" / "explore_syw_panel_check.mjs"),
                 str(LMS_DIR / "fixtures" / "fake_dom.mjs"),
                 str(LMS_DIR / "static" / "staff_lesson_explore.js"),
                 str(LMS_DIR / "static" / "staff_lesson_slides.js"),
