@@ -8,6 +8,8 @@ no migration.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -136,5 +138,127 @@ class RemovingPointsKeepsScoringTests(unittest.TestCase):
         )
 
 
+class FailedSaveCopyTests(unittest.TestCase):
+    """A failed save shows Wonder's copy only for an exact allowed server string."""
+
+    ERRORS_JS = LMS_DIR / "static" / "question_editor_errors.js"
+    EDITOR_JS = LMS_DIR / "static" / "question_editor.js"
+
+    def _eval(self, expr: str) -> str:
+        """Run one mapper call in Node and return stdout."""
+        script = f"""
+import {{ messageForFailedSave, messageForFailedRemove, SAVE_ERROR_COPY, SAVE_FALLBACK, REMOVE_FALLBACK }} from {self.ERRORS_JS.resolve().as_uri()!r};
+const out = {expr};
+process.stdout.write(typeof out === "string" ? out : JSON.stringify(out));
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout
+
+    def test_editor_uses_the_mapper(self) -> None:
+        """The save catch maps the error; the remove catch never shows the server string."""
+        editor = self.EDITOR_JS.read_text(encoding="utf-8")
+        self.assertIn('from "/static/question_editor_errors.js"', editor)
+        self.assertIn("err.textContent = messageForFailedSave(error);", editor)
+        self.assertIn("err.textContent = messageForFailedRemove(error);", editor)
+        self.assertNotIn(
+            "err.textContent = (error instanceof Error && error.message) || MSG.save;",
+            editor,
+        )
+        start = editor.index('$("live-add-q-remove")')
+        remove = editor[start : editor.index("document.addEventListener", start)]
+        self.assertNotIn("error.message", remove)
+        self.assertNotIn("String(error)", remove)
+
+    def test_each_allowed_string_maps_to_wonder_copy(self) -> None:
+        """Every approved server string maps to the exact Wonder line."""
+        expected = {
+            "question text required": "Add the question text.",
+            "stem_text required": "Add the question text.",
+            "multiple choice needs four options": "Fill in all four choices.",
+            "at least two options required": "Fill in all four choices.",
+            "mark the correct option": "Pick the correct answer.",
+            "correct answer required": "Add the correct answer.",
+            "correct_answer required": "Add the correct answer.",
+            "correct answer must be a number": "Enter a number.",
+            "tolerance must be a number": "Margin must be 0 or more.",
+            "tolerance cannot be negative": "Margin must be 0 or more.",
+            "rank needs 3 to 6 options": "Use 3 to 6 options.",
+            "options must be unique": "Each option needs to be different.",
+            "answer order must list every option once": "Finish the answer order.",
+            "image required": "Add an image.",
+            "image is too large (4 MB max)": "That image is too big. Use one under 4 MB.",
+            "image must be png, jpg, gif, or webp": "Use a PNG, JPG, GIF or WebP image.",
+        }
+        raw = self._eval("SAVE_ERROR_COPY")
+        self.assertEqual(json.loads(raw), expected)
+        for server, copy in expected.items():
+            self.assertEqual(self._eval(f"messageForFailedSave({server!r})"), copy)
+            self.assertEqual(
+                self._eval(f"messageForFailedSave(new Error({server!r}))"), copy
+            )
+
+    def test_html_and_http_500_fall_back(self) -> None:
+        """HTML bodies, HTTP 500, network errors, auth and near-misses use the save fallback."""
+        fallback = "Couldn't save. Try again."
+        self.assertEqual(self._eval("SAVE_FALLBACK"), fallback)
+        for raw in (
+            "HTTP 500",
+            "HTTP 413",
+            "<!doctype html>\n<html lang=en>\n<title>500 Internal Server Error</title>\n<h1>Internal Server Error</h1>\n<p>The server encountered an internal error and was unable to complete your request. Either the server is overloaded or there is an error in the application.</p>",
+            "Failed to fetch",
+            "NetworkError when attempting to fetch resource.",
+            "Load failed",
+            "Forbidden",
+            "Authentication required.",
+            "Ask Admin to grant access.",
+            "No course library yet.",
+            "No module pack",
+            "Could not import module content: disk full",
+            "Question not found",
+            "Bank not found",
+            "Question is not in a bank.",
+            "Save to bank is not available.",
+            "Add question is not available.",
+            "Class is not loaded.",
+            "tolerance_kind must be absolute or percent",
+            "question text required.",
+            "Question text required",
+            " question text required",
+            "live_points must be a number",
+            "",
+        ):
+            self.assertEqual(self._eval(f"messageForFailedSave({raw!r})"), fallback, raw)
+            self.assertEqual(
+                self._eval(f"messageForFailedSave(new Error({raw!r}))"), fallback, raw
+            )
+        self.assertEqual(self._eval("messageForFailedSave(undefined)"), fallback)
+        self.assertEqual(self._eval("messageForFailedSave(500)"), fallback)
+
+    def test_remove_always_falls_back(self) -> None:
+        """A failed remove never shows the server string."""
+        fallback = "Couldn't remove. Try again."
+        self.assertEqual(self._eval("REMOVE_FALLBACK"), fallback)
+        for raw in (
+            "Question not found",
+            "Forbidden",
+            "HTTP 500",
+            "<!doctype html><title>500 Internal Server Error</title>",
+            "Failed to fetch",
+            "question text required",
+        ):
+            self.assertEqual(self._eval(f"messageForFailedRemove({raw!r})"), fallback, raw)
+            self.assertEqual(
+                self._eval(f"messageForFailedRemove(new Error({raw!r}))"), fallback, raw
+            )
+        self.assertEqual(self._eval("messageForFailedRemove(undefined)"), fallback)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+

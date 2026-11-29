@@ -5,6 +5,7 @@
  * Save to bank and either POST a new bank row or PATCH with from_editor.
  */
 import { api, escapeHtml, renderLiveQuestionMath } from "/static/common.js";
+import { messageForFailedSave, messageForFailedRemove } from "/static/question_editor_errors.js";
 
 const EQ_RENDER_ERROR = "Couldn't render this equation — check the TeX.";
 
@@ -994,7 +995,7 @@ function bindEditor() {
     } catch (error) {
       if (err instanceof HTMLElement) {
         err.hidden = false;
-        err.textContent = (error instanceof Error && error.message) || MSG.save;
+        err.textContent = messageForFailedSave(error);
       }
     } finally {
       if (btn instanceof HTMLButtonElement) btn.disabled = false;
@@ -1016,7 +1017,7 @@ function bindEditor() {
       const err = $("live-add-q-error");
       if (err instanceof HTMLElement) {
         err.hidden = false;
-        err.textContent = error instanceof Error ? error.message : String(error);
+        err.textContent = messageForFailedRemove(error);
       }
       if (dialog instanceof HTMLDialogElement && !dialog.open) dialog.showModal();
     });
