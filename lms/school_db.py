@@ -44187,7 +44187,7 @@ class SchoolDB(LovesDB):
                     answer_json, answered_at
                 )
                 SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
-                       '{}', r.updated_at
+                       COALESCE(NULLIF(TRIM(r.response_json), ''), '{}'), r.updated_at
                 FROM live_session_responses r
                 INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
                 WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
@@ -44237,7 +44237,7 @@ class SchoolDB(LovesDB):
                 answer_json, answered_at
             )
             SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
-                   '{}', r.updated_at
+                   COALESCE(NULLIF(TRIM(r.response_json), ''), '{}'), r.updated_at
             FROM live_session_responses r
             INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
             WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
