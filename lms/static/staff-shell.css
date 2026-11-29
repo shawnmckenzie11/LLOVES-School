@@ -6745,21 +6745,9 @@ body.staff-shell .live-add-question-card > .live-relocate-head {
   background: #eef2f7;
 }
 @media (min-width: 721px) {
+  /* MCK-550: one column, 720px, for every type. */
   body.staff-shell .live-add-question-card.live-relocate-dialog-card {
-    width: min(52rem, calc(100vw - 2rem));
-  }
-  body.staff-shell .live-add-q-body {
-    display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-    column-gap: 0.9rem;
-    row-gap: 0.45rem;
-    align-content: start;
-  }
-  body.staff-shell .live-add-q-main {
-    grid-column: 1;
-  }
-  body.staff-shell .live-add-q-side {
-    grid-column: 2;
+    width: min(45rem, calc(100vw - 2rem));
   }
 }
 body.staff-shell .live-relocate-head {
@@ -9857,22 +9845,145 @@ body.staff-shell #live-add-question-note[hidden],
 body.staff-shell .qbank-bulk[hidden] {
   display: none !important;
 }
-body.staff-shell .live-add-q-defaults {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem 0.7rem;
-  align-items: center;
+/* MCK-550: type pill, type menu, MC rows, collapsed equation. */
+body.staff-shell .live-add-q-type-pill {
+  margin-right: auto;
+  padding: 0.15rem 0.6rem;
+  border: 0;
+  border-radius: 999px;
+  background: #d9efe9;
+  color: #0b5f55;
   font-size: 0.78rem;
-  font-weight: 650;
+  font-weight: 700;
+  cursor: pointer;
 }
-body.staff-shell .live-add-q-defaults label {
-  display: inline-flex;
-  gap: 0.25rem;
+body.staff-shell .live-add-q-type-pill:disabled {
+  cursor: default;
+}
+body.staff-shell .live-add-q-type-pill [hidden] {
+  display: none;
+}
+body.staff-shell .live-add-type-menu {
+  inset: auto;
+  margin: 0;
+  width: 18.25rem;
+  padding: 0.4rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #fff;
+  color: #12202e;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+}
+body.staff-shell .live-add-type-menu-title {
+  margin: 0.2rem 0.5rem 0.35rem;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #64748b;
+}
+body.staff-shell .live-add-type-menu button {
+  display: flex;
   align-items: center;
-  font-weight: 650;
+  gap: 0.6rem;
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
-body.staff-shell .live-add-q-points-label input {
-  width: 3.2rem;
+body.staff-shell .live-add-type-menu button:hover,
+body.staff-shell .live-add-type-menu button:focus-visible {
+  background: #e6f4f1;
+  outline: none;
+}
+body.staff-shell .live-add-type-menu button span:last-child {
+  display: flex;
+  flex-direction: column;
+}
+body.staff-shell .live-add-type-menu small {
+  font-size: 0.72rem;
+  color: #64748b;
+}
+body.staff-shell .live-add-type-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 1.7rem;
+  height: 1.7rem;
+  border-radius: 6px;
+  background: #d9efe9;
+  color: #0b5f55;
+  font-weight: 700;
+}
+body.staff-shell .live-add-q-letter {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 6px;
+  background: #e2e8f0;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+body.staff-shell .live-add-q-key {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 6.4rem;
+  font-size: 0.72rem;
+  color: #64748b;
+  cursor: pointer;
+}
+body.staff-shell .live-add-q-key:has(input:checked) {
+  color: #0b5f55;
+  font-weight: 700;
+}
+body.staff-shell .live-add-q-key-on,
+body.staff-shell .live-add-q-key:has(input:checked) .live-add-q-key-off {
+  display: none;
+}
+body.staff-shell .live-add-q-key:has(input:checked) .live-add-q-key-on {
+  display: inline;
+}
+body.staff-shell .live-add-q-option:has(input[type="radio"]:checked) input[type="text"] {
+  border-color: #0b5f55;
+  background: #f0faf8;
+}
+body.staff-shell .live-add-q-equation-block summary {
+  cursor: pointer;
+  color: #0b5f55;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+/* The global label rule is display: block, which beats the hidden attribute. */
+body.staff-shell .live-add-question-card [hidden] {
+  display: none !important;
+}
+body.staff-shell .live-add-question-card input[type="checkbox"],
+body.staff-shell .live-add-question-card input[type="radio"] {
+  width: auto;
+  padding: 0;
+  margin: 0;
+}
+body.staff-shell .live-add-q-image-bg {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+}
+body.staff-shell .live-add-q-key {
+  white-space: nowrap;
+  margin: 0;
+}
+body.staff-shell .live-add-q-field-error {
+  margin: 0.2rem 0 0;
 }
 body.staff-shell .live-add-q-footer-row {
   display: flex;

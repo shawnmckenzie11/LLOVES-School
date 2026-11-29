@@ -33,7 +33,7 @@ import {
   tallyFromChoiceLabels,
   tallyHasResponses,
 } from "/static/mc_results_graph.js";
-import { configureQuestionEditor, openQuestionEditor } from "/static/question_editor.js";
+import { configureQuestionEditor, openQuestionEditor, showTypeMenu } from "/static/question_editor.js";
 import { bankLiveStart } from "/static/live_start.js";
 import { withoutRemovedCards } from "/static/deck_card_merge.js";
 import {
@@ -15766,7 +15766,7 @@ $("ap-media-caption")?.addEventListener("blur", () => {
 
 /**
  * Open Add New through the shared question editor.
- * Live defaults stay off the POST until the teacher changes them.
+ * The type menu comes first. A new question is written with 1 point and results shown.
  * Save to bank writes the course library, including when no pack is attached.
  */
 configureQuestionEditor({
@@ -15794,11 +15794,17 @@ configureQuestionEditor({
   },
 });
 
-$("live-add-question-btn")?.addEventListener("click", () => {
-  const currentModule = String(teacherState.live_module || "").trim().toUpperCase();
-  openQuestionEditor({
-    mode: "add",
-    scope: /^M[0-8]$/.test(currentModule) ? currentModule : "M1",
-    scopeKnown: /^M[0-8]$/.test(currentModule),
+$("live-add-question-btn")?.addEventListener("click", (event) => {
+  const anchor = event.currentTarget;
+  if (!(anchor instanceof HTMLElement)) return;
+  showTypeMenu(anchor, (type) => {
+    const currentModule = String(teacherState.live_module || "").trim().toUpperCase();
+    openQuestionEditor({
+      mode: "add",
+      type,
+      scope: /^M[0-8]$/.test(currentModule) ? currentModule : "M1",
+      scopeKnown: /^M[0-8]$/.test(currentModule),
+      pageNumber: currentLivePageNumber(),
+    });
   });
 });
