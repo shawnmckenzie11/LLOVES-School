@@ -7354,6 +7354,171 @@ def shoot_mck551(
     return written
 
 
+def shoot_mck551_qa(
+    base: str,
+    state_path: Path,
+    out_dir: Path,
+    db: Path,
+    widths: list[int] | None = None,
+) -> list[Path]:
+    """MCK-551 QA: type menu, locked type pill, and a votable edit form.
+
+    Seeds one votable poll into the question bank, then captures the Add New
+    type menu and the edit dialog. The type pill is locked in edit, so its
+    cursor must not be a pointer. Join codes and roster names are hidden.
+
+    Args:
+        base: Loopback LMS origin.
+        state_path: Staff Playwright storageState.
+        out_dir: Directory for PNG files.
+        db: LMS sqlite path, used to find the seeded class.
+        widths: Viewport widths. Defaults to 390 and 1280.
+
+    Returns:
+        PNG paths written.
+    """
+    from playwright.sync_api import sync_playwright
+
+    class_id = shawn_class_id(db)
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shot_widths = [int(width) for width in (widths or [390, 1280])]
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        context = browser.new_context(
+            storage_state=str(state_path),
+            viewport={"width": shot_widths[-1], "height": 900},
+        )
+        page = context.new_page()
+        created = page.request.post(
+            f"{origin}/api/staff/class/{class_id}/live-lessons/M1/C2/add-question",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            data=json.dumps(
+                {
+                    "type": "poll",
+                    "text": "Vote mark stays on",
+                    "options": ["Line", "Curve"],
+                    "answer_with": "text",
+                    "votable": True,
+                    "save_to_bank": True,
+                    "bank_scope": "M1",
+                }
+            ),
+        )
+        if created.status >= 400:
+            raise SystemExit(f"could not seed a votable bank row: {created.status} {created.text()[:400]}")
+        banks = f"{origin}/staff/class/{class_id}?tab=question-banks"
+        for width in shot_widths:
+            page.set_viewport_size({"width": int(width), "height": 900})
+            page.goto(banks, wait_until="domcontentloaded", timeout=60000)
+            page.locator("#qbank-module").select_option("M1")
+            page.locator("#catalog-list", has_text="Vote mark stays on").wait_for(timeout=20000)
+            _mck281_blank_identity(page)
+            page.locator("#qbank-add").click()
+            menu = page.locator("#live-add-type-menu")
+            menu.wait_for(state="visible", timeout=8000)
+            add_box = page.locator("#qbank-add").bounding_box()
+            menu_box = menu.bounding_box()
+            if not add_box or not menu_box:
+                raise SystemExit("type menu or Add New has no box")
+            if menu_box["y"] + 2 < add_box["y"] + add_box["height"]:
+                raise SystemExit("type menu is not anchored under Add New")
+            menu_text = menu.inner_text()
+            if "@" in menu_text or "Maple" in menu_text:
+                raise SystemExit("type menu includes a name or email")
+            clip_x = max(0, min(add_box["x"], menu_box["x"]) - 16)
+            clip_y = max(0, add_box["y"] - 16)
+            clip_r = max(add_box["x"] + add_box["width"], menu_box["x"] + menu_box["width"]) + 16
+            clip_b = menu_box["y"] + menu_box["height"] + 16
+            menu_shot = out_dir / f"mck551-type-menu-{int(width)}.png"
+            page.screenshot(
+                path=str(menu_shot),
+                clip={
+                    "x": clip_x,
+                    "y": clip_y,
+                    "width": min(clip_r - clip_x, int(width) - clip_x),
+                    "height": min(clip_b - clip_y, 900 - clip_y),
+                },
+            )
+            written.append(menu_shot)
+            page.evaluate(
+                """() => {
+                  const menu = document.getElementById("live-add-type-menu");
+                  if (menu && menu.matches(":popover-open") && typeof menu.hidePopover === "function") {
+                    menu.hidePopover();
+                  }
+                }"""
+            )
+            menu.wait_for(state="hidden", timeout=5000)
+            opened = page.evaluate(
+                """() => {
+                  const row = [...document.querySelectorAll("#catalog-list tr")].find((tr) =>
+                    (tr.textContent || "").includes("Vote mark stays on")
+                  );
+                  const more = row ? row.querySelector("[data-qbank-more]") : null;
+                  if (!(more instanceof HTMLElement)) {
+                    return {ok: false, reason: "no more button", rows: document.querySelectorAll("#catalog-list tr").length};
+                  }
+                  more.click();
+                  const menu = document.getElementById("qbank-row-menu");
+                  return {
+                    ok: Boolean(menu && !menu.hidden),
+                    hidden: menu ? menu.hidden : null,
+                    key: menu ? menu.dataset.key || "" : "",
+                    top: menu ? menu.style.top : "",
+                    left: menu ? menu.style.left : "",
+                  };
+                }"""
+            )
+            if not opened.get("ok"):
+                raise SystemExit(f"row menu did not open: {opened}")
+            page.evaluate(
+                """() => {
+                  const edit = document.querySelector("[data-qbank-menu='edit']");
+                  if (edit instanceof HTMLElement) edit.click();
+                }"""
+            )
+            dialog = page.locator("#live-add-question-dialog")
+            dialog.wait_for(state="visible", timeout=10000)
+            page.locator("#live-add-q-votable").wait_for(state="visible", timeout=5000)
+            label = page.locator("#live-add-q-votable-btn").inner_text().strip()
+            if label != "Votable ✓":
+                raise SystemExit(f"edit opened votable as {label!r}")
+            pill = page.locator("#live-add-q-type-pill")
+            if not pill.is_disabled():
+                raise SystemExit("edit type pill is not locked")
+            cursor = pill.evaluate("el => getComputedStyle(el).cursor")
+            if cursor == "pointer":
+                raise SystemExit("locked type pill still uses cursor pointer")
+            dialog_text = dialog.inner_text()
+            if "@" in dialog_text or "Maple" in dialog_text:
+                raise SystemExit("edit form includes a name or email")
+            pill_box = pill.bounding_box()
+            if not pill_box:
+                raise SystemExit("locked pill has no box")
+            pill_shot = out_dir / f"mck551-locked-pill-{int(width)}.png"
+            page.screenshot(
+                path=str(pill_shot),
+                clip={
+                    "x": max(0, pill_box["x"] - 12),
+                    "y": max(0, pill_box["y"] - 12),
+                    "width": min(pill_box["width"] + 24, int(width)),
+                    "height": pill_box["height"] + 24,
+                },
+            )
+            written.append(pill_shot)
+            form_shot = out_dir / f"mck551-edit-votable-{int(width)}.png"
+            dialog.screenshot(path=str(form_shot))
+            written.append(form_shot)
+            page.locator("[data-live-add-question-close]").first.click()
+            dialog.wait_for(state="hidden", timeout=10000)
+        context.close()
+        browser.close()
+    return written
+
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry: seed, log in once, then shoot URLs or the catch-up scenario."""
     parser = argparse.ArgumentParser(description="Headless local LMS screenshots.")
@@ -7535,7 +7700,7 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck529(args.base, out, path))
         if args.scenario == "mck551":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
-            written.extend(shoot_mck551(args.base, state, out, path, widths))
+            written.extend(shoot_mck551_qa(args.base, state, out, path, widths))
         if args.scenario == "mck497":
             written.extend(shoot_mck497(out))
         if args.scenario == "mck494":

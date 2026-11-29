@@ -41,6 +41,8 @@ let rankKeyRows = [];
 let initialAnswerWith = "text";
 /** MCK-551: Poll and Show Your Work can be marked for a later vote. */
 let votableOn = false;
+/** Loaded votable value. An edit omits the key until the teacher changes it. */
+let initialVotable = false;
 
 /** Points every new question is written with (the Points field is gone). */
 const NEW_QUESTION_POINTS = 1;
@@ -493,6 +495,7 @@ function fillQuestion(question) {
     typeValue = storedWith === "board" || storedWith === "both" ? SHOW_YOUR_WORK_PICKER : "poll";
   }
   votableOn = Boolean(question.votable || payload.votable);
+  initialVotable = votableOn;
   const typeField = $("live-add-q-type");
   if (typeField instanceof HTMLInputElement) typeField.value = typeValue;
   const text = $("live-add-q-text");
@@ -599,6 +602,7 @@ function fillBlank(scope, type = "mc") {
   keptImageUrl = "";
   initialAnswerWith = "text";
   votableOn = false;
+  initialVotable = false;
   const form = $("live-add-question-form");
   if (form instanceof HTMLFormElement) form.reset();
   rankKeyRows = [];
@@ -792,7 +796,9 @@ async function collectBody() {
     } else {
       body.answer_with = "text";
     }
-    body.votable = votableOn;
+    if (mode !== "edit" || votableOn !== initialVotable) {
+      body.votable = votableOn;
+    }
   }
   if (mode === "add") {
     body.live_points = NEW_QUESTION_POINTS;

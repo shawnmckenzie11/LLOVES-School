@@ -415,6 +415,52 @@ class VotableFlagTests(unittest.TestCase):
             walk(meta.get(key) or [])
         self.assertTrue(seen, "student state did not include the votable question")
 
+    def test_edit_save_keeps_votable_when_untouched(self) -> None:
+        """Saving an open votable bank row without touching the control keeps 1.
+
+        The Question banks list must hand the saved flag to Edit. A save that
+        does not mention votable must leave the column and the payload at 1.
+        """
+        placed = self._add(
+            {
+                "type": "poll",
+                "text": "Keep the vote mark",
+                "options": ["A", "B"],
+                "answer_with": "text",
+                "votable": True,
+                "save_to_bank": True,
+                "bank_scope": "M1",
+            }
+        )
+        qid = int(placed["source_question_id"])
+        search = self.client.get(
+            f"/api/staff/class/{self.class_id}/module-banks/M1/mc-search"
+            "?staff_types=1"
+        )
+        self.assertEqual(search.status_code, 200, search.get_data(as_text=True))
+        match = [
+            row
+            for row in (search.get_json() or {}).get("items") or []
+            if int(row.get("question_id") or row.get("id") or 0) == qid
+        ]
+        self.assertEqual(len(match), 1)
+        self.assertTrue(match[0].get("votable"))
+        bank_id = int(self._question_row(qid)["bank_id"])
+        rv = self.client.patch(
+            f"/api/staff/class/{self.class_id}/question-bank/{bank_id}/questions/{qid}",
+            json={
+                "from_editor": True,
+                "type": "poll",
+                "text": "Keep the vote mark",
+                "options": ["A", "B"],
+                "answer_with": "text",
+            },
+        )
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True))
+        saved = self._question_row(qid)
+        self.assertEqual(int(saved["votable"]), 1)
+        self.assertTrue(json.loads(saved["payload_json"]).get("votable"))
+
     def test_editor_copy_names_the_control(self) -> None:
         """The add form uses the approved labels and hides the control by default."""
         html = (LMS_DIR / "templates" / "partials" / "question_editor.html").read_text(

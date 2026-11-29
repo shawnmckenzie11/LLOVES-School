@@ -13678,6 +13678,27 @@ class SchoolDB(LovesDB):
         tagged = str(item.get("kind") or "").strip().lower()
         return bank_kind_visible(tagged, kind)
 
+    @staticmethod
+    def _staff_row_votable(row: Any, payload: dict[str, Any]) -> bool:
+        """True when the bank row or its payload is marked votable.
+
+        The column is the stored flag. Payload is the copy the editor also
+        reads. Either one being on is enough for Edit to open the control on.
+
+        Args:
+            row: Question sqlite row. ``votable`` may be absent on an old select.
+            payload: Parsed ``payload_json``.
+        """
+        if isinstance(payload, dict) and payload.get("votable"):
+            return True
+        try:
+            keys = row.keys() if hasattr(row, "keys") else ()
+            if "votable" in keys and row["votable"] not in (None, ""):
+                return bool(int(row["votable"]))
+        except (KeyError, TypeError, ValueError):
+            return False
+        return False
+
     def _normalize_staff_extra_row(
         self, row: Any, payload: dict[str, Any]
     ) -> dict[str, Any] | None:
@@ -13741,6 +13762,7 @@ class SchoolDB(LovesDB):
             "image_url": str(payload.get("image_url") or ""),
             "answer_with": str(payload.get("answer_with") or "text"),
             "image_as_board_background": payload.get("image_as_board_background", True),
+            "votable": self._staff_row_votable(row, payload),
         }
         item["question_type"] = bank_question_type(
             item, item_type=item_type, payload=payload
@@ -14071,7 +14093,7 @@ class SchoolDB(LovesDB):
         sql = f"""
             SELECT q.id, q.bank_id, q.item_type, q.title, q.payload_json,
                    q.live_response_mode, q.live_show_results, q.live_points,
-                   q.bank_scope,
+                   q.bank_scope, q.votable,
                    b.title AS bank_title, b.import_key AS bank_import_key,
                    o.stem_text, o.options_json, o.correct_answer, o.points
             FROM questions q
