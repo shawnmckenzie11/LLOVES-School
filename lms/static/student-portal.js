@@ -7048,6 +7048,7 @@ function applyResultsView(event) {
     }
   }
   paintLifecycleQuestionStack(lastStudentPayload);
+  liveTiming.noteResultsView(event);
 }
 
 function applySurfaceShow(event) {
@@ -7297,6 +7298,27 @@ document.addEventListener("lloves-live-link", (event) => {
   setStudentReconnectBanner(!ok);
 });
 
+let liveTimingPortalProbeSent = false;
+
+/**
+ * Once per tab, tell live timing whether Sentry can emit client spans.
+ */
+function maybeNoteLivePortalProbe() {
+  if (liveTimingPortalProbeSent) return;
+  liveTimingPortalProbeSent = true;
+  const dsn = document.querySelector('meta[name="lloves-sentry-dsn"]')?.getAttribute?.("content")?.trim();
+  const rateRaw = document
+    .querySelector('meta[name="lloves-sentry-live-rate"]')
+    ?.getAttribute?.("content")
+    ?.trim();
+  const rate = rateRaw === "" || rateRaw == null ? NaN : Number(rateRaw);
+  liveTiming.notePortalProbe({
+    hasSdk: typeof globalThis.Sentry?.startInactiveSpan === "function",
+    hasDsn: Boolean(dsn),
+    liveRate: rate,
+  });
+}
+
 /**
  * Fetch and paint /api/student/state.
  * One poll is in flight. A fallback tick that overlaps it coalesces.
@@ -7460,6 +7482,7 @@ async function tick() {
     }
     // MCK-522: a full snapshot is painted; finish any publish waiting on it.
     liveTiming.noteSnapshot(data);
+    maybeNoteLivePortalProbe();
     setStudentReconnectBanner(false);
   } catch (_err) {
     if (statePainting) window.llovesSentryReport?.(_err, "student-state-paint");

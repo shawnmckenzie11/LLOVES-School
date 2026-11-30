@@ -314,11 +314,16 @@ Browser spans (project `lloves-live`, segment names `live.client.*`, op `live.cl
 
 | Span | Attributes |
 |------|------------|
-| `live.client.publish_to_paint` | `live.text_ms` (publish stamp to stem painted), `live.ready_ms` (to the last image loaded, absent on timeout), `live.via` (`push` or `state`), `live.images`, `live.images_loaded`, `live.timed_out`, `live.item_id`, `live.kind`, `live.skew_ms`, `live.skew_rtt_ms`, `live.skew_known` |
-| `live.client.tally_update` | `live.update_ms` (classmate answer landed to this phone's results repainted; one-second server resolution) |
-| `live.client.submit_to_paint` | `live.rtt_ms`, `live.paint_ms`, `live.action`, `live.status` |
+| `live.client.publish_to_paint` | `text_ms`, `ready_ms` (absent on timeout), `via`, `images`, `images_loaded`, `timed_out`, `live.qid`, `kind`, `skew_ms`, `skew_rtt_ms`, `skew_known` |
+| `live.client.close_to_paint` | `live.qid`, `via`, `paint_ms` |
+| `live.client.minimize_to_paint` | `live.qid`, `via`, `paint_ms` |
+| `live.client.tally_update` | `update_ms`, `resolution_s` |
+| `live.client.submit_to_paint` | `rtt_ms`, `paint_ms`, `action`, `submit_status` |
+| `live.client.portal_probe` | `probe.sdk`, `probe.dsn`, `probe.sample`, `probe.sample_known`, optional `skip_*` publish-skip counts |
 
-Clock skew: each `/state` reply gives the phone one offset sample (`server_ms` minus the midpoint of send and receive). The smallest-round-trip sample wins and maps the server publish stamp onto the phone's clock. `live.skew_rtt_ms` is the error bar on that sample.
+Clock skew: each `/state` reply gives the phone one offset sample (`server_ms` minus the midpoint of send and receive). The smallest-round-trip sample wins and maps the server publish stamp onto the phone's clock. `skew_rtt_ms` is the error bar on that sample.
+
+After deploy (MCK-571): in Sentry project `lloves-live`, **Stats → Outcomes** should show near-zero `discarded` / `invalid` for browser transactions, and Explore → Spans on `live.client.publish_to_paint` should show non-empty `text_ms`, `ready_ms`, and `live.qid`. `live.client.portal_probe` confirms `probe.sdk` / `probe.dsn` when phones send no other live spans.
 
 Privacy: spans hold whole milliseconds, counts, fixed labels, and the lifecycle item id. No student name, join code, PIN, catch-up code, answer, or question text.
 

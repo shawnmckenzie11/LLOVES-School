@@ -1608,6 +1608,7 @@ def results_view_event(
     *,
     answer: str | None = None,
     minimized: bool | None = None,
+    event_ms: int | None = None,
 ) -> dict[str, Any]:
     """One class-wide postcard for Show answer, bar order, and Minimize.
 
@@ -1638,6 +1639,10 @@ def results_view_event(
         event["answer"] = str(answer)
     if minimized is not None:
         event["minimized"] = 1 if minimized else 0
+    if event_ms is not None:
+        stamp = int(event_ms)
+        if 0 < stamp < 10**14:
+            event["event_ms"] = stamp
     return event
 
 

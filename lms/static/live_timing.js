@@ -1,32 +1,32 @@
 /**
- * MCK-522: measure how long live-class questions and results take to reach a
+ * MCK-522 / MCK-571: measure how long live-class updates take to reach a
  * student's screen. Measurement only. Nothing here changes what is fetched,
  * cached, or painted.
  *
  * Spans go through the existing browser Sentry (``sentry-live.js``), named
  * ``live.client.*`` so its sampler applies ``SENTRY_LIVE_TRACES_SAMPLE_RATE``.
- * Attributes are whole milliseconds, counts, and fixed labels. They never
- * hold a name, join code, PIN, catch-up code, answer, or question text. The
- * only id is the lifecycle item id, to group one publish across phones.
+ * Attributes are normalized in ``live_span_attrs.js`` for Sentry ingest.
  *
  * Clock skew: ``/api/student/state`` replies carry ``server_ms``. Each poll
  * gives one offset sample, ``server_ms - midpoint(send, receive)``, and the
- * sample with the smallest round trip wins. A publish stamp from the server
- * is mapped onto this phone's clock with it.
+ * sample with the smallest round trip wins.
  *
  * Spans:
- * - ``live.client.publish_to_paint``: publish stamp to the card painted with
- *   its images loaded. ``live.text_ms`` is when the stem showed.
- * - ``live.client.tally_update``: a classmate's answer landing to this
- *   phone's results table repainting (one-second server resolution).
- * - ``live.client.submit_to_paint``: submit tap to the answer card repainted.
+ * - ``live.client.publish_to_paint``: publish stamp to stem plus images ready.
+ * - ``live.client.close_to_paint``: close stamp to the closed card painted.
+ * - ``live.client.minimize_to_paint``: minimize stamp to the dock painted.
+ * - ``live.client.tally_update``: classmate answer to results repaint.
+ * - ``live.client.submit_to_paint``: submit tap to answer repaint.
+ * - ``live.client.portal_probe``: once per tab, SDK / DSN / sample diagnostic.
  */
+
+import { sentrySpanAttributes } from "./live_span_attrs.js";
 
 /** Longest offset sample we keep trusting, in ms. */
 export const CLOCK_SAMPLE_MAX_AGE_MS = 10 * 60 * 1000;
 /** Round trips slower than this give a useless offset, in ms. */
 export const CLOCK_RTT_MAX_MS = 5000;
-/** A card first seen later than this after its publish is not a live arrival. */
+/** A card first seen later than this after its stamp is not a live arrival. */
 export const MEASURE_MAX_AGE_MS = 120 * 1000;
 /** Give up waiting for the snapshot and images after this long, in ms. */
 export const READY_TIMEOUT_MS = 20 * 1000;
@@ -90,11 +90,35 @@ export function createLiveTiming(deps = {}) {
   const pending = new Map();
   /** @type {Set<number>} */
   const done = new Set();
+  /** @type {Map<number, any>} */
+  const pendingClose = new Map();
+  /** @type {Set<number>} */
+  const closeDone = new Set();
+  /** @type {Map<number, any>} */
+  const pendingMinimize = new Map();
+  /** @type {Set<number>} */
+  const minimizeDone = new Set();
+  /** @type {Map<number, string>} */
+  const lastStatus = new Map();
+  /** @type {Map<number, boolean>} */
+  const lastMinimized = new Map();
   let snapshotSeen = false;
   let ownSubmitServerMs = 0;
   let lastTallyLandedMs = 0;
+  let portalProbeSent = false;
+  /** @type {Record<string, number>} */
+  const skipCounts = {};
   /** @type {Array<{name: string, start: number, end: number, attrs: any}>} */
   const sent = [];
+
+  /**
+   * Count one skipped publish measurement with a fixed reason token.
+   * @param {string} reason
+   */
+  function bumpSkip(reason) {
+    const key = String(reason || "other").slice(0, 32);
+    skipCounts[key] = (skipCounts[key] || 0) + 1;
+  }
 
   /**
    * Record one clock-offset sample from a ``/state`` reply.
@@ -128,6 +152,24 @@ export function createLiveTiming(deps = {}) {
   }
 
   /**
+   * Apply attrs on a span when the SDK exposes setters.
+   * @param {any} span
+   * @param {Record<string, number|string|boolean>} attrs
+   */
+  function applySpanAttributes(span, attrs) {
+    if (!span || !attrs) return;
+    if (typeof span.setAttributes === "function") {
+      span.setAttributes(attrs);
+      return;
+    }
+    if (typeof span.setAttribute === "function") {
+      for (const [key, value] of Object.entries(attrs)) {
+        span.setAttribute(key, value);
+      }
+    }
+  }
+
+  /**
    * Send one span through Sentry when the SDK is present.
    * @param {string} name
    * @param {number} startMs Local epoch ms.
@@ -145,28 +187,37 @@ export function createLiveTiming(deps = {}) {
         attributes["live.clamped"] = true;
         end = start;
       }
-      if (end - start > SPAN_MAX_MS) return false;
+      if (end - start > SPAN_MAX_MS) {
+        bumpSkip("span_too_long");
+        return false;
+      }
       attributes["live.skew_known"] = Boolean(clock);
       if (clock) {
         attributes["live.skew_ms"] = Math.round(clock.offsetMs);
         attributes["live.skew_rtt_ms"] = Math.round(clock.rttMs);
       }
-      sent.push({ name, start, end, attrs: attributes });
+      const payload = sentrySpanAttributes(attributes);
+      sent.push({ name, start, end, attrs: payload });
       if (sent.length > 200) sent.shift();
       const client = sentry();
-      if (!client || typeof client.startInactiveSpan !== "function") return false;
+      if (!client || typeof client.startInactiveSpan !== "function") {
+        bumpSkip("no_sdk");
+        return false;
+      }
       const span = client.startInactiveSpan({
         name,
         op: "live.client",
         startTime: start / 1000,
         forceTransaction: true,
         parentSpan: null,
-        attributes,
+        attributes: payload,
       });
       if (!span || typeof span.end !== "function") return false;
+      applySpanAttributes(span, payload);
       span.end(end / 1000);
       return true;
     } catch (_err) {
+      bumpSkip("emit_error");
       return false;
     }
   }
@@ -179,19 +230,30 @@ export function createLiveTiming(deps = {}) {
    * @param {string} kind
    */
   function register(itemId, publishedServerMs, via, kind) {
-    if (!itemId || done.has(itemId) || pending.has(itemId)) return;
-    const age = now() - toLocal(publishedServerMs);
-    if (!(publishedServerMs > 0) || age > MEASURE_MAX_AGE_MS) {
+    if (!itemId || done.has(itemId) || pending.has(itemId)) {
+      if (itemId) bumpSkip("duplicate_publish");
+      return;
+    }
+    if (!(publishedServerMs > 0)) {
       done.add(itemId);
+      bumpSkip("missing_stamp");
+      return;
+    }
+    const age = now() - toLocal(publishedServerMs);
+    if (age > MEASURE_MAX_AGE_MS) {
+      done.add(itemId);
+      bumpSkip("stale_publish");
       return;
     }
     if (isHidden()) {
       done.add(itemId);
+      bumpSkip("hidden_tab");
       return;
     }
     if (pending.size >= PENDING_MAX) {
       const oldest = pending.keys().next().value;
       finishItem(oldest, true);
+      bumpSkip("evicted");
     }
     const entry = {
       itemId,
@@ -213,6 +275,82 @@ export function createLiveTiming(deps = {}) {
     nextFrame(() => {
       entry.frameAt = now();
       checkItem(itemId);
+    });
+  }
+
+  /**
+   * Track close-to-paint for one item.
+   * @param {number} itemId
+   * @param {number} closedServerMs
+   * @param {"push"|"state"} via
+   */
+  function registerClose(itemId, closedServerMs, via) {
+    if (!itemId || closeDone.has(itemId) || pendingClose.has(itemId)) return;
+    if (!(closedServerMs > 0)) {
+      closeDone.add(itemId);
+      bumpSkip("close_missing_stamp");
+      return;
+    }
+    const age = now() - toLocal(closedServerMs);
+    if (age > MEASURE_MAX_AGE_MS) {
+      closeDone.add(itemId);
+      bumpSkip("close_stale");
+      return;
+    }
+    if (isHidden()) {
+      closeDone.add(itemId);
+      bumpSkip("close_hidden");
+      return;
+    }
+    pendingClose.set(itemId, {
+      itemId,
+      stampServerMs: closedServerMs,
+      via,
+      paintedAt: 0,
+    });
+    nextFrame(() => {
+      const entry = pendingClose.get(itemId);
+      if (!entry) return;
+      entry.paintedAt = now();
+      finishClose(itemId);
+    });
+  }
+
+  /**
+   * Track minimize-to-paint for one item.
+   * @param {number} itemId
+   * @param {number} eventServerMs
+   * @param {"push"|"state"} via
+   */
+  function registerMinimize(itemId, eventServerMs, via) {
+    if (!itemId || minimizeDone.has(itemId) || pendingMinimize.has(itemId)) return;
+    if (!(eventServerMs > 0)) {
+      minimizeDone.add(itemId);
+      bumpSkip("minimize_missing_stamp");
+      return;
+    }
+    const age = now() - toLocal(eventServerMs);
+    if (age > MEASURE_MAX_AGE_MS) {
+      minimizeDone.add(itemId);
+      bumpSkip("minimize_stale");
+      return;
+    }
+    if (isHidden()) {
+      minimizeDone.add(itemId);
+      bumpSkip("minimize_hidden");
+      return;
+    }
+    pendingMinimize.set(itemId, {
+      itemId,
+      stampServerMs: eventServerMs,
+      via,
+      paintedAt: 0,
+    });
+    nextFrame(() => {
+      const entry = pendingMinimize.get(itemId);
+      if (!entry) return;
+      entry.paintedAt = now();
+      finishMinimize(itemId);
     });
   }
 
@@ -273,6 +411,71 @@ export function createLiveTiming(deps = {}) {
   }
 
   /**
+   * Emit close-to-paint for one item.
+   * @param {number} itemId
+   */
+  function finishClose(itemId) {
+    const entry = pendingClose.get(itemId);
+    if (!entry || !entry.paintedAt) return;
+    pendingClose.delete(itemId);
+    closeDone.add(itemId);
+    const start = toLocal(entry.stampServerMs);
+    const end = entry.paintedAt;
+    emit("live.client.close_to_paint", start, end, {
+      "live.item_id": itemId,
+      "live.via": entry.via,
+      "live.paint_ms": Math.round(end - start),
+    });
+  }
+
+  /**
+   * Emit minimize-to-paint for one item.
+   * @param {number} itemId
+   */
+  function finishMinimize(itemId) {
+    const entry = pendingMinimize.get(itemId);
+    if (!entry || !entry.paintedAt) return;
+    pendingMinimize.delete(itemId);
+    minimizeDone.add(itemId);
+    const start = toLocal(entry.stampServerMs);
+    const end = entry.paintedAt;
+    emit("live.client.minimize_to_paint", start, end, {
+      "live.item_id": itemId,
+      "live.via": entry.via,
+      "live.paint_ms": Math.round(end - start),
+    });
+  }
+
+  /**
+   * Walk lifecycle rows for close and minimize transitions.
+   * @param {any[]} items
+   */
+  function noteLifecycleTransitions(items) {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      const id = Number(item && item.id) || 0;
+      if (!id) continue;
+      const status = String(item.status || "active");
+      const prev = lastStatus.get(id);
+      lastStatus.set(id, status);
+      if (status === "closed" && prev === "active") {
+        registerClose(id, Number(item.closed_ms) || 0, "state");
+      }
+      const minimized = Boolean(item.students_minimized);
+      const wasMin = lastMinimized.get(id);
+      lastMinimized.set(id, minimized);
+      if (minimized && wasMin === false) {
+        const stamp =
+          Number(item.settings_ms) ||
+          Number(item.updated_ms) ||
+          Number(item.closed_ms) ||
+          0;
+        registerMinimize(id, stamp, "state");
+      }
+    }
+  }
+
+  /**
    * A pushed question card was painted from the news postcard.
    * @param {{item_id?: number, published_ms?: number, kind?: string}} card
    */
@@ -280,7 +483,11 @@ export function createLiveTiming(deps = {}) {
     try {
       const itemId = Number(card && card.item_id) || 0;
       const published = Number(card && card.published_ms) || 0;
-      if (!itemId || !published) return;
+      if (!itemId) return;
+      if (!published) {
+        bumpSkip("missing_stamp");
+        return;
+      }
       register(itemId, published, "push", card.kind);
     } catch (_err) {
       /* ignore */
@@ -289,8 +496,6 @@ export function createLiveTiming(deps = {}) {
 
   /**
    * A full ``/state`` snapshot was painted.
-   * The first snapshot of a page only seeds the known set: a reload or a
-   * late join is not a publish arriving.
    * @param {any} payload
    */
   function noteSnapshot(payload) {
@@ -298,12 +503,23 @@ export function createLiveTiming(deps = {}) {
       const items = Array.isArray(payload && payload.active_questions)
         ? payload.active_questions
         : [];
+      const closed = Array.isArray(payload && payload.closed_results)
+        ? payload.closed_results
+        : [];
+      const all = items.concat(closed);
       if (!snapshotSeen) {
         snapshotSeen = true;
-        for (const item of items) {
+        for (const item of all) {
           const id = Number(item && item.id) || 0;
-          if (id) done.add(id);
+          if (!id) continue;
+          const status = String(item.status || "active");
+          done.add(id);
+          if (status === "closed") closeDone.add(id);
+          if (item.students_minimized) minimizeDone.add(id);
+          lastStatus.set(id, status);
+          lastMinimized.set(id, Boolean(item.students_minimized));
         }
+        bumpSkip("seed_snapshot");
         return;
       }
       for (const item of items) {
@@ -317,6 +533,24 @@ export function createLiveTiming(deps = {}) {
         const kind = item.content && item.content.type ? item.content.type : "";
         register(id, Number(item.published_ms) || 0, "state", kind);
       }
+      noteLifecycleTransitions(all);
+    } catch (_err) {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Teacher minimize or show/hide from a ``results_view`` postcard.
+   * @param {{item_id?: number| string, minimized?: number|boolean, event_ms?: number}} event
+   */
+  function noteResultsView(event) {
+    try {
+      if (!event || !Object.prototype.hasOwnProperty.call(event, "minimized")) return;
+      const minimized = Number(event.minimized) === 1 || event.minimized === true;
+      if (!minimized) return;
+      const itemId = Number(event.item_id) || 0;
+      if (!itemId) return;
+      registerMinimize(itemId, Number(event.event_ms) || 0, "push");
     } catch (_err) {
       /* ignore */
     }
@@ -364,6 +598,31 @@ export function createLiveTiming(deps = {}) {
   }
 
   /**
+   * Once per tab: record whether Sentry can emit ``live.client`` spans.
+   * @param {{hasSdk?: boolean, hasDsn?: boolean, liveRate?: number}} probe
+   */
+  function notePortalProbe(probe) {
+    try {
+      if (portalProbeSent) return;
+      portalProbeSent = true;
+      const at = now();
+      const rate = Number(probe && probe.liveRate);
+      const attrs = {
+        "probe.sdk": probe && probe.hasSdk ? 1 : 0,
+        "probe.dsn": probe && probe.hasDsn ? 1 : 0,
+        "probe.sample_known": Number.isFinite(rate) && rate >= 0 ? 1 : 0,
+      };
+      if (Number.isFinite(rate) && rate >= 0) attrs["probe.sample"] = rate;
+      for (const [key, count] of Object.entries(skipCounts)) {
+        if (count > 0) attrs[`skip_${key}`] = count;
+      }
+      emit("live.client.portal_probe", at, at, attrs);
+    } catch (_err) {
+      /* ignore */
+    }
+  }
+
+  /**
    * Drop all state. Tests and a new live session use this.
    */
   function reset() {
@@ -372,10 +631,18 @@ export function createLiveTiming(deps = {}) {
     }
     pending.clear();
     done.clear();
+    pendingClose.clear();
+    closeDone.clear();
+    pendingMinimize.clear();
+    minimizeDone.clear();
+    lastStatus.clear();
+    lastMinimized.clear();
     clock = null;
     snapshotSeen = false;
     ownSubmitServerMs = 0;
     lastTallyLandedMs = 0;
+    portalProbeSent = false;
+    Object.keys(skipCounts).forEach((key) => delete skipCounts[key]);
     sent.length = 0;
   }
 
@@ -383,10 +650,14 @@ export function createLiveTiming(deps = {}) {
     noteClock,
     notePush,
     noteSnapshot,
+    noteResultsView,
     noteTallyPatch,
     noteSubmit,
+    notePortalProbe,
     reset,
     toLocal,
+    /** @returns {Record<string, number>} Skipped publish reasons seen this tab. */
+    skipCounts: () => ({ ...skipCounts }),
     /** @returns {Array<any>} Spans handed to Sentry, newest last. */
     emitted: () => sent.slice(),
     /** @returns {number} Items still waiting on a snapshot or images. */

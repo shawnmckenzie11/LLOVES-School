@@ -3,6 +3,7 @@
  * Run by test_live_timing_mck522.py. Exits non-zero on the first failure.
  */
 import { createLiveTiming, READY_TIMEOUT_MS } from "./live_timing.js";
+import { isAllowedSpanAttrKey, sentrySpanAttributes } from "./live_span_attrs.js";
 
 function fail(message) {
   console.error(message);
@@ -83,11 +84,12 @@ function rig({ skewMs = 0, images = {} } = {}) {
   const attrs = span.options.attributes;
   assert(span.options.name === "live.client.publish_to_paint", "span name");
   assert(span.options.forceTransaction === true && span.options.parentSpan === null, "root span");
-  assert(attrs["live.via"] === "push", "via push");
-  assert(attrs["live.text_ms"] === 630, `text_ms ${attrs["live.text_ms"]}`);
-  assert(attrs["live.ready_ms"] === 1130, `ready_ms ${attrs["live.ready_ms"]}`);
-  assert(attrs["live.skew_ms"] === 5000 && attrs["live.skew_known"] === true, "skew recorded");
-  assert(attrs["live.item_id"] === 9 && attrs["live.images"] === 0, "item and image count");
+  assert(attrs.via === "push", "via push");
+  assert(attrs.text_ms === 630, `text_ms ${attrs.text_ms}`);
+  assert(attrs.ready_ms === 1130, `ready_ms ${attrs.ready_ms}`);
+  assert(attrs.skew_ms === 5000 && attrs.skew_known === true, "skew recorded");
+  assert(attrs["live.qid"] === 9 && attrs.images === 0, "item and image count");
+  assert(!("live.item_id" in attrs) && !("live.text_ms" in attrs), "legacy live.* ms keys dropped");
   assert(Math.round((span.endedAt - span.options.startTime) * 1000) === 1130, "span duration is publish to ready");
   assert(timing.pendingCount() === 0, "nothing pending");
   // A repeat snapshot or card for the same item does not measure again.
@@ -112,8 +114,8 @@ function rig({ skewMs = 0, images = {} } = {}) {
   pic.listeners.load();
   assert(state.spans.length === 1, "image load finishes the span");
   const attrs = state.spans[0].options.attributes;
-  assert(attrs["live.images"] === 2 && attrs["live.images_loaded"] === 2, "image counts");
-  assert(attrs["live.ready_ms"] > attrs["live.text_ms"], "ready after text");
+  assert(attrs.images === 2 && attrs.images_loaded === 2, "image counts");
+  assert(attrs.ready_ms > attrs.text_ms, "ready after text");
 }
 
 // 4. Timeout: report text time only, flagged, with no ready_ms.
@@ -130,7 +132,7 @@ function rig({ skewMs = 0, images = {} } = {}) {
   timer.fn();
   assert(state.spans.length === 1, "timeout reports");
   const attrs = state.spans[0].options.attributes;
-  assert(attrs["live.timed_out"] === true && !("live.ready_ms" in attrs), "timeout flags and drops ready_ms");
+  assert(attrs.timed_out === true && !("ready_ms" in attrs), "timeout flags and drops ready_ms");
 }
 
 // 5. Not live arrivals: the first snapshot seeds, a stale stamp and a hidden tab skip.
@@ -151,7 +153,8 @@ function rig({ skewMs = 0, images = {} } = {}) {
   state.hidden = false;
   timing.noteSnapshot({ active_questions: [{ id: 6, status: "active", published_ms: state.t - 500, content: { type: "mc" } }] });
   runFrames();
-  assert(state.spans.length === 1 && state.spans[0].options.attributes["live.via"] === "state", "a state-only arrival measures via state");
+  assert(state.spans.length === 1 && state.spans[0].options.attributes.via === "state", "a state-only arrival measures via state");
+  assert(timing.skipCounts().seed_snapshot >= 1, "first snapshot skip counted");
 }
 
 // 6. Tally update: a classmate's landing is measured, our own submit is not, repeats are not.
@@ -161,7 +164,7 @@ function rig({ skewMs = 0, images = {} } = {}) {
   timing.noteSubmit({ startedAt: state.t - 300, ackedAt: state.t - 100, paintedAt: state.t - 90, status: 200, action: "individual" });
   const own = state.spans.pop();
   assert(own.options.name === "live.client.submit_to_paint", "submit span name");
-  assert(own.options.attributes["live.rtt_ms"] === 200 && own.options.attributes["live.paint_ms"] === 10, "submit parts");
+  assert(own.options.attributes.rtt_ms === 200 && own.options.attributes.paint_ms === 10, "submit parts");
   timing.noteTallyPatch({ tally_at_ms: state.t - 100 + 2000 });
   runFrames();
   assert(state.spans.length === 0, "our own landing is skipped");
@@ -172,7 +175,7 @@ function rig({ skewMs = 0, images = {} } = {}) {
   runFrames();
   assert(state.spans.length === 1, "a classmate landing is measured");
   assert(state.spans[0].options.name === "live.client.tally_update", "tally span name");
-  assert(state.spans[0].options.attributes["live.update_ms"] === 3020, `update_ms ${state.spans[0].options.attributes["live.update_ms"]}`);
+  assert(state.spans[0].options.attributes.update_ms === 3020, `update_ms ${state.spans[0].options.attributes.update_ms}`);
   timing.noteTallyPatch({ tally_at_ms: landed });
   runFrames();
   assert(state.spans.length === 1, "the same landing is not measured twice");
@@ -219,9 +222,58 @@ function rig({ skewMs = 0, images = {} } = {}) {
     assert(!blob.includes(secret), `span leaked ${secret}`);
   }
   for (const [key, value] of Object.entries(state.spans[0].options.attributes)) {
-    assert(key.startsWith("live."), `unexpected attribute ${key}`);
+    assert(isAllowedSpanAttrKey(key), `unexpected attribute ${key}`);
     assert(["number", "boolean", "string"].includes(typeof value), `bad value type for ${key}`);
   }
+}
+
+// 9. Attribute mapper keeps publish, close, and minimize on ingest-shaped keys.
+{
+  const mapped = sentrySpanAttributes({
+    "live.item_id": 3,
+    "live.text_ms": 50,
+    "live.via": "push",
+    "live.paint_ms": 40,
+  });
+  assert(mapped["live.qid"] === 3 && mapped.text_ms === 50 && mapped.via === "push", "mapper keys");
+}
+
+// 10. Close and minimize spans from a /state transition.
+{
+  const { state, timing, runFrames, sampleClock } = rig({ skewMs: 1000 });
+  sampleClock();
+  const closedMs = state.t + 1000 - 400;
+  timing.noteSnapshot({
+    active_questions: [{ id: 7, status: "active", published_ms: closedMs - 5000 }],
+  });
+  runFrames();
+  timing.noteSnapshot({
+    active_questions: [],
+    closed_results: [{ id: 7, status: "closed", closed_ms: closedMs }],
+  });
+  runFrames();
+  const closeSpan = state.spans.find((s) => s.options.name === "live.client.close_to_paint");
+  assert(closeSpan, "close span emitted");
+  assert(closeSpan.options.attributes["live.qid"] === 7, "close qid");
+  assert(closeSpan.options.attributes.paint_ms >= 0, "close paint_ms");
+  const settingsMs = state.t + 1000 - 200;
+  timing.noteSnapshot({
+    active_questions: [
+      { id: 8, status: "active", published_ms: settingsMs - 5000, students_minimized: false, settings_ms: settingsMs - 3000 },
+    ],
+    closed_results: [],
+  });
+  runFrames();
+  timing.noteSnapshot({
+    active_questions: [
+      { id: 8, status: "active", published_ms: settingsMs - 5000, students_minimized: true, settings_ms: settingsMs },
+    ],
+    closed_results: [],
+  });
+  runFrames();
+  const minSpan = state.spans.find((s) => s.options.name === "live.client.minimize_to_paint");
+  assert(minSpan, "minimize span emitted");
+  assert(minSpan.options.attributes.via === "state", "minimize via state");
 }
 
 console.log("ok");

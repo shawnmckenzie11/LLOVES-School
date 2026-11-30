@@ -4971,6 +4971,7 @@ def register_live(app, school, shared):
                             if has_minimized
                             else None
                         ),
+                        event_ms=epoch_ms() if has_minimized else None,
                     )
                 ],
             )

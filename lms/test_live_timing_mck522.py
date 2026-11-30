@@ -27,7 +27,7 @@ from sentry_sdk.transport import Transport  # noqa: E402
 import sentry_wire  # noqa: E402
 from app import create_app  # noqa: E402
 from test_live_deck_helpers import add_waiting_room_minds_on  # noqa: E402
-from live_news_wire import _public_card, prompt_event  # noqa: E402
+from live_news_wire import _public_card, prompt_event, results_view_event  # noqa: E402
 from minds_on import MINDS_ON_CHOICES  # noqa: E402
 from sentry_wire import (  # noqa: E402
     LIVE_TRACE_RATE_ENV,
@@ -354,6 +354,26 @@ class LiveTimingServerTests(unittest.TestCase):
         self.assertNotIn("published_ms", _public_card({**card, "published_ms": 10**15}))
         self.assertEqual(prompt_event(1, 2, None)["type"], "prompt")
 
+    def test_closed_ms_and_minimize_event_ms(self) -> None:
+        """MCK-571: student state and minimize postcards carry epoch stamps."""
+        item_id, _prompt_id = self._publish_minds_on()
+        state = self.student.get("/api/student/state").get_json()
+        row = next(r for r in state["active_questions"] if int(r["id"]) == item_id)
+        self.assertIsInstance(row.get("published_ms"), int)
+        self.assertIsInstance(row.get("settings_ms"), int)
+        self.school.close_live_session_item(self.session_id, item_id)
+        state = self.student.get("/api/student/state").get_json()
+        closed = next(
+            (r for r in state.get("closed_results") or [] if int(r["id"]) == item_id),
+            None,
+        )
+        self.assertIsNotNone(closed)
+        self.assertIsInstance(closed.get("closed_ms"), int)
+        self.assertGreaterEqual(closed["closed_ms"], row["published_ms"])
+        self.assertGreater(closed["closed_ms"], 0)
+        ev = results_view_event({"id": item_id}, minimized=True, event_ms=1795000000999)
+        self.assertEqual(ev["event_ms"], 1795000000999)
+
     def test_submit_spans(self) -> None:
         """The individual submit traces facing, write, tally, and emit."""
         _item_id, prompt_id = self._publish_minds_on()
@@ -428,6 +448,18 @@ class LiveTimingBrowserTests(unittest.TestCase):
         """Clock offset, push/state arrival, images, timeout, tally, privacy."""
         done = subprocess.run(
             [NODE, str(LMS_DIR / "static" / "live_timing.test.mjs")],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
+        self.assertIn("ok", done.stdout)
+
+    def test_live_span_attrs_mapper(self) -> None:
+        """MCK-571: Sentry-facing attribute keys stay stable and ingest-shaped."""
+        done = subprocess.run(
+            [NODE, str(LMS_DIR / "static" / "live_span_attrs.test.mjs")],
             check=False,
             capture_output=True,
             text=True,

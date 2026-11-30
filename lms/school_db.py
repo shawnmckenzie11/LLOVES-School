@@ -32080,6 +32080,10 @@ class SchoolDB(LovesDB):
                     # so the phone can time publish-to-paint on a /state paint.
                     "published_ms": _local_iso_to_epoch_ms(item.get("published_at")),
                     "closed_at": item.get("closed_at"),
+                    # MCK-571: close-to-paint uses the same epoch-ms shape.
+                    "closed_ms": _local_iso_to_epoch_ms(item.get("closed_at")),
+                    # MCK-571: minimize-to-paint on a /state-only path.
+                    "settings_ms": _local_iso_to_epoch_ms(item.get("updated_at")),
                     "content": public_content,
                     "prompt": (
                         {
