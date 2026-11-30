@@ -295,5 +295,84 @@ class Mck568VoteMcTests(VotePickerFixture):
         under = img.getpixel((near_x, near_y))
         self.assertLess(sum(under), 3 * 250, under)
 
+
+    def test_refused_live_question_image_urls_use_neutral_canvas(self) -> None:
+        """Path traversal and foreign class folders refuse loads and paint neutral."""
+        from pathlib import Path
+
+        from board_snapshot import (
+            _NEUTRAL_BACKGROUND_RGB,
+            _background_bytes_for_url,
+            _load_snapshot_background,
+            render_board_png,
+        )
+
+        root = Path(self.school.data_dir)
+        trap = root / "lloves.sqlite"
+        trap.write_bytes(b"not-a-png")
+        other = int(self.class_id) + 901
+        other_dir = root / "live-question-images" / str(other)
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "stolen.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+        )
+        good_dir = root / "live-question-images" / str(self.class_id)
+        good_dir.mkdir(parents=True, exist_ok=True)
+        (good_dir / "ok.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+        )
+        stroke = [{"color": "#111827", "points": [[0.2, 0.2], [0.3, 0.3]]}]
+        refused = [
+            f"/live-question-images/{self.class_id}/../lloves.sqlite",
+            f"/live-question-images/{self.class_id}/../../lloves.sqlite",
+            f"/live-question-images/{other}/stolen.png",
+            "/live-question-images//etc/passwd",
+            f"/live-question-images/{self.class_id}//absolute.png",
+        ]
+        for url in refused:
+            self.assertIsNone(
+                _load_snapshot_background(self.school, self.class_id, url), url
+            )
+            bg = _background_bytes_for_url(self.school, self.class_id, url)
+            png = render_board_png(stroke, background=bg)
+            img = Image.open(io.BytesIO(png)).convert("RGB")
+            self.assertEqual(img.getpixel((0, 0)), _NEUTRAL_BACKGROUND_RGB, url)
+        ok_url = f"/live-question-images/{self.class_id}/ok.png"
+        self.assertIsNotNone(_load_snapshot_background(self.school, self.class_id, ok_url))
+
+    def test_unsafe_svg_background_falls_back_to_neutral(self) -> None:
+        """External-reference SVGs are refused before PyMuPDF and composite neutral."""
+        from board_snapshot import (
+            _NEUTRAL_BACKGROUND_RGB,
+            _rasterize_background_fitz,
+            render_board_png,
+        )
+
+        stroke = [{"color": "#111827", "points": [[0.25, 0.25], [0.35, 0.35]]}]
+        unsafe = b'<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.test/x.png"/></svg>'
+        self.assertIsNone(_rasterize_background_fitz(unsafe, 64, 64))
+        png = render_board_png(stroke, background=unsafe)
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        self.assertEqual(img.getpixel((0, 0)), _NEUTRAL_BACKGROUND_RGB)
+
+    def test_resolve_snapshot_file_stays_confined(self) -> None:
+        """On-disk snapshot paths must resolve inside the class snapshot directory."""
+        from pathlib import Path
+
+        from board_snapshot import _confined_snapshot_path, SNAPSHOT_DIR
+
+        root = Path(self.school.data_dir)
+        outside = root / "outside-snapshot.png"
+        outside.write_bytes(b"png")
+        self.assertIsNone(_confined_snapshot_path(self.school, self.class_id, outside))
+        allowed_root = (root / SNAPSHOT_DIR / str(self.class_id)).resolve()
+        inside = allowed_root / "abc.png"
+        inside.parent.mkdir(parents=True, exist_ok=True)
+        inside.write_bytes(b"png")
+        confined = _confined_snapshot_path(self.school, self.class_id, inside)
+        self.assertIsNotNone(confined)
+        assert confined is not None
+        confined.relative_to(allowed_root)
+
 if __name__ == "__main__":
     unittest.main()

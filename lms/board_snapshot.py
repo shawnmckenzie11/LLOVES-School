@@ -28,6 +28,83 @@ _MODULE_FILE_PATH_RE = re.compile(
 
 _NEUTRAL_BACKGROUND_RGB = (245, 245, 245)
 
+_LIVE_QUESTION_MARKER = "/live-question-images/"
+_HREF_ATTR_RE = re.compile(
+    r"""(?:\bhref|\bxlink:href)\s*=\s*['\"]([^'\"]+)['\"]""",
+    re.IGNORECASE,
+)
+
+
+def _safe_live_question_basename(filename: str) -> str | None:
+    """Return a single-file name safe to read under a class upload folder."""
+    name = unquote(str(filename or "").strip())
+    if not name or name in {".", ".."} or ".." in name:
+        return None
+    if "/" in name or "\\" in name:
+        return None
+    base = Path(name).name
+    if not base or base in {".", ".."} or base != name:
+        return None
+    return base
+
+
+def _svg_is_safe_to_rasterize(data: bytes) -> bool:
+    """Reject SVGs that pull external resources before PyMuPDF rasterizes them."""
+    lowered = data[:65536].lower()
+    if b"file:" in lowered:
+        return False
+    if re.search(rb"https?://", lowered):
+        return False
+    text = data.decode("utf-8", errors="ignore")
+    for match in _HREF_ATTR_RE.finditer(text):
+        target = str(match.group(1) or "").strip()
+        if not target:
+            continue
+        low = target.lower()
+        if low.startswith("#") or low.startswith("data:"):
+            continue
+        return False
+    return True
+
+
+def _confined_file(path: Path, root: Path) -> Path | None:
+    """Return ``path`` when it resolves inside ``root`` and is a regular file."""
+    if not root:
+        return None
+    try:
+        allowed = root.resolve()
+        resolved = path.resolve()
+        resolved.relative_to(allowed)
+    except (OSError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
+def _confined_snapshot_path(school: Any, class_id: int, path: Path | None) -> Path | None:
+    """Ensure a board-snapshot file path stays under this class's snapshot directory."""
+    if path is None:
+        return None
+    data = Path(getattr(school, "data_dir", "") or "")
+    if not data:
+        return None
+    root = (data / SNAPSHOT_DIR / str(int(class_id))).resolve()
+    return _confined_file(path, root)
+
+
+def _background_bytes_for_url(
+    school: Any, class_id: int, image_url: str
+) -> bytes | None:
+    """Load background bytes, or a truthy placeholder when the URL is refused."""
+    wanted = str(image_url or "").strip()
+    if not wanted:
+        return None
+    loaded = _load_snapshot_background(school, int(class_id), wanted)
+    if loaded is not None:
+        return loaded
+    return b"\x00"
+
 
 def _looks_like_svg(data: bytes) -> bool:
     """Return True when bytes look like an SVG document."""
@@ -44,6 +121,8 @@ def _rasterize_background_fitz(data: bytes, width: int, height: int) -> bytes | 
             import fitz  # type: ignore
         except ImportError:
             return None
+    if not _svg_is_safe_to_rasterize(data):
+        return None
     doc = None
     try:
         doc = fitz.open(stream=data, filetype="svg")
@@ -186,8 +265,9 @@ def resolve_snapshot_file(
     if not snapshot_belongs_to_prompt(school, int(session_id), int(prompt_id), token):
         return None
     direct = snapshot_path(school, int(class_id), token)
-    if direct is not None and direct.is_file():
-        return direct
+    confined = _confined_snapshot_path(school, int(class_id), direct)
+    if confined is not None:
+        return confined
     try:
         from question_board import question_run_key
     except ImportError:
@@ -210,8 +290,9 @@ def resolve_snapshot_file(
             continue
         for alt in {v2, v1, token}:
             candidate = snapshot_path(school, int(class_id), alt)
-            if candidate is not None and candidate.is_file():
-                return candidate
+            confined = _confined_snapshot_path(school, int(class_id), candidate)
+            if confined is not None:
+                return confined
     return None
 
 
@@ -268,27 +349,37 @@ def _read_path_bytes(path: Path) -> bytes | None:
 def _load_live_question_image_bytes(
     school: Any, class_id: int, path: str
 ) -> bytes | None:
-    """Load bytes from ``/live-question-images/{folder}/{file}``."""
-    marker = "/live-question-images/"
-    if marker not in path:
+    """Load bytes from this class's confined ``live-question-images`` folder only."""
+    if _LIVE_QUESTION_MARKER not in path:
         return None
-    tail = path.split(marker, 1)[-1].strip("/")
-    if not tail:
+    tail = unquote(path.split(_LIVE_QUESTION_MARKER, 1)[-1].strip("/"))
+    if not tail or ".." in tail.split("/"):
         return None
-    parts = tail.split("/", 1)
-    folder_id = parts[0] if len(parts) > 1 else str(int(class_id))
-    filename = parts[-1]
+    segments = [seg for seg in tail.split("/") if seg]
+    if not segments:
+        return None
+    if len(segments) >= 2:
+        try:
+            folder = int(segments[0])
+        except ValueError:
+            return None
+        if folder != int(class_id):
+            return None
+        filename = segments[-1]
+    else:
+        filename = segments[0]
+    safe_name = _safe_live_question_basename(filename)
+    if safe_name is None:
+        return None
     root = Path(getattr(school, "data_dir", "") or "")
     if not root:
         return None
-    for candidate in (
-        root / "live-question-images" / folder_id / filename,
-        root / "live-question-images" / str(int(class_id)) / filename,
-    ):
-        data = _read_path_bytes(candidate)
-        if data is not None:
-            return data
-    return None
+    base = (root / "live-question-images" / str(int(class_id))).resolve()
+    candidate = base / safe_name
+    confined = _confined_file(candidate, base)
+    if confined is None:
+        return None
+    return _read_path_bytes(confined)
 
 
 def _load_module_file_background_bytes(
@@ -494,7 +585,7 @@ def ensure_board_snapshot(
         if snapshot_is_usable(blob):
             return snapshot_url(int(session_id), int(prompt_id), digest)
     view = load_board_view(school, run_key, board_key)
-    background = _load_snapshot_background(
+    background = _background_bytes_for_url(
         school, int(class_id), background_image_url
     )
     blob = render_board_png(
