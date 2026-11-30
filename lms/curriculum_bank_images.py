@@ -1072,11 +1072,12 @@ def prepare_student_question_images(
     *,
     cache_root: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    """Return a student card copy with inline stem figures and a deduped gallery.
+    """Return a student card copy with inline stem figures and gallery fields kept.
 
     Teacher, bank search, projector, and results views keep calling
     :func:`describe_question_images` only. Students get orphan stem figures
-  injected into stem HTML and duplicate ``image_url`` fields removed here.
+    injected into stem HTML here; ``image_url`` / ``image_urls`` stay on the
+    payload for prefetch (#554). The student UI hides gallery dupes of stem figures.
 
     Args:
         course_code: Ontario course code or a section label such as ``MCR3U-2``.
@@ -1097,7 +1098,7 @@ def prepare_student_question_images(
     ).strip()
     stem_idents = _stem_idents_from_view(shown)
     choice_idents = _choice_idents_from_view(shown)
-    stem_idents = _embed_orphan_stem_figures(
+    _embed_orphan_stem_figures(
         shown,
         course_code,
         cache_root=cache_root,
@@ -1105,9 +1106,6 @@ def prepare_student_question_images(
         question_id=question_id,
         stem_idents=stem_idents,
         choice_idents=choice_idents,
-    )
-    _prune_student_gallery_duplicates(
-        shown, stem_idents, course_code, cache_root=cache_root
     )
     return shown, missing
 

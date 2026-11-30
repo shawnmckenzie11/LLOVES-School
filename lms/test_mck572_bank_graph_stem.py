@@ -63,7 +63,9 @@ class Mck572StemFigureTests(unittest.TestCase):
         self.assertEqual(_img_count(student), 1)
         self.assertIn("live-question-stem-figure", str(student.get("stem_html") or ""))
         self.assertNotIn("<strong></strong>", student.get("stem_html") or "")
-        self.assertNotIn("image_urls", student)
+        urls = student.get("image_urls")
+        self.assertIsInstance(urls, list)
+        self.assertTrue(str(urls[0] if urls else "").startswith("/curriculum-bank-images/"))
 
     def test_stem_without_placeholder_appends_one_img(self) -> None:
         """When the empty ``<strong>`` is absent, the figure lands after the stem."""
@@ -76,7 +78,16 @@ class Mck572StemFigureTests(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(_img_count(student), 1)
         self.assertIn("live-question-stem-figure", student["stem_html"])
-        self.assertNotIn("image_urls", student)
+        self.assertTrue(student.get("image_urls"))
+
+    def test_student_payload_keeps_image_urls_after_stem_inline(self) -> None:
+        """Student copy retains image_urls for prefetch after inline stem injection."""
+        original = _m6_graph_item()
+        staff, _ = describe_question_images("MCF3M", 6, original)
+        student, _ = prepare_student_question_images("MCF3M", 6, original)
+        self.assertEqual(_img_count(student), 1)
+        self.assertEqual(student.get("image_urls"), staff.get("image_urls"))
+        self.assertEqual(student.get("image_url"), staff.get("image_url"))
 
     def test_hostile_url_is_not_injected(self) -> None:
         """Off-site ``image_url`` values stay refused and never appear in stem HTML."""
