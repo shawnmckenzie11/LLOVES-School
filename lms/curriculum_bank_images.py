@@ -23,6 +23,7 @@ import subprocess
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 try:
     from bank_image_mirror import is_remote_bank_image_url
@@ -39,6 +40,7 @@ _EMPTY_STRONG_PLACEHOLDER_RE = re.compile(
     r"<strong\b[^>]*>\s*</strong>",
     re.IGNORECASE,
 )
+_ENCODED_DOT_RE = re.compile(r"%2e", re.IGNORECASE)
 _EMBEDDED_PATH_RE = re.compile(
     r"""(?:nelson_assets|web_resources)/[^\s"'<>]+?\.(?:png|jpe?g|gif|webp|svg)""",
     re.IGNORECASE,
@@ -543,26 +545,49 @@ def _resolve_display_ref(
     return "", ""
 
 
+def _stem_img_src_allowed(url: str) -> bool:
+    """Return whether one display URL may be embedded as a stem ``<img>``.
+
+    Args:
+        url: Resolved public URL from :func:`_resolve_display_ref`.
+    """
+    raw = html.unescape(str(url or "")).strip()
+    if not raw or "\\" in raw:
+        return False
+    lowered = raw.lower()
+    if lowered.startswith(("http://", "https://", "//")):
+        return False
+    prefix = ""
+    if lowered.startswith(_PUBLIC_PREFIX.lower()):
+        prefix = _PUBLIC_PREFIX
+    elif lowered.startswith("/static/"):
+        prefix = "/static/"
+    else:
+        return False
+    tail = raw[len(prefix) :]
+    if _ENCODED_DOT_RE.search(tail):
+        return False
+    decoded = unquote(tail, errors="strict").replace("\\", "/")
+    if ".." in decoded or decoded.startswith("/"):
+        return False
+    parts = [part for part in decoded.split("/") if part not in {"", "."}]
+    if not parts or any(part == ".." for part in parts):
+        return False
+    return True
+
+
 def _safe_stem_img_tag(url: str, *, alt: str = "") -> str:
     """Return one escaped ``<img>`` tag for inline stem HTML.
 
     Only public curriculum or static URLs are accepted. A refused or empty
-  URL yields an empty string.
+    URL yields an empty string.
 
     Args:
         url: Resolved display URL from :func:`_resolve_display_ref`.
         alt: Optional alt text for the figure.
     """
     raw_url = str(url or "").strip()
-    if not raw_url:
-        return ""
-    lowered = raw_url.lower()
-    if lowered.startswith(("http://", "https://", "//")):
-        return ""
-    if not (
-        lowered.startswith(_PUBLIC_PREFIX.lower())
-        or lowered.startswith("/static/")
-    ):
+    if not raw_url or not _stem_img_src_allowed(raw_url):
         return ""
     token = html.escape(raw_url, quote=True)
     alt_text = html.escape(str(alt or "").strip(), quote=True)
@@ -671,11 +696,9 @@ def _embed_orphan_stem_figures(
                 }
             )
             return
-        shown = url or (
-            ref if str(ref or "").strip().lower().startswith(("/")) else ""
-        )
-        if not shown:
+        if not url:
             return
+        shown = url
         shown_ident = _image_identity(shown)
         if shown_ident in stem_idents or shown_ident in seen_figure:
             return

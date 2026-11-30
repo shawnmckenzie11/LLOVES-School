@@ -94,6 +94,26 @@ class Mck572StemFigureTests(unittest.TestCase):
             self.assertNotIn(_OFFSITE, stem)
             self.assertNotIn("<script>", stem)
 
+    def test_traversal_static_urls_never_inject(self) -> None:
+        """Raw ``/static`` paths with traversal never reach stem HTML."""
+        base = _m6_graph_item()
+        placeholders = (
+            "/static/../secrets.png",
+            "/static/../../etc/passwd",
+            "/static/%2e%2e/secrets.png",
+        )
+        for attack in placeholders:
+            with self.subTest(attack=attack):
+                item = dict(base)
+                item["image_paths"] = []
+                item["image_urls"] = [attack]
+                item["image_url"] = attack
+                shown, _missing = describe_question_images("MCF3M", 6, item)
+                self.assertEqual(_img_count(shown), 0)
+                self.assertEqual(_safe_stem_img_tag(attack), "")
+                self.assertNotIn(attack, str(shown.get("stem_html") or ""))
+                self.assertNotIn("secrets.png", str(shown.get("stem_html") or ""))
+
 
 def _shoot_ready() -> bool:
     """True when headless shoot prerequisites exist on this machine."""
