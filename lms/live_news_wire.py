@@ -109,7 +109,16 @@ _FIELDS: dict[str, frozenset[str]] = {
     # Bar order and Show answer. One class-wide postcard. The answer
     # string is present only while reveal is on.
     "results_view": frozenset(
-        {"type", "item_id", "order", "reveal", "answer", "minimized"}
+        {
+            "type",
+            "item_id",
+            "order",
+            "reveal",
+            "answer",
+            "minimized",
+            "closed",
+            "event_ms",
+        }
     ),
     # Current slide only. No roster. image_url is empty until the page is shared.
     "google_slide": frozenset(
@@ -913,6 +922,14 @@ def _clean_event(raw: dict[str, Any]) -> dict[str, Any] | None:
             event.pop("answer", None)
         if "minimized" in event:
             event["minimized"] = 1 if _as_int(event.get("minimized")) else 0
+        if "closed" in event:
+            event["closed"] = 1 if _as_int(event.get("closed")) else 0
+        if "event_ms" in event:
+            stamp = _as_int(event.get("event_ms"), 0)
+            if 0 < stamp < 10**14:
+                event["event_ms"] = stamp
+            else:
+                event.pop("event_ms", None)
     if kind == "google_slide":
         event["index"] = max(0, min(40, _as_int(event.get("index"))))
         event["page_count"] = max(0, min(40, _as_int(event.get("page_count"))))
@@ -1608,6 +1625,7 @@ def results_view_event(
     *,
     answer: str | None = None,
     minimized: bool | None = None,
+    closed: bool | None = None,
     event_ms: int | None = None,
 ) -> dict[str, Any]:
     """One class-wide postcard for Show answer, bar order, and Minimize.
@@ -1639,6 +1657,8 @@ def results_view_event(
         event["answer"] = str(answer)
     if minimized is not None:
         event["minimized"] = 1 if minimized else 0
+    if closed:
+        event["closed"] = 1
     if event_ms is not None:
         stamp = int(event_ms)
         if 0 < stamp < 10**14:

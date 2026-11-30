@@ -287,7 +287,6 @@ export function createLiveTiming(deps = {}) {
   function registerClose(itemId, closedServerMs, via) {
     if (!itemId || closeDone.has(itemId) || pendingClose.has(itemId)) return;
     if (!(closedServerMs > 0)) {
-      closeDone.add(itemId);
       bumpSkip("close_missing_stamp");
       return;
     }
@@ -325,7 +324,6 @@ export function createLiveTiming(deps = {}) {
   function registerMinimize(itemId, eventServerMs, via) {
     if (!itemId || minimizeDone.has(itemId) || pendingMinimize.has(itemId)) return;
     if (!(eventServerMs > 0)) {
-      minimizeDone.add(itemId);
       bumpSkip("minimize_missing_stamp");
       return;
     }
@@ -545,12 +543,21 @@ export function createLiveTiming(deps = {}) {
    */
   function noteResultsView(event) {
     try {
-      if (!event || !Object.prototype.hasOwnProperty.call(event, "minimized")) return;
-      const minimized = Number(event.minimized) === 1 || event.minimized === true;
-      if (!minimized) return;
+      if (!event) return;
       const itemId = Number(event.item_id) || 0;
       if (!itemId) return;
-      registerMinimize(itemId, Number(event.event_ms) || 0, "push");
+      if (Object.prototype.hasOwnProperty.call(event, "closed")) {
+        const closed = Number(event.closed) === 1 || event.closed === true;
+        if (closed) {
+          const closeStamp = Number(event.event_ms) || 0;
+          if (closeStamp > 0) registerClose(itemId, closeStamp, "push");
+        }
+      }
+      if (!Object.prototype.hasOwnProperty.call(event, "minimized")) return;
+      const minimized = Number(event.minimized) === 1 || event.minimized === true;
+      if (!minimized) return;
+      const stamp = Number(event.event_ms) || 0;
+      if (stamp > 0) registerMinimize(itemId, stamp, "push");
     } catch (_err) {
       /* ignore */
     }

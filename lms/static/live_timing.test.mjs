@@ -276,4 +276,51 @@ function rig({ skewMs = 0, images = {} } = {}) {
   assert(minSpan.options.attributes.via === "state", "minimize via state");
 }
 
+// 11. results_view postcard path (wire-shaped) for minimize and close (MCK-571).
+{
+  const { state, timing, runFrames, sampleClock } = rig({ skewMs: 2500 });
+  sampleClock();
+  const eventMs = state.t + 2500 - 120;
+  timing.noteResultsView({ item_id: 12, minimized: 1, event_ms: eventMs });
+  runFrames();
+  const minPush = state.spans.find((s) => s.options.name === "live.client.minimize_to_paint");
+  assert(minPush && minPush.options.attributes.via === "push", "minimize push span");
+  timing.noteResultsView({ item_id: 13, order: "default", reveal: 0 });
+  runFrames();
+  assert(
+    !state.spans.some(
+      (s) => s.options.name === "live.client.close_to_paint" && s.options.attributes["live.qid"] === 13
+    ),
+    "no close without closed flag"
+  );
+  timing.noteResultsView({ item_id: 14, closed: 1, event_ms: eventMs });
+  runFrames();
+  const closePush = state.spans.find(
+    (s) => s.options.name === "live.client.close_to_paint" && s.options.attributes["live.qid"] === 14
+  );
+  assert(closePush && closePush.options.attributes.via === "push", "close push span");
+}
+
+// 12. A postcard with minimized but no event_ms must not block a later stamp.
+{
+  const { state, timing, runFrames, sampleClock } = rig({ skewMs: 1000 });
+  sampleClock();
+  timing.noteResultsView({ item_id: 15, minimized: 1 });
+  runFrames();
+  assert(
+    !state.spans.some((s) => s.options.attributes["live.qid"] === 15),
+    "missing event_ms does not emit"
+  );
+  const eventMs = state.t + 1000 - 50;
+  timing.noteResultsView({ item_id: 15, minimized: 1, event_ms: eventMs });
+  runFrames();
+  assert(
+    state.spans.some(
+      (s) => s.options.name === "live.client.minimize_to_paint" && s.options.attributes["live.qid"] === 15
+    ),
+    "retry with event_ms works"
+  );
+}
+
+
 console.log("ok");
