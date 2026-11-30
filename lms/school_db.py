@@ -38299,14 +38299,19 @@ class SchoolDB(LovesDB):
             logger.info(
                 "timer closed answers session=%s items=%s", session_id, closed
             )
-            self._emit_timer_close_news(session_id)
+            self._emit_timer_close_news(session_id, closed)
         return closed
 
-    def _emit_timer_close_news(self, session_id: int) -> None:
-        """Publish the Close button's postcards after a 0:00 close (M3)."""
+    def _emit_timer_close_news(
+        self, session_id: int, closed_ids: list[int]
+    ) -> None:
+        """Publish the Close button's postcards after a 0:00 close (M3, MCK-570)."""
 
+        if not closed_ids:
+            return
         try:
             from live_news_wire import (
+                close_item_postcards,
                 emit_session_news,
                 flag_work_event,
                 teacher_state_seq,
@@ -38314,20 +38319,27 @@ class SchoolDB(LovesDB):
         except ImportError:  # ``python3 lms/app.py`` package import
             try:
                 from lms.live_news_wire import (  # type: ignore[no-redef]
+                    close_item_postcards,
                     emit_session_news,
                     flag_work_event,
                     teacher_state_seq,
                 )
             except ImportError:
                 return
+        postcards: list[dict[str, Any]] = []
+        for live_id in closed_ids:
+            try:
+                item = self.get_live_session_item(session_id, int(live_id))
+            except KeyError:
+                continue
+            postcards.extend(close_item_postcards(self, item))
+        if not postcards:
+            return
         seq = teacher_state_seq(self, session_id)
         emit_session_news(
             self,
             session_id,
-            [
-                {"type": "state_seq", "state_seq": seq},
-                flag_work_event("close", seq),
-            ],
+            postcards + [flag_work_event("close", seq)],
         )
 
     #: Seconds between poll-driven 0:00 checks per session and process.

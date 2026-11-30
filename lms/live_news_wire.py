@@ -109,7 +109,7 @@ _FIELDS: dict[str, frozenset[str]] = {
     # Bar order and Show answer. One class-wide postcard. The answer
     # string is present only while reveal is on.
     "results_view": frozenset(
-        {"type", "item_id", "order", "reveal", "answer", "minimized"}
+        {"type", "item_id", "order", "reveal", "answer", "minimized", "closed"}
     ),
     # Current slide only. No roster. image_url is empty until the page is shared.
     "google_slide": frozenset(
@@ -913,6 +913,8 @@ def _clean_event(raw: dict[str, Any]) -> dict[str, Any] | None:
             event.pop("answer", None)
         if "minimized" in event:
             event["minimized"] = 1 if _as_int(event.get("minimized")) else 0
+        if "closed" in event:
+            event["closed"] = 1 if _as_int(event.get("closed")) else 0
     if kind == "google_slide":
         event["index"] = max(0, min(40, _as_int(event.get("index"))))
         event["page_count"] = max(0, min(40, _as_int(event.get("page_count"))))
@@ -1608,18 +1610,22 @@ def results_view_event(
     *,
     answer: str | None = None,
     minimized: bool | None = None,
+    closed: bool | None = None,
 ) -> dict[str, Any]:
-    """One class-wide postcard for Show answer, bar order, and Minimize.
+    """One class-wide postcard for Show answer, bar order, Minimize, or Close.
 
     The body is the lifecycle id, the order mode, and the reveal flag.
     ``answer`` is included only when Show answer is on. Hiding and
     reordering omit it. ``minimized`` is included only when this write
-    toggles the student collapse. There is no roster and no per-student id.
+    toggles the student collapse. ``closed`` is included when the
+    teacher (or the 0:00 timer) just closed the item. There is no roster
+    and no per-student id.
 
     Args:
-        item: Lifecycle row after the settings write.
+        item: Lifecycle row after the settings write or close.
         answer: Correct answer text. Ignored unless Show answer is on.
         minimized: Student collapse flag. ``None`` leaves it off the postcard.
+        closed: When True, students lock the card closed in place (MCK-570).
 
     Returns:
         A ``results_view`` postcard. The tape drops an answer that
@@ -1638,7 +1644,72 @@ def results_view_event(
         event["answer"] = str(answer)
     if minimized is not None:
         event["minimized"] = 1 if minimized else 0
+    if closed:
+        event["closed"] = 1
     return event
+
+
+def close_item_postcards(
+    school: Any,
+    item: dict[str, Any] | None,
+    *,
+    answer: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return student postcards for one closed lifecycle row (MCK-570).
+
+    Questions paint closed in place via ``results_view``. A whiteboard
+    still uses ``surface_show`` because it is not in the question stack.
+    The list does not include ``flag_work``.
+
+    Args:
+        school: SchoolDB handle.
+        item: Closed lifecycle row from ``SchoolDB``.
+        answer: Optional reveal text when Show answer is on.
+
+    Returns:
+        Postcards suitable for ``emit_session_news``.
+    """
+    body = item if isinstance(item, dict) else {}
+    nested = body.get("item") if isinstance(body.get("item"), dict) else {}
+    kind = str(
+        body.get("kind")
+        or body.get("item_type")
+        or nested.get("item_type")
+        or nested.get("kind")
+        or ""
+    ).strip().lower()
+    if kind in {"whiteboard", "canvas"}:
+        return [surface_show_for_item(body, hidden=True)]
+    reveal_answer = answer
+    if reveal_answer is None and body.get("show_answer"):
+        reveal_answer = school.results_view_answer(body)
+    return [results_view_event(body, answer=reveal_answer, closed=True)]
+
+
+def emit_close_item_news(
+    school: Any,
+    session_id: int,
+    item: dict[str, Any] | None,
+    *,
+    answer: str | None = None,
+) -> None:
+    """Push close postcards after the database write (MCK-570).
+
+    Args:
+        school: SchoolDB handle.
+        session_id: ``live_class_sessions.id``.
+        item: Closed lifecycle row.
+        answer: Optional reveal text when Show answer is on.
+    """
+    postcards = close_item_postcards(school, item, answer=answer)
+    if not postcards:
+        return
+    seq = teacher_state_seq(school, session_id)
+    emit_session_news(
+        school,
+        session_id,
+        postcards + [flag_work_event("close", seq)],
+    )
 
 
 def emit_answer_landed(
