@@ -428,6 +428,23 @@ class Mck568VoteMcTests(VotePickerFixture):
         self._assert_unsafe_svg_renders_neutral(svg, "http-href")
 
 
+
+    def test_unsafe_svg_over_max_chars_renders_neutral(self) -> None:
+        """Oversize SVGs are refused entirely so padded external hrefs cannot hide past 64KB."""
+        pad = (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            + (b" " * 70000)
+            + b'<image href="https://evil.test/padded.png"/></svg>'
+        )
+        self._assert_unsafe_svg_renders_neutral(pad, "oversize-padded-href")
+
+    def test_unsafe_svg_unquoted_src_renders_neutral(self) -> None:
+        svg = (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<image src=/data/secret.png /></svg>'
+        )
+        self._assert_unsafe_svg_renders_neutral(svg, "unquoted-src")
+
     def test_resolve_snapshot_file_stays_confined(self) -> None:
         """On-disk snapshot paths must resolve inside the class snapshot directory."""
         from pathlib import Path

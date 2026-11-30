@@ -30,8 +30,9 @@ _MODULE_FILE_PATH_RE = re.compile(
 _NEUTRAL_BACKGROUND_RGB = (245, 245, 245)
 
 _LIVE_QUESTION_MARKER = "/live-question-images/"
+_SVG_MAX_MARKUP_CHARS = 65536
 _SVG_ATTR_REF_RE = re.compile(
-    r"""(?:\bhref|\bxlink:href|\bsrc)\s*=\s*(['"])(.*?)\1""",
+    r"""(?:\bhref|\bxlink:href|\bsrc)\s*=\s*(?:(['"])(.*?)\1|([^\s>]+))""",
     re.IGNORECASE | re.DOTALL,
 )
 _SVG_CSS_URL_RE = re.compile(
@@ -70,7 +71,13 @@ def _svg_collect_external_refs(markup: str) -> list[str]:
     """Collect attribute and CSS references that might load external content."""
     refs: list[str] = []
     for match in _SVG_ATTR_REF_RE.finditer(markup):
-        refs.append(match.group(2))
+        quoted = match.group(2)
+        if quoted is not None:
+            refs.append(quoted)
+            continue
+        unquoted = match.group(3)
+        if unquoted:
+            refs.append(unquoted)
     for match in _SVG_CSS_URL_RE.finditer(markup):
         refs.append(match.group(2))
     for match in _SVG_CSS_IMPORT_QUOTED_RE.finditer(markup):
@@ -95,7 +102,9 @@ def _safe_live_question_basename(filename: str) -> str | None:
 
 def _svg_is_safe_to_rasterize(data: bytes) -> bool:
     """Reject SVGs that pull external resources before PyMuPDF rasterizes them."""
-    text = data.decode("utf-8", errors="ignore")[:65536]
+    text = data.decode("utf-8", errors="ignore")
+    if len(text) > _SVG_MAX_MARKUP_CHARS:
+        return False
     sample = text.lower()
     if "<!doctype" in sample or "<!entity" in sample:
         return False
