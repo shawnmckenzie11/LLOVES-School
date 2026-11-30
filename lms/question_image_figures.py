@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import re
 import struct
 from pathlib import Path
@@ -10,7 +12,6 @@ from typing import Any
 from board_snapshot import _confined_file
 
 _PROBE_HEADER_BYTES = 65_536
-_DIMENSION_CACHE: dict[str, tuple[int, int] | None] = {}
 
 _SHA256_FILE = re.compile(
     r"^/api/classes/(\d+)/live-question-images/([a-f0-9]{64})\.[a-z0-9]+$"
@@ -98,8 +99,12 @@ def _resolve_image_path(
         name = Path(path).name
         if not is_content_addressed_live_image(name):
             return None
-        candidate = data_dir / "live-question-images" / str(owner) / name
-        return candidate if candidate.is_file() else None
+        root = data_dir / "live-question-images" / str(owner)
+        candidate = root / name
+        try:
+            return _confined_file(candidate, root)
+        except (OSError, ValueError):
+            return None
     cur = _CURRICULUM.match(path)
     if cur and curriculum_root is not None:
         rel = Path(cur.group(1))
@@ -127,22 +132,31 @@ def _probe_image_header(path: Path) -> tuple[int, int] | None:
     return probe_image_size_bytes(prefix)
 
 
+@lru_cache(maxsize=2048)
+def _probed_dimensions_for_path(resolved_path: str) -> tuple[int, int] | None:
+    """Probe one confined file path; LRU does not retain misses."""
+    path = Path(resolved_path)
+    if not path.is_file():
+        return None
+    return _probe_image_header(path)
+
+
 def _cached_image_dimensions(url: str, path: Path | None) -> tuple[int, int] | None:
     """Return dimensions for ``url``, memoized by digest for live image URLs."""
-    key = _dimension_cache_key(url)
-    if key in _DIMENSION_CACHE:
-        return _DIMENSION_CACHE[key]
     if path is None:
-        _DIMENSION_CACHE[key] = None
         return None
-    size = _probe_image_header(path)
-    _DIMENSION_CACHE[key] = size
-    return size
+    try:
+        confined = _confined_file(path, path.parent)
+    except (OSError, ValueError):
+        return None
+    if not confined.is_file():
+        return None
+    return _probed_dimensions_for_path(str(confined.resolve()))
 
 
 def reset_image_dimension_cache_for_tests() -> None:
     """Clear the in-process dimension memo (unit tests only)."""
-    _DIMENSION_CACHE.clear()
+    _probed_dimensions_for_path.cache_clear()
 
 
 def enrich_student_image_figures(
@@ -187,8 +201,8 @@ def enrich_student_image_figures(
         size = dims_for(url)
         row: dict[str, Any] = {"url": url}
         if size:
-            row["width"], row["height"] = size
-        figures.append(row)
+            row["width"], row["height"] = int(size[0]), int(size[1])
+        figures.append({k: row[k] for k in ("url", "width", "height") if k in row})
     if figures:
         out["image_urls"] = figures
         if figures[0].get("url"):

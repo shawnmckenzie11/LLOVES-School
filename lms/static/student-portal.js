@@ -23,7 +23,11 @@ import { compareQuestionPushOrder, questionPushLabel } from "/static/student_que
 import { cardOwnsLivePrompt } from "/static/live_prompt_once.js";
 import { liveTiming } from "/static/live_timing.js";
 import { applyLivePrefetch, clearLiveQuestionHttpCache, registerLiveCacheClearOnUnload } from "/static/live_prefetch.js";
-import { syncQuestionImagePaint, syncQuestionImageSubmitGates } from "/static/live_question_image_gate.js";
+import {
+  registerLiveSubmitRefreshAfterImageGate,
+  syncQuestionImagePaint,
+  syncQuestionImageSubmitGates,
+} from "/static/live_question_image_gate.js";
 import { paintEyesUp } from "/static/eyes_up.js";
 import { noteBoardShow, noteBoardShowAll, syncPollFromPayload, syncShownBoards } from "/static/poll_board_show.js";
 import {
@@ -592,6 +596,7 @@ const liveSubmitInFlight = new Set();
 /** @type {number} */
 let lastStateSeq = -1;
 let lastPollStamp = "";
+let lastPrefetchStamp = "";
 let lastTallyTouch = "";
 let lastSlideRev = null;
 /** One student /state at a time. A second tick waits until it finishes. */
@@ -4475,6 +4480,61 @@ function syncGroupSubmitGate(card) {
   if (submit instanceof HTMLButtonElement) submit.disabled = phase !== "ready";
 }
 
+
+/**
+ * Reconcile Submit after the MCK-569 image gate releases (no gate-local rules).
+ * @param {HTMLElement} card
+ */
+function syncLifecycleSubmitAfterImageGate(card) {
+  if (!(card instanceof HTMLElement)) return;
+  if (card.querySelector("[data-rank-input]")) {
+    syncRankGate(card);
+    return;
+  }
+  if (card.querySelector('[data-live-submit="group"]') || card.querySelector(".student-group-card")) {
+    syncGroupSubmitGate(card);
+    return;
+  }
+  const submit = card.querySelector("[data-live-submit]");
+  if (!(submit instanceof HTMLButtonElement)) return;
+  if (card.querySelector(".qboard-slot")) {
+    submit.disabled = true;
+    submit.setAttribute("aria-disabled", "true");
+    return;
+  }
+  const textarea = card.querySelector("textarea[data-live-text]");
+  if (textarea instanceof HTMLTextAreaElement) {
+    const ready = textarea.value.trim() !== "";
+    submit.disabled = !ready;
+    submit.setAttribute("aria-disabled", ready ? "false" : "true");
+    return;
+  }
+  const numeric = card.querySelector("[data-live-value]");
+  if (numeric instanceof HTMLInputElement) {
+    const ready = numeric.value.trim() !== "";
+    submit.disabled = !ready;
+    submit.setAttribute("aria-disabled", ready ? "false" : "true");
+    return;
+  }
+  const artifact = card.querySelector("[data-artifact-kind]");
+  if (artifact instanceof HTMLElement) {
+    const locked = artifact.closest(".student-live-answer-controls")?.querySelector(
+      '[data-live-submit][disabled]'
+    );
+    if (locked) {
+      submit.disabled = true;
+      submit.setAttribute("aria-disabled", "true");
+      return;
+    }
+  }
+  const selected = card.querySelector("[data-live-choice].is-selected");
+  const ready = Boolean(selected);
+  submit.disabled = !ready;
+  submit.setAttribute("aria-disabled", ready ? "false" : "true");
+}
+
+registerLiveSubmitRefreshAfterImageGate(syncLifecycleSubmitAfterImageGate);
+
 /**
  * One-off server lines per item (a 409 conflict on a take-turns pick).
  * Cleared on the next successful write.
@@ -7060,9 +7120,6 @@ function applyResultsView(event) {
     }
   }
   paintLifecycleQuestionStack(lastStudentPayload);
-  if (typeof liveTiming.noteResultsView === "function") {
-    liveTiming.noteResultsView(event);
-  }
 }
 
 function applySurfaceShow(event) {
@@ -7312,27 +7369,6 @@ document.addEventListener("lloves-live-link", (event) => {
   setStudentReconnectBanner(!ok);
 });
 
-let liveTimingPortalProbeSent = false;
-
-/**
- * Once per tab, tell live timing whether Sentry can emit client spans.
- */
-function maybeNoteLivePortalProbe() {
-  if (liveTimingPortalProbeSent) return;
-  liveTimingPortalProbeSent = true;
-  const dsn = document.querySelector('meta[name="lloves-sentry-dsn"]')?.getAttribute?.("content")?.trim();
-  const rateRaw = document
-    .querySelector('meta[name="lloves-sentry-live-rate"]')
-    ?.getAttribute?.("content")
-    ?.trim();
-  const rate = rateRaw === "" || rateRaw == null ? NaN : Number(rateRaw);
-  liveTiming.notePortalProbe({
-    hasSdk: typeof globalThis.Sentry?.startInactiveSpan === "function",
-    hasDsn: Boolean(dsn),
-    liveRate: rate,
-  });
-}
-
 /**
  * Fetch and paint /api/student/state.
  * One poll is in flight. A fallback tick that overlaps it coalesces.
@@ -7353,6 +7389,7 @@ async function tick() {
     const params = new URLSearchParams();
     if (lastStateSeq >= 0) params.set("seq", String(lastStateSeq));
     if (lastPollStamp) params.set("stamp", lastPollStamp);
+    if (lastPrefetchStamp) params.set("prefetch_stamp", lastPrefetchStamp);
     if (lastTallyTouch) params.set("tally_touch", lastTallyTouch);
     if (lastSlideRev != null) params.set("slide_rev", String(lastSlideRev));
     const qs = params.toString() ? `?${params}` : "";
@@ -7390,6 +7427,7 @@ async function tick() {
     if (data.unchanged) {
       studentNewsTries = 0;
       if (data.stamp) lastPollStamp = String(data.stamp);
+    if (data.prefetch_stamp) lastPrefetchStamp = String(data.prefetch_stamp);
       if (data.state_seq != null) lastStateSeq = Number(data.state_seq);
       const nextTally = data.tally_touch ? String(data.tally_touch) : lastTallyTouch;
       if (
@@ -7500,8 +7538,7 @@ async function tick() {
     }
     // MCK-522: a full snapshot is painted; finish any publish waiting on it.
     liveTiming.noteSnapshot(data);
-    applyLivePrefetch(data);
-    maybeNoteLivePortalProbe();
+    if (Array.isArray(data.prefetch_cards)) applyLivePrefetch(data);
     if (data.status === "ended" || data.celebrate) {
       document.documentElement.dataset.liveClearCache = "1";
       void clearLiveQuestionHttpCache();

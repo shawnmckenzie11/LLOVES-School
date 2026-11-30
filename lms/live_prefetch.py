@@ -118,7 +118,22 @@ def prefetch_image_body(public: dict[str, Any]) -> dict[str, Any]:
         return {}
     out: dict[str, Any] = {}
     if isinstance(public.get("image_urls"), list) and public.get("image_urls"):
-        out["image_urls"] = public["image_urls"]
+        slim: list[dict[str, Any]] = []
+        for row in public["image_urls"]:
+            if isinstance(row, dict):
+                entry = {
+                    key: row[key]
+                    for key in ("url", "width", "height")
+                    if key in row and row[key] is not None and row[key] != ""
+                }
+                if entry.get("url"):
+                    slim.append(entry)
+            else:
+                url = str(row or "").strip()
+                if url:
+                    slim.append({"url": url})
+        if slim:
+            out["image_urls"] = slim
     url = str(public.get("image_url") or "").strip()
     if url and "image_urls" not in out:
         out["image_url"] = url
@@ -168,6 +183,14 @@ def prefetch_card_image_filenames(cards: list[dict[str, Any]]) -> set[str]:
             if _LIVE_IMAGE_NAME.match(name):
                 names.add(name.lower())
     return names
+
+
+def prefetch_cards_stamp(cards: list[dict[str, Any]]) -> str:
+    """Stable short stamp for a prefetch card list (MCK-569)."""
+    import hashlib
+
+    blob = json.dumps(cards, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
 def build_student_prefetch_cards(
@@ -231,24 +254,198 @@ def build_student_prefetch_cards(
     return cards
 
 
+_LIVE_HASH_IN_JSON = re.compile(
+    r"/api/classes/(?P<class>\d+)/live-question-images/(?P<name>[a-f0-9]{64}\.[a-z0-9]+)",
+    re.I,
+)
+
+# Process-wide allowlist entries keyed by (session, class, revision).
+_ALLOWLIST_CACHE: dict[tuple[int, int, int], frozenset[str]] = {}
+
+
+def reset_live_image_allowlist_cache_for_tests() -> None:
+    """Clear the in-process live image allowlist cache (unit tests only)."""
+    _ALLOWLIST_CACHE.clear()
+
+
+def _live_image_hashes_in_blob(blob: str, class_id: int) -> set[str]:
+    """Extract content-addressed live image filenames from JSON text."""
+    names: set[str] = set()
+    owner = int(class_id)
+    for match in _LIVE_HASH_IN_JSON.finditer(str(blob or "")):
+        try:
+            if int(match.group("class")) != owner:
+                continue
+        except (TypeError, ValueError):
+            continue
+        name = Path(match.group("name")).name
+        if _LIVE_IMAGE_NAME.match(name):
+            names.add(name.lower())
+    return names
+
+
+def _readonly_live_session_item_rows(school: SchoolDB, session_id: int) -> list[dict[str, Any]]:
+    """Read lifecycle rows for allowlist work without rank-display claims."""
+    with school._lock:
+        rows = school.conn.execute(
+            """
+            SELECT item_json, status, published_at, item_id, placement_key
+            FROM live_session_items
+            WHERE live_session_id = ?
+            ORDER BY sort_order ASC, id ASC
+            """,
+            (int(session_id),),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        out.append(
+            {
+                "item_json": row["item_json"],
+                "status": row["status"],
+                "published_at": row["published_at"],
+                "item_id": row["item_id"],
+                "placement_key": row["placement_key"],
+            }
+        )
+    return out
+
+
+def published_catalogue_refs_readonly(rows: list[dict[str, Any]]) -> set[str]:
+    """Published placement refs from readonly lifecycle rows."""
+    refs: set[str] = set()
+    for row in rows:
+        status = str(row.get("status") or "").strip().lower()
+        if status not in {"active", "closed"} and not row.get("published_at"):
+            continue
+        for field in ("item_id", "placement_key"):
+            token = str(row.get(field) or "").strip()
+            if token:
+                refs.add(token)
+    return refs
+
+
+def published_live_image_filenames_readonly(
+    school: SchoolDB,
+    session_id: int,
+    class_id: int,
+) -> set[str]:
+    """Published lifecycle image hashes without ``list_live_session_items`` side effects."""
+    names: set[str] = set()
+    for row in _readonly_live_session_item_rows(school, session_id):
+        status = str(row.get("status") or "").strip().lower()
+        if status not in {"active", "closed"} and not row.get("published_at"):
+            continue
+        blob = str(row.get("item_json") or "")
+        if not blob:
+            continue
+        names |= _live_image_hashes_in_blob(blob, class_id)
+    return names
+
+
+def prefetch_live_image_filenames_readonly(
+    school: SchoolDB,
+    session_id: int,
+    class_id: int,
+    *,
+    limit: int = 3,
+) -> set[str]:
+    """Upcoming prefetch image hashes without rank-display writes."""
+    session_row = school.get_live_session(int(session_id))
+    if session_row is None or session_row.get("status") != "active":
+        return set()
+    try:
+        session_class_id = int(session_row.get("class_id"))
+    except (TypeError, ValueError):
+        return set()
+    if session_class_id != int(class_id):
+        return set()
+    teacher = school.live_session_teacher_state_payload(session_id) or {}
+    current_stage = str(teacher.get("stage") or "").strip().lower()
+    metadata = school.live_class_metadata_for_session(int(session_id))
+    module = str(teacher.get("live_module") or "")
+    course = school._section_code_for_class(int(class_id))
+    published = published_catalogue_refs_readonly(
+        _readonly_live_session_item_rows(school, session_id)
+    )
+    names: set[str] = set()
+    for row in upcoming_prefetch_rows(
+        metadata,
+        published_refs=published,
+        current_stage=current_stage,
+        limit=limit,
+    ):
+        public = school._student_public_item_payload(
+            row,
+            class_id=int(class_id),
+            module=module,
+            course_code=course,
+        )
+        content = prefetch_image_body(public)
+        if not content:
+            continue
+        fake = {"content": content}
+        names |= prefetch_card_image_filenames([fake])
+    return names
+
+
+def build_live_student_image_allowlist(
+    school: SchoolDB,
+    session_id: int,
+    class_id: int,
+) -> frozenset[str]:
+    """Published plus prefetch image hashes for one active live session."""
+    sid = int(session_id)
+    cid = int(class_id)
+    rev = school.live_image_allowlist_revision(sid)
+    key = (sid, cid, rev)
+    cached = _ALLOWLIST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    allowed = published_live_image_filenames_readonly(school, sid, cid)
+    allowed |= prefetch_live_image_filenames_readonly(school, sid, cid)
+    frozen = frozenset(allowed)
+    stale = [entry for entry in _ALLOWLIST_CACHE if entry[0] == sid and entry[2] != rev]
+    for entry in stale:
+        _ALLOWLIST_CACHE.pop(entry, None)
+    _ALLOWLIST_CACHE[key] = frozen
+    return frozen
+
+
+def filenames_from_student_question_content(content: dict[str, Any]) -> set[str]:
+    """Content-addressed filenames referenced on one student question body."""
+    if not isinstance(content, dict):
+        return set()
+    body = prefetch_image_body(content)
+    if not body:
+        body = content
+    return prefetch_card_image_filenames([{"content": body}])
+
+
+def catchup_student_live_image_filenames(
+    school: SchoolDB,
+    class_id: int,
+    student_id: int,
+) -> frozenset[str]:
+    """Image hashes on this student's open catch-up links (read-only)."""
+    names: set[str] = set()
+    for link in school.list_catchup_links(int(class_id)):
+        token = str(link.get("token") or "").strip()
+        if not token:
+            continue
+        for question in school.catchup_questions(token, int(student_id)):
+            content = question.get("content")
+            if isinstance(content, dict):
+                names |= filenames_from_student_question_content(content)
+    return frozenset(names)
+
+
 def published_live_image_filenames(
     school: SchoolDB,
     session_id: int,
     class_id: int,
 ) -> set[str]:
-    """Content-addressed filenames exposed on published lifecycle rows."""
-    prefix = f"/api/classes/{int(class_id)}/live-question-images/"
-    names: set[str] = set()
-    for row in school.list_live_session_items(int(session_id)):
-        status = str(row.get("status") or "").strip().lower()
-        if status not in {"active", "closed"} and not row.get("published_at"):
-            continue
-        blob = json.dumps(row, default=str)
-        if prefix not in blob:
-            continue
-        for token in re.findall(re.escape(prefix) + r"([a-f0-9]{64}\.[a-z0-9]+)", blob, re.I):
-            names.add(Path(token).name.lower())
-    return names
+    """Compatibility wrapper for tests and older callers."""
+    return set(published_live_image_filenames_readonly(school, session_id, class_id))
 
 
 def student_allowed_content_addressed_live_images(
@@ -256,9 +453,5 @@ def student_allowed_content_addressed_live_images(
     session_id: int,
     class_id: int,
 ) -> set[str]:
-    """Filenames a student may warm-cache: published rows plus prefetch."""
-    allowed = published_live_image_filenames(school, session_id, class_id)
-    allowed |= prefetch_card_image_filenames(
-        build_student_prefetch_cards(school, session_id, class_id)
-    )
-    return allowed
+    """Compatibility wrapper returning the cached readonly allowlist."""
+    return set(build_live_student_image_allowlist(school, session_id, class_id))

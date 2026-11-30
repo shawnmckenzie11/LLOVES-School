@@ -98,7 +98,8 @@ class Mck569PrefetchTests(unittest.TestCase):
         )
         self.student.post("/student/mood", data={"mood": "good"})
         self.student.post("/student/character", data={"character": "fox"})
-
+        from live_prefetch import reset_live_image_allowlist_cache_for_tests
+        reset_live_image_allowlist_cache_for_tests()
 
     def _publish_image_on_item(self, url: str) -> None:
         """Mark one session item published with an image URL for access tests."""
@@ -266,6 +267,122 @@ class Mck569PrefetchTests(unittest.TestCase):
         self.assertIn(res.status_code, {302, 303})
         self.assertEqual(res.headers.get("Clear-Site-Data"), _CLEAR_SITE_DATA)
 
+
+    def test_live_image_get_skips_rank_display_writes(self) -> None:
+        """Content-addressed image GET uses the readonly allowlist only."""
+        from live_prefetch import reset_live_image_allowlist_cache_for_tests
+
+        reset_live_image_allowlist_cache_for_tests()
+        digest = hashlib.sha256(_PNG).hexdigest()
+        name = f"{digest}.png"
+        folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(_PNG)
+        url = f"/api/classes/{self.class_id}/live-question-images/{name}"
+        self._publish_image_on_item(url)
+        list_calls: list[int] = []
+        original_list = self.school.list_live_session_items
+
+        def tracking_list(session_id: int):
+            list_calls.append(int(session_id))
+            return original_list(session_id)
+
+        original_claim = self.school._claim_rank_display_order
+
+        def forbid_claim(*_args, **_kwargs):
+            raise AssertionError("rank display claim during image GET")
+
+        self.school.list_live_session_items = tracking_list
+        self.school._claim_rank_display_order = forbid_claim
+        try:
+            first = self.student.get(url)
+            second = self.student.get(url)
+        finally:
+            self.school.list_live_session_items = original_list
+            self.school._claim_rank_display_order = original_claim
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(list_calls, [])
+
+    def test_catchup_only_student_fetches_question_image(self) -> None:
+        """Catch-up identity without a live join can load hashes on catch-up cards."""
+        from catchup_session import establish_catchup_identity
+
+        digest = hashlib.sha256(_PNG).hexdigest()
+        name = f"{digest}.png"
+        folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(_PNG)
+        url = f"/api/classes/{self.class_id}/live-question-images/{name}"
+        self._publish_image_on_item(url)
+        session_row = self.school.get_live_session(self.session_id) or {}
+        run_key = str(session_row.get("run_key") or "")
+        teacher = self.school.live_session_teacher_state_payload(self.session_id) or {}
+        module = str(teacher.get("live_module") or "M1")
+        slot = str(teacher.get("live_slot") or "C1")
+        self.school.invalidate_live_session_code(self.session_id)
+        self.school.mint_open_catchup_link(self.class_id, run_key, module, slot)
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO participation_runs (class_id, run_key, is_real, auto_is_real, discarded)
+                VALUES (?, ?, 1, 1, 0)
+                """,
+                (self.class_id, run_key),
+            )
+            self.school.conn.execute(
+                """
+                INSERT INTO participation_items (
+                    class_id, run_key, live_module, live_slot, question_key,
+                    item_json, prompt_kind, offered_at
+                ) VALUES (?, ?, ?, ?, 'mck569-img', ?, 'mc', datetime('now'))
+                """,
+                (
+                    self.class_id,
+                    run_key,
+                    module,
+                    slot,
+                    json.dumps({"image_url": url}),
+                ),
+            )
+            self.school.conn.commit()
+        rows = self.school.game.conn.execute(
+            "SELECT id FROM students WHERE class_id = ? ORDER BY id",
+            (self.class_id,),
+        ).fetchall()
+        student_id = int(rows[0]["id"])
+        self.school.set_student_pin(self.class_id, student_id, "8024", pin_set_by="default")
+        catchup = self.app.test_client()
+        stamp = self.school.catchup_pin_stamp(self.class_id, student_id)
+        with catchup.session_transaction() as sess:
+            establish_catchup_identity(sess, self.school, self.class_id, student_id, stamp)
+            sess.pop("student_live_session_id", None)
+        self.assertEqual(catchup.get(url).status_code, 200)
+
+    def test_live_image_path_confined_against_symlink(self) -> None:
+        """Live dimension probes cannot follow symlinks outside the class folder."""
+        from question_image_figures import _resolve_image_path, reset_image_dimension_cache_for_tests
+
+        reset_image_dimension_cache_for_tests()
+        digest = hashlib.sha256(_PNG).hexdigest()
+        name = f"{digest}.png"
+        root = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
+        root.mkdir(parents=True, exist_ok=True)
+        outside = Path(self.school.data_dir) / "live-question-images" / "outside-secret.png"
+        outside.write_bytes(_PNG)
+        try:
+            (root / name).symlink_to(outside)
+        except OSError:
+            self.skipTest("symlink not supported on this filesystem")
+        url = f"/api/classes/{self.class_id}/live-question-images/{name}"
+        resolved = _resolve_image_path(
+            url,
+            class_id=self.class_id,
+            data_dir=Path(self.school.data_dir),
+            curriculum_root=None,
+        )
+        self.assertIsNone(resolved)
+
     def test_image_gate_js(self) -> None:
         """Headless JS covers closed card paint and rank submit after fallback."""
         node = LMS_DIR / "static" / "live_question_image_gate.test.mjs"
@@ -279,6 +396,68 @@ class Mck569PrefetchTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr or result.stdout)
         self.assertIn("ok", result.stdout)
 
+
+
+    def test_prefetch_cards_omitted_when_stamp_matches(self) -> None:
+        """Repeat polls omit prefetch_cards when the stamp is unchanged."""
+        first = self.student.get("/api/student/state")
+        data = first.get_json() or {}
+        stamp = data.get("prefetch_stamp")
+        self.assertTrue(stamp)
+        second = self.student.get(f"/api/student/state?prefetch_stamp={stamp}")
+        data2 = second.get_json() or {}
+        self.assertEqual(data2.get("prefetch_stamp"), stamp)
+        self.assertNotIn("prefetch_cards", data2)
+
+    def test_api_student_leave_clear_site_data(self) -> None:
+        """Explicit leave clears cached live images."""
+        res = self.student.post("/api/student/leave")
+        self.assertEqual(res.status_code, 204)
+        self.assertEqual(res.headers.get("Clear-Site-Data"), _CLEAR_SITE_DATA)
+
+    def test_it_staff_preview_hash_without_ownership(self) -> None:
+        """IT staff may load content-addressed images for classes they do not own."""
+        digest = hashlib.sha256(_PNG).hexdigest()
+        name = f"{digest}.png"
+        folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(_PNG)
+        it_user = self.school.register_staff("solutions@mckenzian.com")
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE users SET role = 'it' WHERE id = ?",
+                (int(it_user["id"]),),
+            )
+            self.school.conn.commit()
+        it_client = self.app.test_client()
+        it_client.get("/auth/google?portal=staff")
+        it_client.get(
+            "/auth/google/callback?email=solutions@mckenzian.com&name=IT"
+        )
+        verify = self.school.get_user_by_email("solutions@mckenzian.com")[
+            "verification_code"
+        ]
+        it_client.post("/verify-email", data={"code": verify})
+        url = f"/api/classes/{self.class_id}/live-question-images/{name}"
+        self.assertEqual(it_client.get(url).status_code, 200)
+
+
+    def test_per_seat_state_payload_bytes(self) -> None:
+        """Full student snapshot stays at or below the main-line 30-seat budget."""
+        from app import json_safe
+
+        payload = self.school.assemble_student_live_payload(
+            self.session_id, self.class_id, int(self.school.game.conn.execute(
+                "SELECT id FROM students WHERE class_id = ? ORDER BY id",
+                (self.class_id,),
+            ).fetchone()["id"]),
+        )
+        size = len(
+            json.dumps(json_safe(payload), separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+        self.assertLessEqual(size, 5090, msg=f"per-seat state {size} B exceeds main budget")
 
 if __name__ == "__main__":
     unittest.main()

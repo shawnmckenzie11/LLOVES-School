@@ -60,30 +60,32 @@ export function syncQuestionImagePaint(root) {
   }
 }
 
+/** Portal-owned submit readiness sync invoked after the image gate releases. */
+let submitRefreshAfterImageGate = null;
+
 /**
- * Reconcile Submit enabled state after the image gate releases its hold.
+ * Register the live card submit reconciler (student portal).
+ * @param {(card: HTMLElement) => void} fn
+ */
+export function registerLiveSubmitRefreshAfterImageGate(fn) {
+  submitRefreshAfterImageGate = typeof fn === "function" ? fn : null;
+}
+
+/**
+ * Hand control back to the card's existing readiness logic after the hold.
  * @param {HTMLElement} card
  * @param {HTMLButtonElement} submit
  */
-function refreshSubmitAfterImageGate(card, submit) {
-  const rankInput = card.querySelector("[data-rank-input]");
-  if (rankInput instanceof HTMLElement) {
-    const n = Number(rankInput.dataset.rankN) || 0;
-    const order = [...card.querySelectorAll("[data-rank-id]")].map(
-      (row) => row.getAttribute("data-rank-id") || ""
-    );
-    const ready = order.length === n && n > 0;
-    submit.disabled = !ready;
-    submit.setAttribute("aria-disabled", ready ? "false" : "true");
+function releaseSubmitAfterImageGate(card, submit) {
+  if (typeof submitRefreshAfterImageGate === "function") {
+    submitRefreshAfterImageGate(card);
     return;
   }
-  const selected = card.querySelector("[data-live-choice].is-selected");
-  const numeric = card.querySelector("[data-live-value]");
-  const numericReady =
-    numeric instanceof HTMLInputElement && numeric.value.trim() !== "";
-  const ready = Boolean(selected) || numericReady;
-  submit.disabled = !ready;
-  submit.setAttribute("aria-disabled", ready ? "false" : "true");
+  const prior = submit.dataset.imageGatePriorDisabled;
+  if (prior === "1" || prior === "0") {
+    submit.disabled = prior === "1";
+    submit.setAttribute("aria-disabled", prior === "1" ? "true" : "false");
+  }
 }
 
 /**
@@ -106,11 +108,12 @@ export function bindQuestionImageSubmitGate(card) {
     if (!open) return;
     open = false;
     delete submit.dataset.imageGateHold;
-    refreshSubmitAfterImageGate(card, submit);
+    releaseSubmitAfterImageGate(card, submit);
     images.forEach(markQuestionImagePainted);
   };
 
   submit.dataset.imageGateHold = "1";
+  submit.dataset.imageGatePriorDisabled = submit.disabled ? "1" : "0";
   if (!submit.disabled) {
     submit.disabled = true;
     submit.setAttribute("aria-disabled", "true");

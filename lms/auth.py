@@ -2134,6 +2134,7 @@ def register_auth_routes(app: Flask) -> None:
             if session.get("student_visit_token") == token:
                 clear_student_session_keys(session)
             resp = make_response("", 204)
+            resp.headers["Clear-Site-Data"] = '"cache"'
             if cookie_token == token:
                 clear_rejoin_cookie(resp)
             return resp
@@ -2141,6 +2142,7 @@ def register_auth_routes(app: Flask) -> None:
         _disconnect_student_live_if_bound()
         clear_student_session_keys(session)
         resp = make_response("", 204)
+        resp.headers["Clear-Site-Data"] = '"cache"'
         clear_rejoin_cookie(resp)
         return resp
 

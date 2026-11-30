@@ -174,6 +174,7 @@ def register_live(app, school, shared):
             overview_refresh_allowed,
         )
     _bound_student_class_id = shared._bound_student_class_id
+    # Catch-up image allowlist (no live join).
     _can_access_class_live_asset = shared._can_access_class_live_asset
     _content_questions_scope = shared._content_questions_scope
     _reject_basic_roster = shared._reject_basic_roster
@@ -182,6 +183,8 @@ def register_live(app, school, shared):
     _student_identity = shared._student_identity
     _student_live_context = shared._student_live_context
     _viewer_is_stmtg_tester = shared._viewer_is_stmtg_tester
+
+    from app import _catchup_student_for_class
 
     def _whiteboard_flags(session_id: int) -> tuple[bool, bool]:
         """Return ``(realtime, submit)`` for the caller of this live session.
@@ -1314,29 +1317,6 @@ def register_live(app, school, shared):
         """Drop cached live prefetch images when the session ends or the student signs out."""
         response.headers["Clear-Site-Data"] = '"cache"'
 
-    def _student_allowed_hash_images(live_id: int, class_id: int) -> set[str]:
-        """Per-request cache for content-addressed image allowlist (MCK-569)."""
-        from flask import g
-
-        cache = getattr(g, "_student_allowed_hash_images", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            g._student_allowed_hash_images = cache
-        key = (int(live_id), int(class_id))
-        if key not in cache:
-            try:
-                from live_prefetch import (
-                    student_allowed_content_addressed_live_images,
-                )
-            except ImportError:
-                from lms.live_prefetch import (
-                    student_allowed_content_addressed_live_images,
-                )
-            cache[key] = student_allowed_content_addressed_live_images(
-                school, int(live_id), int(class_id)
-            )
-        return cache[key]
-
     @bp.route(
         "/api/classes/<int:class_id>/live-question-images/<path:filename>"
     )
@@ -1359,10 +1339,11 @@ def register_live(app, school, shared):
             visibility = school.google_slide_image_visibility(int(class_id), filename)
             if visibility != "absent":
                 user = current_user()
-                owner = user is not None and school.teacher_owns_class(
-                    int(user["id"]), int(class_id)
+                staff_preview = user is not None and (
+                    str(user.get("role") or "").strip().lower() == "it"
+                    or school.teacher_owns_class(int(user["id"]), int(class_id))
                 )
-                if not owner:
+                if not staff_preview:
                     ctx = _student_live_context()
                     active = school.get_active_live_session_for_class(int(class_id))
                     try:
@@ -1403,10 +1384,21 @@ def register_live(app, school, shared):
                     response.set_etag(f"{stat.st_mtime_ns:x}-{stat.st_size:x}")
             elif is_content_addressed_live_image(safe_name):
                 user = current_user()
-                owner = user is not None and school.teacher_owns_class(
-                    int(user["id"]), int(class_id)
+                staff_preview = user is not None and (
+                    str(user.get("role") or "").strip().lower() == "it"
+                    or school.teacher_owns_class(int(user["id"]), int(class_id))
                 )
-                if not owner:
+                if not staff_preview:
+                    try:
+                        from live_prefetch import (
+                            build_live_student_image_allowlist,
+                            catchup_student_live_image_filenames,
+                        )
+                    except ImportError:
+                        from lms.live_prefetch import (
+                            build_live_student_image_allowlist,
+                            catchup_student_live_image_filenames,
+                        )
                     ctx = _student_live_context()
                     live_id = 0
                     if isinstance(ctx, dict) and int(ctx.get("class_id") or 0) == int(
@@ -1416,9 +1408,23 @@ def register_live(app, school, shared):
                             live_id = int(ctx.get("live_session_id") or 0)
                         except (TypeError, ValueError):
                             live_id = 0
-                    if live_id <= 0:
+                    allowed: set[str] = set()
+                    if live_id > 0:
+                        allowed = set(
+                            build_live_student_image_allowlist(
+                                school, live_id, int(class_id)
+                            )
+                        )
+                    else:
+                        student_id = _catchup_student_for_class(school, int(class_id))
+                        if student_id is not None:
+                            allowed = set(
+                                catchup_student_live_image_filenames(
+                                    school, int(class_id), int(student_id)
+                                )
+                            )
+                    if not allowed:
                         abort(404)
-                    allowed = _student_allowed_hash_images(live_id, int(class_id))
                     if safe_name.lower() not in allowed:
                         abort(404)
                 digest = safe_name.rsplit(".", 1)[0].lower()
@@ -2460,6 +2466,7 @@ def register_live(app, school, shared):
                         or ""
                     ),
                     unmatched=unmatched,
+                    client_prefetch_stamp=str(request.args.get("prefetch_stamp") or "").strip(),
                 )
             payload["display_time"] = school.live_session_display_time(int(class_id))
             payload["stamp"] = stamp

@@ -12975,6 +12975,7 @@ class SchoolDB(LovesDB):
         self._module_bank_mc_cache_misses = 0
         self._module_bank_mc_cache_enabled = True
         self._module_bank_mc_cache_ttl = float(self.MODULE_BANK_MC_CACHE_TTL_SECONDS)
+        self._live_image_allowlist_revision: dict[int, int] = {}
         try:
             self.purge_orphaned_attendance_participation()
         except Exception:  # noqa: BLE001 - orphan cleanup must not block boot
@@ -12991,6 +12992,17 @@ class SchoolDB(LovesDB):
             apply_mcf3m_m567_cartridge_banks(self)
         except Exception:  # noqa: BLE001 - bank apply must not block boot
             logger.exception("MCF3M module 5-7 cartridge bank apply failed")
+
+
+
+    def live_image_allowlist_revision(self, session_id: int) -> int:
+        """Monotonic revision for readonly live image allowlists on this worker."""
+        return int(self._live_image_allowlist_revision.get(int(session_id), 0))
+
+    def bump_live_image_allowlist_revision(self, session_id: int) -> None:
+        """Invalidate cached live image allowlists after publish lifecycle changes."""
+        sid = int(session_id)
+        self._live_image_allowlist_revision[sid] = self.live_image_allowlist_revision(sid) + 1
 
     def close(self) -> None:
         """Close both sqlite connections."""
@@ -25012,6 +25024,7 @@ class SchoolDB(LovesDB):
             self.conn.commit()
         if self.rank_display_order(item):
             self._clear_rank_display_pending(int(item["id"]))
+        self.bump_live_image_allowlist_revision(int(session_id))
         published = self.get_live_session_item(session_id, int(item["id"]))
         published_id = str(published.get("item_id") or "").strip().lower().replace(
             "-", "_"
@@ -25041,6 +25054,7 @@ class SchoolDB(LovesDB):
                 session_id, str(published.get("publish_mode") or "")
             )
         self._note_published_here(session_id, published)
+        self.bump_live_image_allowlist_revision(int(session_id))
         return published
 
     def _note_published_here(
@@ -57357,6 +57371,7 @@ class SchoolDB(LovesDB):
         participant_uuid: str = "",
         codename: str = "",
         unmatched: bool = False,
+        client_prefetch_stamp: str = "",
     ) -> dict[str, Any]:
         """Build the student home / ``/api/student/state`` snapshot.
 
@@ -57388,6 +57403,7 @@ class SchoolDB(LovesDB):
                 participant_uuid=participant_uuid,
                 codename=codename,
                 unmatched=unmatched,
+                client_prefetch_stamp=client_prefetch_stamp,
             )
         finally:
             end_poll_budget(token)
@@ -57514,6 +57530,7 @@ class SchoolDB(LovesDB):
         codename: str = "",
         unmatched: bool = False,
         shell_only: bool = False,
+        client_prefetch_stamp: str = "",
     ) -> dict[str, Any]:
         """Fill one student snapshot, stopping between slices at the budget.
 
@@ -57656,9 +57673,19 @@ class SchoolDB(LovesDB):
                 and session_row.get("status") == "active"
             ):
                 with _live_span("live.state", "live.state.build.prefetch"):
-                    payload["prefetch_cards"] = self.student_live_prefetch_cards(
+                    try:
+                        from live_prefetch import prefetch_cards_stamp
+                    except ImportError:
+                        from lms.live_prefetch import prefetch_cards_stamp
+
+                    cards = self.student_live_prefetch_cards(
                         int(live_session_id), int(class_id), limit=3
                     )
+                    stamp = prefetch_cards_stamp(cards)
+                    payload["prefetch_stamp"] = stamp
+                    prior = str(client_prefetch_stamp or "").strip()
+                    if prior != stamp:
+                        payload["prefetch_cards"] = cards
         self._stamp_student_run_key(payload, session_row)
         return payload
 
