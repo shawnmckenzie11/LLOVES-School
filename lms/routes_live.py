@@ -1309,6 +1309,10 @@ def register_live(app, school, shared):
             abort(403)
         return send_from_directory(MGS_TEMPLATES, "live_session_overlay.html")
 
+    def _clear_student_live_http_cache(response):
+        """Drop cached live prefetch images when the session ends or the student signs out."""
+        response.headers["Clear-Site-Data"] = '"cache"'
+
     @bp.route(
         "/api/classes/<int:class_id>/live-question-images/<path:filename>"
     )
@@ -1360,6 +1364,12 @@ def register_live(app, school, shared):
             path = school.live_question_image_path(int(class_id), filename)
             if path is None:
                 abort(404)
+            safe_name = Path(str(filename or "")).name
+            try:
+                from question_image_figures import is_content_addressed_live_image
+            except ImportError:
+                from lms.question_image_figures import is_content_addressed_live_image
+
             response = send_from_directory(path.parent, path.name)
             if visibility != "absent":
                 response.headers["Cache-Control"] = "private, max-age=300"
@@ -1367,6 +1377,13 @@ def register_live(app, school, shared):
                 if not etag:
                     stat = path.stat()
                     response.set_etag(f"{stat.st_mtime_ns:x}-{stat.st_size:x}")
+            elif is_content_addressed_live_image(safe_name):
+                digest = safe_name.rsplit(".", 1)[0].lower()
+                response.set_etag(digest)
+                response.cache_control.private = True
+                response.cache_control.max_age = 31536000
+                response.cache_control.immutable = True
+                response = response.make_conditional(request.environ)
         live_transaction_data(
             **{
                 "image.status": int(response.status_code),
@@ -1396,6 +1413,7 @@ def register_live(app, school, shared):
             )
         else:
             resp = redirect(dest)
+        _clear_student_live_http_cache(resp)
         clear_rejoin_cookie(resp)
         return resp
 
@@ -1410,7 +1428,7 @@ def register_live(app, school, shared):
             live_session_id: Session the client was polling.
         """
         _note_live_session_gone(live_session_id)
-        return jsonify(
+        resp = jsonify(
             {
                 "ok": True,
                 "status": "ended",
@@ -1423,6 +1441,8 @@ def register_live(app, school, shared):
                 ),
             }
         )
+        _clear_student_live_http_cache(resp)
+        return resp
 
     def _require_active_live_attendee(
         *,
@@ -2053,6 +2073,7 @@ def register_live(app, school, shared):
         clear_student_session_keys(session)
         resp = redirect(url_for("landing"))
         resp.headers["Cache-Control"] = "no-store"
+        _clear_student_live_http_cache(resp)
         clear_rejoin_cookie(resp)
         return resp
 

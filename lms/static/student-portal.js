@@ -22,6 +22,8 @@ import { mcResultsGraphHtml, numericResultsGraphHtml } from "/static/mc_results_
 import { compareQuestionPushOrder, questionPushLabel } from "/static/student_question_order.js";
 import { cardOwnsLivePrompt } from "/static/live_prompt_once.js";
 import { liveTiming } from "/static/live_timing.js";
+import { applyLivePrefetch, clearLiveQuestionHttpCache, registerLiveCacheClearOnUnload } from "/static/live_prefetch.js";
+import { syncQuestionImageSubmitGates } from "/static/live_question_image_gate.js";
 import { paintEyesUp } from "/static/eyes_up.js";
 import { noteBoardShow, noteBoardShowAll, syncPollFromPayload, syncShownBoards } from "/static/poll_board_show.js";
 import {
@@ -5197,6 +5199,8 @@ function paintLifecycleQuestionStack(payload) {
   syncArtifactGroupQLock();
   pinLifecycleStackAnchor();
   requestAnimationFrame(pinLifecycleStackAnchor);
+  syncQuestionImageSubmitGates(liveQuestionStackBody);
+  floatingCards.forEach((card) => syncQuestionImageSubmitGates(card));
 }
 
 /**
@@ -7461,6 +7465,11 @@ async function tick() {
     }
     // MCK-522: a full snapshot is painted; finish any publish waiting on it.
     liveTiming.noteSnapshot(data);
+    applyLivePrefetch(data);
+    if (data.status === "ended" || data.celebrate) {
+      document.documentElement.dataset.liveClearCache = "1";
+      void clearLiveQuestionHttpCache();
+    }
     setStudentReconnectBanner(false);
   } catch (_err) {
     if (statePainting) window.llovesSentryReport?.(_err, "student-state-paint");
@@ -7954,6 +7963,7 @@ const bootCodename = body && body.dataset ? body.dataset.codename : "";
 if (bootCodename) {
   setTabTitle(bootCodename);
 }
+registerLiveCacheClearOnUnload();
 
 
 document.getElementById("gamification-winner")?.addEventListener("click", (event) => {

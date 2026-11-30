@@ -32071,6 +32071,12 @@ class SchoolDB(LovesDB):
                 module=figure_module,
                 course_code=figure_course,
             )
+            public_content = self._enrich_live_card_image_figures(
+                public_content,
+                class_id=int(session_row["class_id"])
+                if session_row and session_row.get("class_id") not in (None, "")
+                else None,
+            )
             public_items.append(
                 {
                     "id": int(item["id"]),
@@ -57437,6 +57443,46 @@ class SchoolDB(LovesDB):
             end_poll_budget(token)
 
 
+    def _enrich_live_card_image_figures(
+        self, payload: dict[str, Any], *, class_id: int | None
+    ) -> dict[str, Any]:
+        """Attach stem image width/height when the bytes are on disk."""
+        if not isinstance(payload, dict) or class_id in (None, ""):
+            return payload if isinstance(payload, dict) else {}
+        try:
+            from question_image_figures import enrich_student_image_figures
+        except ImportError:
+            from lms.question_image_figures import enrich_student_image_figures
+
+        course = self._section_code_for_class(int(class_id))
+        curriculum_root = (
+            Path(__file__).resolve().parent.parent
+            / ".local-data"
+            / "curriculum"
+            / str(course).split("-")[0]
+        )
+        if not curriculum_root.is_dir():
+            curriculum_root = None
+        return enrich_student_image_figures(
+            payload,
+            class_id=int(class_id),
+            data_dir=Path(str(self.data_dir)),
+            curriculum_root=curriculum_root,
+        )
+
+    def student_live_prefetch_cards(
+        self, session_id: int, class_id: int, *, limit: int = 3
+    ) -> list[dict[str, Any]]:
+        """Next unpublished deck questions for the student prefetch channel."""
+        try:
+            from live_prefetch import build_student_prefetch_cards
+        except ImportError:
+            from lms.live_prefetch import build_student_prefetch_cards
+
+        return build_student_prefetch_cards(
+            self, int(session_id), int(class_id), limit=limit
+        )
+
     def _stamp_student_run_key(
         self, payload: dict[str, Any], session_row: dict[str, Any] | None
     ) -> None:
@@ -57603,6 +57649,16 @@ class SchoolDB(LovesDB):
                 key = ""
             if key:
                 payload["board_key"] = key
+        if not shell_only:
+            ensure_poll_budget()
+            if (
+                session_row is not None
+                and session_row.get("status") == "active"
+            ):
+                with _live_span("live.state", "live.state.build.prefetch"):
+                    payload["prefetch_cards"] = self.student_live_prefetch_cards(
+                        int(live_session_id), int(class_id), limit=3
+                    )
         self._stamp_student_run_key(payload, session_row)
         return payload
 
