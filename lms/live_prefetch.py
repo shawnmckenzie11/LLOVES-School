@@ -219,27 +219,30 @@ def _metadata_row_image_filenames(row: dict[str, Any], class_id: int) -> tuple[s
 def stage_prefetch_metadata_rows(
     metadata: dict[str, Any],
     current_stage: str,
+    *,
+    copy_rows: bool = False,
 ) -> list[dict[str, Any]]:
-    """All prefetchable catalogue rows on the teacher's stage (published or not)."""
+    """All prefetchable catalogue rows on the teacher's stage (published or not).
+
+    Args:
+        metadata: Live catalogue metadata.
+        current_stage: Teacher's active stage key.
+        copy_rows: When true, deep-copy each row before returning it.
+    """
     stage_key = str(current_stage or "").strip().lower()
-    rows = [
-        deepcopy(row)
-        for row in metadata.get("questions") or []
-        if isinstance(row, dict) and prefetchable_metadata_row(row)
-    ]
-    if not rows:
-        rows = [
-            deepcopy(row)
-            for row in metadata.get("items") or []
-            if isinstance(row, dict) and prefetchable_metadata_row(row)
-        ]
-    rows.sort(key=_placement_sort_key)
-    out: list[dict[str, Any]] = []
-    seen_refs: set[str] = set()
-    for row in rows:
+    pool = metadata.get("questions") or metadata.get("items") or []
+    candidates: list[dict[str, Any]] = []
+    for row in pool:
+        if not isinstance(row, dict) or not prefetchable_metadata_row(row):
+            continue
         row_stage = str(row.get("stage") or "").strip().lower()
         if stage_key and row_stage and row_stage != stage_key:
             continue
+        candidates.append(deepcopy(row) if copy_rows else row)
+    candidates.sort(key=_placement_sort_key)
+    out: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
+    for row in candidates:
         ref = prefetch_row_ref(row)
         if ref and ref in seen_refs:
             continue
@@ -258,7 +261,7 @@ def stage_image_channel_slices(
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Ordered placement ref and image basenames for one stage."""
     slices: list[tuple[str, tuple[str, ...]]] = []
-    for row in stage_prefetch_metadata_rows(metadata, current_stage):
+    for row in stage_prefetch_metadata_rows(metadata, current_stage, copy_rows=False):
         names = _metadata_row_image_filenames(row, int(class_id))
         if not names:
             continue
@@ -363,7 +366,7 @@ def build_student_prefetch_cards(
     module = str(teacher.get("live_module") or "")
     course = school._section_code_for_class(int(class_id))
     cards: list[dict[str, Any]] = []
-    for row in stage_prefetch_metadata_rows(meta, current_stage):
+    for row in stage_prefetch_metadata_rows(meta, current_stage, copy_rows=True):
         public = school._student_public_item_payload(
             row,
             class_id=int(class_id),
@@ -479,7 +482,7 @@ def prefetch_live_image_filenames_readonly(
     teacher_state: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> set[str]:
-    """Stage image hashes for allowlist work (metadata, no rank-display writes)."""
+    """Stage image hashes for allowlist work (student-safe, no rank writes)."""
     session_row = school.get_live_session(int(session_id))
     if session_row is None or session_row.get("status") != "active":
         return set()
@@ -500,10 +503,39 @@ def prefetch_live_image_filenames_readonly(
         if isinstance(metadata, dict)
         else school.live_class_metadata_for_session(int(session_id))
     )
+    module = str(teacher.get("live_module") or "")
+    course = school._section_code_for_class(int(class_id))
     names: set[str] = set()
-    for _, filenames in stage_image_channel_slices(meta, int(class_id), current_stage):
-        names.update(filenames)
+    for row in stage_prefetch_metadata_rows(meta, current_stage, copy_rows=False):
+        for name in _student_safe_image_filenames_from_catalogue_row(
+            school,
+            row,
+            class_id=int(class_id),
+            module=module,
+            course=course,
+        ):
+            names.add(name)
+        if len(names) >= PREFETCH_STAGE_IMAGE_CAP:
+            break
     return names
+
+
+def _student_safe_image_filenames_from_catalogue_row(
+    school: SchoolDB,
+    row: dict[str, Any],
+    *,
+    class_id: int,
+    module: str,
+    course: str,
+) -> tuple[str, ...]:
+    """Image basenames visible on the student card (teacher-only fields stripped)."""
+    public = school._student_public_item_payload(
+        row,
+        class_id=int(class_id),
+        module=str(module or ""),
+        course_code=str(course or ""),
+    )
+    return tuple(sorted(filenames_from_student_question_content(public)))
 
 
 def build_live_student_image_allowlist(

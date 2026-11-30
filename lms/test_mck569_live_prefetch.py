@@ -225,6 +225,76 @@ class Mck569PrefetchTests(unittest.TestCase):
         res = self.student.get(url)
         self.assertIn(res.status_code, {403, 404})
 
+    def test_teacher_only_solution_image_not_on_student_allowlist(self) -> None:
+        """Stage prefetch allowlist must not admit teacher-only solution images."""
+        from live_prefetch import (
+            _metadata_row_image_filenames,
+            build_live_student_image_allowlist,
+            prefetch_live_image_filenames_readonly,
+            reset_live_image_allowlist_cache_for_tests,
+        )
+
+        reset_live_image_allowlist_cache_for_tests()
+        public_bytes = _PNG + b"public"
+        secret_bytes = _PNG + b"secret"
+        public_name = f"{hashlib.sha256(public_bytes).hexdigest()}.png"
+        secret_name = f"{hashlib.sha256(secret_bytes).hexdigest()}.png"
+        folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / public_name).write_bytes(public_bytes)
+        (folder / secret_name).write_bytes(secret_bytes)
+        public_url = f"/api/classes/{self.class_id}/live-question-images/{public_name}"
+        secret_url = f"/api/classes/{self.class_id}/live-question-images/{secret_name}"
+        teacher = self.school.live_session_teacher_state_payload(self.session_id) or {}
+        stage = str(teacher.get("stage") or "").strip()
+        probe_row = {
+            "item_id": "mck569:secret-key-img",
+            "placement_key": "mck569:secret-key-img",
+            "stage": stage,
+            "type": "mc",
+            "text": "Pick the graph.",
+            "options": ["A", "B", "C", "D"],
+            "image_url": public_url,
+            "key": {"choice": "B", "image_url": secret_url, "text": "solution"},
+        }
+        self.assertIn(
+            secret_name,
+            _metadata_row_image_filenames(probe_row, self.class_id),
+            msg="raw catalogue row references the teacher-only image",
+        )
+        original_meta = self.school.live_class_metadata_for_session
+
+        def merged_metadata(session_id: int) -> dict:
+            base = original_meta(session_id)
+            merged = dict(base)
+            merged["questions"] = list(base.get("questions") or []) + [probe_row]
+            return merged
+
+        self.school.live_class_metadata_for_session = merged_metadata
+        try:
+            reset_live_image_allowlist_cache_for_tests()
+            readonly = prefetch_live_image_filenames_readonly(
+                self.school,
+                self.session_id,
+                self.class_id,
+            )
+            lowered = {name.lower() for name in readonly}
+            self.assertIn(public_name.lower(), lowered)
+            self.assertNotIn(secret_name.lower(), lowered)
+            allowed = build_live_student_image_allowlist(
+                self.school,
+                self.session_id,
+                self.class_id,
+            )
+            self.assertIn(public_name.lower(), {n.lower() for n in allowed})
+            self.assertNotIn(secret_name.lower(), {n.lower() for n in allowed})
+            self.assertEqual(self.student.get(public_url).status_code, 200)
+            self.assertIn(self.student.get(secret_url).status_code, {403, 404})
+        finally:
+            self.school.live_class_metadata_for_session = original_meta
+            reset_live_image_allowlist_cache_for_tests()
+
+
     def test_sign_out_clear_site_data(self) -> None:
         """Celebration sign-out and logout send Clear-Site-Data."""
         done = self.student.post("/student/celebration-done")
