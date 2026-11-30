@@ -52,6 +52,31 @@ _CACHE_CONTROL_IMMUTABLE = "private, max-age=31536000, immutable"
 _CLEAR_SITE_DATA = '"cache"'
 
 
+
+
+def _mck569_allowlist_worker(
+    db_path: str,
+    data_dir: str,
+    session_id: int,
+    class_id: int,
+    image_name: str,
+    label: str,
+    seen,
+) -> None:
+    """Spawn target: build allowlist in an isolated process."""
+    from pathlib import Path
+
+    from live_prefetch import build_live_student_image_allowlist
+    from school_db import SchoolDB
+
+    school = SchoolDB(Path(db_path), Path(data_dir), live_database_url="")
+    try:
+        allowed = build_live_student_image_allowlist(school, session_id, class_id)
+        seen[label] = image_name.lower() in allowed
+    finally:
+        school.close()
+
+
 class Mck569PrefetchTests(unittest.TestCase):
     """Prefetch payload shape and image cache headers."""
 
@@ -101,9 +126,14 @@ class Mck569PrefetchTests(unittest.TestCase):
         from live_prefetch import reset_live_image_allowlist_cache_for_tests
         reset_live_image_allowlist_cache_for_tests()
 
-    def _publish_image_on_item(self, url: str) -> None:
+    def _publish_image_on_item_in_school(self, school, url: str) -> None:
+        """Publish one image item on a secondary school handle."""
+        self._publish_image_on_item(url, school=school)
+
+    def _publish_image_on_item(self, url: str, school=None) -> None:
         """Mark one session item published with an image URL for access tests."""
-        items = self.school.list_live_session_items(self.session_id)
+        db = school or self.school
+        items = db.list_live_session_items(self.session_id)
         self.assertTrue(items, msg="expected seeded lifecycle rows")
         item_id = int(items[0]["id"])
         payload = items[0]
@@ -115,8 +145,8 @@ class Mck569PrefetchTests(unittest.TestCase):
         else:
             body = {}
         body["image_url"] = url
-        with self.school._lock:
-            self.school.conn.execute(
+        with db._lock:
+            db.conn.execute(
                 """
                 UPDATE live_session_items
                 SET item_json = ?, status = 'active', published_at = datetime('now')
@@ -124,7 +154,7 @@ class Mck569PrefetchTests(unittest.TestCase):
                 """,
                 (json.dumps(body), item_id),
             )
-            self.school.conn.commit()
+            db.conn.commit()
 
 
     def tearDown(self) -> None:
@@ -148,8 +178,11 @@ class Mck569PrefetchTests(unittest.TestCase):
             self.assertNotIn(field, body)
 
     def test_state_prefetch_cards_have_no_text_fields(self) -> None:
-        """``/state`` prefetch rows expose image URLs only."""
-        res = self.student.get("/api/student/state")
+        """Prefetch endpoint rows expose image URLs only (not embedded in /state)."""
+        state = self.student.get("/api/student/state")
+        self.assertEqual(state.status_code, 200)
+        self.assertNotIn("prefetch_cards", state.get_json() or {})
+        res = self.student.get("/api/student/prefetch-cards")
         self.assertEqual(res.status_code, 200)
         cards = (res.get_json() or {}).get("prefetch_cards")
         self.assertIsInstance(cards, list)
@@ -398,15 +431,15 @@ class Mck569PrefetchTests(unittest.TestCase):
 
 
 
-    def test_prefetch_cards_omitted_when_stamp_matches(self) -> None:
-        """Repeat polls omit prefetch_cards when the stamp is unchanged."""
+    def test_prefetch_ch_omitted_when_channel_matches(self) -> None:
+        """Repeat polls omit prefetch_ch when the client already has the channel."""
         first = self.student.get("/api/student/state")
         data = first.get_json() or {}
-        stamp = data.get("prefetch_stamp")
-        self.assertTrue(stamp)
-        second = self.student.get(f"/api/student/state?prefetch_stamp={stamp}")
+        channel = data.get("prefetch_ch")
+        self.assertTrue(channel)
+        second = self.student.get(f"/api/student/state?prefetch_ch={channel}")
         data2 = second.get_json() or {}
-        self.assertEqual(data2.get("prefetch_stamp"), stamp)
+        self.assertNotIn("prefetch_ch", data2)
         self.assertNotIn("prefetch_cards", data2)
 
     def test_api_student_leave_clear_site_data(self) -> None:
@@ -460,32 +493,44 @@ class Mck569PrefetchTests(unittest.TestCase):
         self.assertLessEqual(size, 5090, msg=f"per-seat state {size} B exceeds main budget")
 
 
-    def test_live_image_allowlist_cross_worker_stamp(self) -> None:
-        """A publish visible in sqlite invalidates allowlists on other workers."""
-        from live_prefetch import (
-            _ALLOWLIST_CACHE,
-            build_live_student_image_allowlist,
-            reset_live_image_allowlist_cache_for_tests,
-        )
 
-        reset_live_image_allowlist_cache_for_tests()
+    def test_live_image_allowlist_two_process_read(self) -> None:
+        """Each OS process builds allowlists from sqlite (no shared module cache)."""
+        import multiprocessing as mp
+
+        from school_db import SchoolDB
+
         digest = hashlib.sha256(_PNG).hexdigest()
         name = f"{digest}.png"
         folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / name).write_bytes(_PNG)
         url = f"/api/classes/{self.class_id}/live-question-images/{name}"
-        stamp_before = self.school.live_session_image_allowlist_stamp(self.session_id)
-        key_before = (self.session_id, self.class_id, *stamp_before)
-        _ALLOWLIST_CACHE[key_before] = frozenset()
-        build_live_student_image_allowlist(self.school, self.session_id, self.class_id)
         self._publish_image_on_item(url)
-        reset_live_image_allowlist_cache_for_tests()
-        allowed = build_live_student_image_allowlist(
-            self.school, self.session_id, self.class_id
-        )
-        self.assertIn(name.lower(), allowed)
+        db_path = self.school.db_path
+        data_dir = self.school.data_dir
+        session_id = self.session_id
+        class_id = self.class_id
+        manager = mp.Manager()
+        seen = manager.dict()
+
+        ctx = mp.get_context("spawn")
+        workers = [
+            ctx.Process(
+                target=_mck569_allowlist_worker,
+                args=(str(db_path), str(data_dir), session_id, class_id, name, f"w{i}", seen),
+            )
+            for i in range(2)
+        ]
+        for proc in workers:
+            proc.start()
+        for proc in workers:
+            proc.join(timeout=60)
+            self.assertEqual(proc.exitcode, 0, msg=f"worker failed with {proc.exitcode}")
+        self.assertTrue(seen.get("w0"))
+        self.assertTrue(seen.get("w1"))
         self.assertEqual(self.student.get(url).status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

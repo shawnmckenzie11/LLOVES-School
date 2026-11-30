@@ -1,5 +1,6 @@
 /**
- * MCK-569: image paint tracking and optional Submit hold until images load.
+ * MCK-569: image paint tracking and card-level hold until images load.
+ * Submit readiness stays in student-portal.js (never touch button.disabled here).
  */
 
 export const IMAGE_SUBMIT_FALLBACK_MS = 4000;
@@ -74,22 +75,15 @@ export function registerLiveSubmitRefreshAfterImageGate(fn) {
 /**
  * Hand control back to the card's existing readiness logic after the hold.
  * @param {HTMLElement} card
- * @param {HTMLButtonElement} submit
  */
-function releaseSubmitAfterImageGate(card, submit) {
+function releaseSubmitAfterImageGate(card) {
   if (typeof submitRefreshAfterImageGate === "function") {
     submitRefreshAfterImageGate(card);
-    return;
-  }
-  const prior = submit.dataset.imageGatePriorDisabled;
-  if (prior === "1" || prior === "0") {
-    submit.disabled = prior === "1";
-    submit.setAttribute("aria-disabled", prior === "1" ? "true" : "false");
   }
 }
 
 /**
- * Hold Submit while images load when a button is present; never enable Submit alone.
+ * Hold the card (dataset.imageGateHold) while images load; portal owns Submit.
  * @param {HTMLElement} card
  */
 export function bindQuestionImageSubmitGate(card) {
@@ -107,17 +101,13 @@ export function bindQuestionImageSubmitGate(card) {
   const release = () => {
     if (!open) return;
     open = false;
-    delete submit.dataset.imageGateHold;
-    releaseSubmitAfterImageGate(card, submit);
+    delete card.dataset.imageGateHold;
+    releaseSubmitAfterImageGate(card);
     images.forEach(markQuestionImagePainted);
   };
 
-  submit.dataset.imageGateHold = "1";
-  submit.dataset.imageGatePriorDisabled = submit.disabled ? "1" : "0";
-  if (!submit.disabled) {
-    submit.disabled = true;
-    submit.setAttribute("aria-disabled", "true");
-  }
+  card.dataset.imageGateHold = "1";
+  releaseSubmitAfterImageGate(card);
 
   syncQuestionImagePaint(card);
   let pending = 0;
@@ -150,7 +140,7 @@ export function bindQuestionImageSubmitGate(card) {
     release();
     return;
   }
-  window.setTimeout(release, IMAGE_SUBMIT_FALLBACK_MS);
+  globalThis.setTimeout(release, IMAGE_SUBMIT_FALLBACK_MS);
 }
 
 /**

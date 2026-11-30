@@ -22,12 +22,17 @@ import { mcResultsGraphHtml, numericResultsGraphHtml } from "/static/mc_results_
 import { compareQuestionPushOrder, questionPushLabel } from "/static/student_question_order.js";
 import { cardOwnsLivePrompt } from "/static/live_prompt_once.js";
 import { liveTiming } from "/static/live_timing.js";
-import { applyLivePrefetch, clearLiveQuestionHttpCache, registerLiveCacheClearOnUnload } from "/static/live_prefetch.js";
+import { applyLivePrefetch, clearLiveQuestionHttpCache, fetchLivePrefetchCards, registerLiveCacheClearOnUnload } from "/static/live_prefetch.js";
 import {
   registerLiveSubmitRefreshAfterImageGate,
   syncQuestionImagePaint,
   syncQuestionImageSubmitGates,
 } from "/static/live_question_image_gate.js";
+import {
+  paintSubmitDisabled,
+  questionImagesReady,
+  submitReadyWithImages,
+} from "/static/live_submit_readiness.js";
 import { paintEyesUp } from "/static/eyes_up.js";
 import { noteBoardShow, noteBoardShowAll, syncPollFromPayload, syncShownBoards } from "/static/poll_board_show.js";
 import {
@@ -596,7 +601,7 @@ const liveSubmitInFlight = new Set();
 /** @type {number} */
 let lastStateSeq = -1;
 let lastPollStamp = "";
-let lastPrefetchStamp = "";
+let lastPrefetchCh = "";
 let lastTallyTouch = "";
 let lastSlideRev = null;
 /** One student /state at a time. A second tick waits until it finishes. */
@@ -3542,9 +3547,8 @@ function syncRankGate(card) {
   const order = rankOrderFromCard(card);
   const submit = card.querySelector("[data-live-submit]");
   if (submit instanceof HTMLButtonElement) {
-    const ready = order.length === n && n > 0;
-    submit.disabled = !ready;
-    submit.setAttribute("aria-disabled", ready ? "false" : "true");
+    const logicReady = order.length === n && n > 0;
+    paintSubmitDisabled(submit, submitReadyWithImages(card, logicReady));
   }
   const lockBtn = card.querySelector('[data-race-lock="1"]');
   if (lockBtn instanceof HTMLButtonElement) {
@@ -4477,7 +4481,9 @@ function syncGroupSubmitGate(card) {
   const phaseEl = card.querySelector("[data-group-phase]");
   if (phaseEl) phaseEl.textContent = groupSubmitPhaseLabel(phase);
   const submit = card.querySelector('[data-live-submit="group"]');
-  if (submit instanceof HTMLButtonElement) submit.disabled = phase !== "ready";
+  if (submit instanceof HTMLButtonElement) {
+    paintSubmitDisabled(submit, submitReadyWithImages(card, phase === "ready"));
+  }
 }
 
 
@@ -4495,42 +4501,45 @@ function syncLifecycleSubmitAfterImageGate(card) {
     syncGroupSubmitGate(card);
     return;
   }
+  syncIndividualLifecycleSubmitGate(card);
+}
+
+/**
+ * Individual lifecycle Submit: MC, numeric, short answer, Artifact (no gate on disabled).
+ * @param {HTMLElement} card
+ */
+function syncIndividualLifecycleSubmitGate(card) {
+  if (!(card instanceof HTMLElement)) return;
   const submit = card.querySelector("[data-live-submit]");
   if (!(submit instanceof HTMLButtonElement)) return;
   if (card.querySelector(".qboard-slot")) {
-    submit.disabled = true;
-    submit.setAttribute("aria-disabled", "true");
+    paintSubmitDisabled(submit, false);
     return;
   }
+  const itemId = Number(card.dataset.liveCardId) || 0;
+  const pools = [lastStudentPayload?.active_questions, lastStudentPayload?.live_items];
+  let item = null;
+  for (const pool of pools) {
+    if (!Array.isArray(pool)) continue;
+    item = pool.find((row) => Number(row?.id) === itemId) || null;
+    if (item) break;
+  }
+  const content = item?.content || item?.prompt?.payload || {};
+  let logicReady = false;
   const textarea = card.querySelector("textarea[data-live-text]");
   if (textarea instanceof HTMLTextAreaElement) {
-    const ready = textarea.value.trim() !== "";
-    submit.disabled = !ready;
-    submit.setAttribute("aria-disabled", ready ? "false" : "true");
-    return;
-  }
-  const numeric = card.querySelector("[data-live-value]");
-  if (numeric instanceof HTMLInputElement) {
-    const ready = numeric.value.trim() !== "";
-    submit.disabled = !ready;
-    submit.setAttribute("aria-disabled", ready ? "false" : "true");
-    return;
-  }
-  const artifact = card.querySelector("[data-artifact-kind]");
-  if (artifact instanceof HTMLElement) {
-    const locked = artifact.closest(".student-live-answer-controls")?.querySelector(
-      '[data-live-submit][disabled]'
-    );
-    if (locked) {
-      submit.disabled = true;
-      submit.setAttribute("aria-disabled", "true");
-      return;
+    logicReady = textarea.value.trim() !== "";
+  } else {
+    const numeric = card.querySelector("[data-live-value]");
+    if (numeric instanceof HTMLInputElement) {
+      logicReady = numeric.value.trim() !== "";
+    } else if (card.querySelector("[data-artifact-kind]")) {
+      logicReady = !artifactGroupQLocked(content, lastStudentPayload, item);
+    } else {
+      logicReady = Boolean(card.querySelector("[data-live-choice].is-selected"));
     }
   }
-  const selected = card.querySelector("[data-live-choice].is-selected");
-  const ready = Boolean(selected);
-  submit.disabled = !ready;
-  submit.setAttribute("aria-disabled", ready ? "false" : "true");
+  paintSubmitDisabled(submit, submitReadyWithImages(card, logicReady));
 }
 
 registerLiveSubmitRefreshAfterImageGate(syncLifecycleSubmitAfterImageGate);
@@ -6005,7 +6014,10 @@ function syncArtifactGroupQLock() {
     const item = questions.find(
       (row) => Number(row?.prompt?.id) === Number(payload.prompt?.id)
     );
-    shellBtn.disabled = artifactGroupQLocked(content, payload, item);
+    const shellCard = shellBtn.closest("[data-live-card-id]");
+    shellBtn.disabled =
+      artifactGroupQLocked(content, payload, item) ||
+      !(shellCard instanceof HTMLElement ? questionImagesReady(shellCard) : true);
   }
   document.querySelectorAll("[data-artifact-kind][data-group-q]").forEach((root) => {
     const card = root.closest("[data-live-card-id]");
@@ -6023,7 +6035,8 @@ function syncArtifactGroupQLock() {
       {};
     const btn = root.querySelector("#prompt-artifact-submit, [data-live-submit], .prompt-submit");
     if (btn instanceof HTMLButtonElement) {
-      btn.disabled = artifactGroupQLocked(content, payload, item);
+      const cardReady = card instanceof HTMLElement ? questionImagesReady(card) : true;
+      btn.disabled = artifactGroupQLocked(content, payload, item) || !cardReady;
     }
   });
 }
@@ -7433,6 +7446,17 @@ function maybeNoteLivePortalProbe() {
  * Busy / shed JSON keeps the last frame, backs off, and does not navigate.
  * LiveNewsWire calls this for a light catch-up. It does not reload.
  */
+/**
+ * Warm HTTP cache when the prefetch channel changes.
+ * @param {string} channel
+ */
+async function maybeRefreshLivePrefetch(channel) {
+  const token = String(channel || "").trim();
+  if (!token || token === lastPrefetchCh) return;
+  lastPrefetchCh = token;
+  await fetchLivePrefetchCards();
+}
+
 async function tick() {
   if (studentPollInFlight) {
     studentPollQueued = true;
@@ -7447,7 +7471,7 @@ async function tick() {
     const params = new URLSearchParams();
     if (lastStateSeq >= 0) params.set("seq", String(lastStateSeq));
     if (lastPollStamp) params.set("stamp", lastPollStamp);
-    if (lastPrefetchStamp) params.set("prefetch_stamp", lastPrefetchStamp);
+    if (lastPrefetchCh) params.set("prefetch_ch", lastPrefetchCh);
     if (lastTallyTouch) params.set("tally_touch", lastTallyTouch);
     if (lastSlideRev != null) params.set("slide_rev", String(lastSlideRev));
     const qs = params.toString() ? `?${params}` : "";
@@ -7485,7 +7509,7 @@ async function tick() {
     if (data.unchanged) {
       studentNewsTries = 0;
       if (data.stamp) lastPollStamp = String(data.stamp);
-      if (data.prefetch_stamp) lastPrefetchStamp = String(data.prefetch_stamp);
+      if (data.prefetch_ch) void maybeRefreshLivePrefetch(String(data.prefetch_ch));
       if (data.state_seq != null) lastStateSeq = Number(data.state_seq);
       const nextTally = data.tally_touch ? String(data.tally_touch) : lastTallyTouch;
       if (
@@ -7596,7 +7620,7 @@ async function tick() {
     }
     // MCK-522: a full snapshot is painted; finish any publish waiting on it.
     liveTiming.noteSnapshot(data);
-    if (Array.isArray(data.prefetch_cards)) applyLivePrefetch(data);
+    if (data.prefetch_ch) void maybeRefreshLivePrefetch(String(data.prefetch_ch));
     if (data.status === "ended" || data.celebrate) {
       document.documentElement.dataset.liveClearCache = "1";
       void clearLiveQuestionHttpCache();
@@ -7888,6 +7912,9 @@ document.getElementById("live-response")?.addEventListener("click", (event) => {
         queueGroupDraft(card);
       } else {
         liveCardDrafts.set(`${Number(card.dataset.liveCardId)}:${action}`, next);
+        if (action === "individual") {
+          syncIndividualLifecycleSubmitGate(card);
+        }
         if (action === "group-pick") {
           const send = card.querySelector("[data-group-pick-send]");
           if (send instanceof HTMLButtonElement) send.disabled = false;
@@ -7986,6 +8013,10 @@ document.getElementById("live-response")?.addEventListener("input", (event) => {
     liveCardDrafts.set(key, { value: field.value });
   } else if (field instanceof HTMLTextAreaElement) {
     liveCardDrafts.set(key, { text: field.value });
+    syncIndividualLifecycleSubmitGate(card);
+  }
+  if (field instanceof HTMLInputElement && field.hasAttribute("data-live-value")) {
+    syncIndividualLifecycleSubmitGate(card);
   }
 });
 

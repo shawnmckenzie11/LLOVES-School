@@ -12999,6 +12999,11 @@ class SchoolDB(LovesDB):
         """Monotonic revision for readonly live image allowlists on this worker."""
         return int(self._live_image_allowlist_revision.get(int(session_id), 0))
 
+    def bump_live_image_allowlist_revision(self, session_id: int) -> None:
+        """Bump worker-local revision when allowlist inputs change outside item rows."""
+        sid = int(session_id)
+        self._live_image_allowlist_revision[sid] = self.live_image_allowlist_revision(sid) + 1
+
     def live_session_image_allowlist_stamp(self, session_id: int) -> tuple[int, str, int]:
         """Cheap DB marker for readonly live image allowlists (multi-worker safe).
 
@@ -43142,6 +43147,8 @@ class SchoolDB(LovesDB):
                 session_id, payload, chain_state=state, fire_open=False
             )
         stage_moved = str(payload.get("stage") or "") != str(prev_stage or "")
+        if stage_moved:
+            self.bump_live_image_allowlist_revision(int(session_id))
         if "page_number" not in kwargs and ("page_id" in kwargs or stage_moved):
             self._stamp_page_number_for_legacy_stage(
                 session_id, payload, prev_stage=prev_stage
@@ -57726,20 +57733,18 @@ class SchoolDB(LovesDB):
                 session_row is not None
                 and session_row.get("status") == "active"
             ):
-                with _live_span("live.state", "live.state.build.prefetch"):
+                with _live_span("live.state", "live.state.build.prefetch_ch"):
                     try:
-                        from live_prefetch import prefetch_cards_stamp
+                        from live_prefetch import student_prefetch_channel_token
                     except ImportError:
-                        from lms.live_prefetch import prefetch_cards_stamp
+                        from lms.live_prefetch import student_prefetch_channel_token
 
-                    cards = self.student_live_prefetch_cards(
-                        int(live_session_id), int(class_id), limit=3
+                    channel = student_prefetch_channel_token(
+                        self, int(live_session_id), int(class_id)
                     )
-                    stamp = prefetch_cards_stamp(cards)
-                    payload["prefetch_stamp"] = stamp
                     prior = str(client_prefetch_stamp or "").strip()
-                    if prior != stamp:
-                        payload["prefetch_cards"] = cards
+                    if prior != channel:
+                        payload["prefetch_ch"] = channel
         self._stamp_student_run_key(payload, session_row)
         return payload
 

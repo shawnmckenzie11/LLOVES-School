@@ -93,3 +93,21 @@ export function registerLiveCacheClearOnUnload() {
     if (marker === "1") void clearLiveQuestionHttpCache();
   });
 }
+
+/**
+ * Fetch prefetch cards from the dedicated channel (not /state).
+ * @returns {Promise<void>}
+ */
+export async function fetchLivePrefetchCards() {
+  try {
+    const res = await fetch("/api/student/prefetch-cards", {
+      credentials: "same-origin",
+      mode: "same-origin",
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    applyLivePrefetch(data);
+  } catch (_err) {
+    /* prefetch never blocks the portal */
+  }
+}

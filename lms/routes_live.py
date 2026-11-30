@@ -2466,7 +2466,7 @@ def register_live(app, school, shared):
                         or ""
                     ),
                     unmatched=unmatched,
-                    client_prefetch_stamp=str(request.args.get("prefetch_stamp") or "").strip(),
+                    client_prefetch_stamp=str(request.args.get("prefetch_ch") or request.args.get("prefetch_stamp") or "").strip(),
                 )
             payload["display_time"] = school.live_session_display_time(int(class_id))
             payload["stamp"] = stamp
@@ -2526,6 +2526,45 @@ def register_live(app, school, shared):
             }
         )
         return reply
+
+    @bp.route("/api/student/prefetch-cards")
+    @student_required
+    @_guard_live_poll
+    def student_prefetch_cards():
+        """Upcoming question images for HTTP warm-cache (separate from /state)."""
+        denied = _require_active_live_attendee(as_json=True)
+        if denied is not None:
+            return denied
+        ctx = _student_live_context()
+        if ctx is None or _bound_student_class_id(ctx) is None:
+            return jsonify({"ok": True, "prefetch_cards": [], "prefetch_ch": ""})
+        ident = _student_identity()
+        if ident is None:
+            return jsonify({"ok": True, "prefetch_cards": [], "prefetch_ch": ""})
+        _offering, class_id, student_id = ident
+        live_raw = (ctx or {}).get("live_session_id") or session.get(
+            "student_live_session_id"
+        )
+        try:
+            live_session_id = int(live_raw)
+        except (TypeError, ValueError):
+            return jsonify({"ok": True, "prefetch_cards": [], "prefetch_ch": ""})
+        try:
+            from live_prefetch import student_prefetch_channel_token
+        except ImportError:
+            from lms.live_prefetch import student_prefetch_channel_token
+        cards = school.student_live_prefetch_cards(
+            live_session_id, int(class_id), limit=3
+        )
+        channel = student_prefetch_channel_token(school, live_session_id, int(class_id))
+        return jsonify(
+            {
+                "ok": True,
+                "prefetch_cards": json_safe(cards),
+                "prefetch_ch": channel,
+            }
+        )
+
 
     @bp.route("/api/student/live-prompt")
     @student_required
