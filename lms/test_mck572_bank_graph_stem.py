@@ -115,6 +115,19 @@ class Mck572StemFigureTests(unittest.TestCase):
                 self.assertNotIn("secrets.png", str(shown.get("stem_html") or ""))
 
 
+
+    def test_malformed_percent_encoding_skips_without_raising(self) -> None:
+        """Invalid percent bytes in a static URL are skipped, not propagated."""
+        bad = "/static/a%ffb.png"
+        item = dict(_m6_graph_item())
+        item["image_paths"] = []
+        item["image_urls"] = [bad]
+        item["image_url"] = bad
+        shown, _missing = describe_question_images("MCF3M", 6, item)
+        self.assertEqual(_img_count(shown), 0)
+        self.assertEqual(_safe_stem_img_tag(bad), "")
+        self.assertNotIn("%ffb", str(shown.get("stem_html") or ""))
+
 def _shoot_ready() -> bool:
     """True when headless shoot prerequisites exist on this machine."""
     if not _SHOOT.is_file():

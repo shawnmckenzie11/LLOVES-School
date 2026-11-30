@@ -567,7 +567,10 @@ def _stem_img_src_allowed(url: str) -> bool:
     tail = raw[len(prefix) :]
     if _ENCODED_DOT_RE.search(tail):
         return False
-    decoded = unquote(tail, errors="strict").replace("\\", "/")
+    try:
+        decoded = unquote(tail, errors="strict").replace("\\", "/")
+    except (UnicodeDecodeError, ValueError):
+        return False
     if ".." in decoded or decoded.startswith("/"):
         return False
     parts = [part for part in decoded.split("/") if part not in {"", "."}]
