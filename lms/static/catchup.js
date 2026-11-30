@@ -373,4 +373,17 @@ async function postCatchupAnswer(form, data, card, submit) {
   }
 }
 
+/**
+ * Board Submit paints the same re-read counts. Values come from the
+ * server payload on the event. This never adds to the on-screen number.
+ */
+window.addEventListener("lloves-question-board-submitted", (event) => {
+  const payload = event.detail && event.detail.payload;
+  if (!payload || typeof payload !== "object") return;
+  paintCatchupProgress(payload);
+  if (payload.complete && payload.home_url) {
+    window.location.assign(String(payload.home_url));
+  }
+});
+
 mountCatchup();
