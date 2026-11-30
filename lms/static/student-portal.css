@@ -3142,10 +3142,13 @@ body.student-home.is-game-show-welcome .prompt-ack {
   border: 1px solid rgba(15, 23, 42, 0.12);
   border-radius: 8px;
   background: #e8eaed;
+  opacity: 1;
+}
+html.js-live-image-fade .live-question-image.is-full:not(.is-painted) {
   opacity: 0;
   transition: opacity 150ms ease;
 }
-.live-question-image.is-full.is-painted {
+html.js-live-image-fade .live-question-image.is-full.is-painted {
   opacity: 1;
 }
 .live-q-zoom-badge {

@@ -23,7 +23,7 @@ import { compareQuestionPushOrder, questionPushLabel } from "/static/student_que
 import { cardOwnsLivePrompt } from "/static/live_prompt_once.js";
 import { liveTiming } from "/static/live_timing.js";
 import { applyLivePrefetch, clearLiveQuestionHttpCache, registerLiveCacheClearOnUnload } from "/static/live_prefetch.js";
-import { syncQuestionImageSubmitGates } from "/static/live_question_image_gate.js";
+import { syncQuestionImagePaint, syncQuestionImageSubmitGates } from "/static/live_question_image_gate.js";
 import { paintEyesUp } from "/static/eyes_up.js";
 import { noteBoardShow, noteBoardShowAll, syncPollFromPayload, syncShownBoards } from "/static/poll_board_show.js";
 import {
@@ -179,6 +179,7 @@ const meRankValueEl = document.getElementById("me-rank-value");
 const meRankOfEl = document.getElementById("me-rank-of");
 const saveWorkBtn = document.getElementById("save-work");
 const saveWorkToast = document.getElementById("save-work-toast");
+document.documentElement.classList.add("js-live-image-fade");
 const body = document.body;
 const SAVE_WORK_OK = "Saved to your downloads.";
 /** @type {string} */
@@ -5199,8 +5200,12 @@ function paintLifecycleQuestionStack(payload) {
   syncArtifactGroupQLock();
   pinLifecycleStackAnchor();
   requestAnimationFrame(pinLifecycleStackAnchor);
+  syncQuestionImagePaint(liveQuestionStackBody);
   syncQuestionImageSubmitGates(liveQuestionStackBody);
-  floatingCards.forEach((card) => syncQuestionImageSubmitGates(card));
+  floatingCards.forEach((card) => {
+    syncQuestionImagePaint(card);
+    syncQuestionImageSubmitGates(card);
+  });
 }
 
 /**
@@ -7053,6 +7058,7 @@ function applyResultsView(event) {
     }
   }
   paintLifecycleQuestionStack(lastStudentPayload);
+  liveTiming.noteResultsView(event);
 }
 
 function applySurfaceShow(event) {
@@ -7302,6 +7308,27 @@ document.addEventListener("lloves-live-link", (event) => {
   setStudentReconnectBanner(!ok);
 });
 
+let liveTimingPortalProbeSent = false;
+
+/**
+ * Once per tab, tell live timing whether Sentry can emit client spans.
+ */
+function maybeNoteLivePortalProbe() {
+  if (liveTimingPortalProbeSent) return;
+  liveTimingPortalProbeSent = true;
+  const dsn = document.querySelector('meta[name="lloves-sentry-dsn"]')?.getAttribute?.("content")?.trim();
+  const rateRaw = document
+    .querySelector('meta[name="lloves-sentry-live-rate"]')
+    ?.getAttribute?.("content")
+    ?.trim();
+  const rate = rateRaw === "" || rateRaw == null ? NaN : Number(rateRaw);
+  liveTiming.notePortalProbe({
+    hasSdk: typeof globalThis.Sentry?.startInactiveSpan === "function",
+    hasDsn: Boolean(dsn),
+    liveRate: rate,
+  });
+}
+
 /**
  * Fetch and paint /api/student/state.
  * One poll is in flight. A fallback tick that overlaps it coalesces.
@@ -7412,6 +7439,10 @@ async function tick() {
       !data.retry &&
       !isLiveStateBusy(data)
     ) {
+      if (data.status === "ended" || studentSessionOver(data)) {
+        document.documentElement.dataset.liveClearCache = "1";
+        void clearLiveQuestionHttpCache();
+      }
       location.href = data.redirect;
       return;
     }
@@ -7466,6 +7497,7 @@ async function tick() {
     // MCK-522: a full snapshot is painted; finish any publish waiting on it.
     liveTiming.noteSnapshot(data);
     applyLivePrefetch(data);
+    maybeNoteLivePortalProbe();
     if (data.status === "ended" || data.celebrate) {
       document.documentElement.dataset.liveClearCache = "1";
       void clearLiveQuestionHttpCache();

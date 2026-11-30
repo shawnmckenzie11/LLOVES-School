@@ -7,6 +7,11 @@ import struct
 from pathlib import Path
 from typing import Any
 
+from board_snapshot import _confined_file
+
+_PROBE_HEADER_BYTES = 65_536
+_DIMENSION_CACHE: dict[str, tuple[int, int] | None] = {}
+
 _SHA256_FILE = re.compile(
     r"^/api/classes/(\d+)/live-question-images/([a-f0-9]{64})\.[a-z0-9]+$"
 )
@@ -90,15 +95,54 @@ def _resolve_image_path(
             return None
         if owner != int(class_id):
             return None
-        candidate = (
-            data_dir / "live-question-images" / str(owner) / Path(live.group(2)).name
-        )
+        name = Path(path).name
+        if not is_content_addressed_live_image(name):
+            return None
+        candidate = data_dir / "live-question-images" / str(owner) / name
         return candidate if candidate.is_file() else None
     cur = _CURRICULUM.match(path)
     if cur and curriculum_root is not None:
-        candidate = curriculum_root / cur.group(1)
-        return candidate if candidate.is_file() else None
+        rel = Path(cur.group(1))
+        if rel.is_absolute() or ".." in rel.parts:
+            return None
+        return _confined_file(curriculum_root / rel, curriculum_root)
     return None
+
+
+def _dimension_cache_key(url: str) -> str:
+    """Stable memo key; live images use the SHA-256 digest only."""
+    live = _SHA256_FILE.match(str(url or "").strip())
+    if live:
+        return f"live:{live.group(2)}"
+    return f"url:{url}"
+
+
+def _probe_image_header(path: Path) -> tuple[int, int] | None:
+    """Read only a prefix of ``path`` and return image dimensions when known."""
+    try:
+        with path.open("rb") as handle:
+            prefix = handle.read(_PROBE_HEADER_BYTES)
+    except OSError:
+        return None
+    return probe_image_size_bytes(prefix)
+
+
+def _cached_image_dimensions(url: str, path: Path | None) -> tuple[int, int] | None:
+    """Return dimensions for ``url``, memoized by digest for live image URLs."""
+    key = _dimension_cache_key(url)
+    if key in _DIMENSION_CACHE:
+        return _DIMENSION_CACHE[key]
+    if path is None:
+        _DIMENSION_CACHE[key] = None
+        return None
+    size = _probe_image_header(path)
+    _DIMENSION_CACHE[key] = size
+    return size
+
+
+def reset_image_dimension_cache_for_tests() -> None:
+    """Clear the in-process dimension memo (unit tests only)."""
+    _DIMENSION_CACHE.clear()
 
 
 def enrich_student_image_figures(
@@ -129,24 +173,14 @@ def enrich_student_image_figures(
     urls = _collect_image_urls(out)
     if not urls:
         return out
-    size_cache: dict[str, tuple[int, int] | None] = {}
-
     def dims_for(url: str) -> tuple[int, int] | None:
-        if url not in size_cache:
-            path = _resolve_image_path(
-                url,
-                class_id=class_id,
-                data_dir=data_dir,
-                curriculum_root=curriculum_root,
-            )
-            if path is None:
-                size_cache[url] = None
-            else:
-                try:
-                    size_cache[url] = probe_image_size_bytes(path.read_bytes())
-                except OSError:
-                    size_cache[url] = None
-        return size_cache[url]
+        path = _resolve_image_path(
+            url,
+            class_id=class_id,
+            data_dir=data_dir,
+            curriculum_root=curriculum_root,
+        )
+        return _cached_image_dimensions(url, path)
 
     figures = []
     for url in urls:

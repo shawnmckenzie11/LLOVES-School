@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,15 +24,32 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from app import create_app  # noqa: E402
 from live_prefetch import (  # noqa: E402
-    PREFETCH_CONTENT_KEYS,
+    PREFETCH_IMAGE_KEYS,
     PREFETCH_ROW_KEYS,
-    slim_prefetch_content,
+    build_student_prefetch_cards,
+    prefetch_image_body,
 )
 from live_prompt_feedback import TEACHER_ONLY_FIELDS  # noqa: E402
 
 _PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
+_TEXT_PAYLOAD_KEYS = frozenset(
+    {
+        "text",
+        "stem",
+        "title",
+        "prompt",
+        "question",
+        "options",
+        "choices",
+        "options_html",
+        "rank_options",
+        "text_html",
+    }
+)
+_CACHE_CONTROL_IMMUTABLE = "private, max-age=31536000, immutable"
+_CLEAR_SITE_DATA = '"cache"'
 
 
 class Mck569PrefetchTests(unittest.TestCase):
@@ -48,6 +67,7 @@ class Mck569PrefetchTests(unittest.TestCase):
         self.school = self.app.config["SCHOOL_DB"]
         self.school.activate_from_semester_json()
         teacher = self.school.register_staff("teacher@gmail.com")
+        self.teacher_id = int(teacher["id"])
         offering = self.school.assign_course(
             teacher_user_id=int(teacher["id"]),
             ontario_code="MCF3M",
@@ -79,95 +99,185 @@ class Mck569PrefetchTests(unittest.TestCase):
         self.student.post("/student/mood", data={"mood": "good"})
         self.student.post("/student/character", data={"character": "fox"})
 
+
+    def _publish_image_on_item(self, url: str) -> None:
+        """Mark one session item published with an image URL for access tests."""
+        items = self.school.list_live_session_items(self.session_id)
+        self.assertTrue(items, msg="expected seeded lifecycle rows")
+        item_id = int(items[0]["id"])
+        payload = items[0]
+        raw = payload.get("item_json")
+        if isinstance(raw, str) and raw.strip():
+            body = json.loads(raw)
+        elif isinstance(raw, dict):
+            body = dict(raw)
+        else:
+            body = {}
+        body["image_url"] = url
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE live_session_items
+                SET item_json = ?, status = 'active', published_at = datetime('now')
+                WHERE id = ?
+                """,
+                (json.dumps(body), item_id),
+            )
+            self.school.conn.commit()
+
+
     def tearDown(self) -> None:
         self.school.close()
         self.tmp.cleanup()
 
-    def test_prefetch_payload_keys_only(self) -> None:
-        """Prefetch rows expose an exact allowlist; no teacher-only fields."""
-        secret_blob = {
-            "key": "B",
-            "correct_answer": "42",
-            "correct_index": 1,
-            "rank_key": ["a", "b"],
-            "cement": "x",
-            "text": "Stem",
-            "options": ["A", "B"],
-            "type": "mc",
-        }
-        slim = slim_prefetch_content(secret_blob)
-        self.assertEqual(set(slim.keys()), set(slim.keys()) & PREFETCH_CONTENT_KEYS)
+    def test_prefetch_content_is_image_urls_only(self) -> None:
+        """Prefetch ``content`` never carries stem, choices, or other text fields."""
+        body = prefetch_image_body(
+            {
+                "stem": "Secret",
+                "choices": [{"label": "A", "correct": True}],
+                "image_url": "/api/classes/1/live-question-images/x.png",
+                "options_image_urls": ["/api/classes/1/live-question-images/y.png"],
+            }
+        )
+        self.assertEqual(set(body.keys()), set(body.keys()) & PREFETCH_IMAGE_KEYS)
+        for field in _TEXT_PAYLOAD_KEYS:
+            self.assertNotIn(field, body)
         for field in TEACHER_ONLY_FIELDS:
-            self.assertNotIn(field, slim)
-        blob = json.dumps(slim)
-        for forbidden in ('"correct"', '"pin"', '"join_code"', '"session_code"'):
-            self.assertNotIn(forbidden, blob)
+            self.assertNotIn(field, body)
 
-    def test_state_includes_prefetch_cards_without_secrets(self) -> None:
-        """Up to three upcoming cards ride /state without answer keys."""
+    def test_state_prefetch_cards_have_no_text_fields(self) -> None:
+        """``/state`` prefetch rows expose image URLs only."""
         res = self.student.get("/api/student/state")
         self.assertEqual(res.status_code, 200)
-        body = res.get_json()
-        cards = body.get("prefetch_cards")
+        cards = (res.get_json() or {}).get("prefetch_cards")
         self.assertIsInstance(cards, list)
         self.assertLessEqual(len(cards), 3)
         for row in cards:
             self.assertEqual(set(row.keys()), set(row.keys()) & PREFETCH_ROW_KEYS)
             content = row.get("content") or {}
-            self.assertEqual(
-                set(content.keys()), set(content.keys()) & PREFETCH_CONTENT_KEYS
-            )
-            for field in TEACHER_ONLY_FIELDS:
+            self.assertEqual(set(content.keys()), set(content.keys()) & PREFETCH_IMAGE_KEYS)
+            for field in _TEXT_PAYLOAD_KEYS:
                 self.assertNotIn(field, content)
+            blob = json.dumps(content)
+            for forbidden in ('"stem"', '"options"', '"choices"', '"rank_options"'):
+                self.assertNotIn(forbidden, blob)
 
     def test_content_addressed_live_image_cache(self) -> None:
         """SHA-256 live question images are private immutable with ETag 304."""
-        import hashlib
-
         digest = hashlib.sha256(_PNG).hexdigest()
         name = f"{digest}.png"
         folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / name).write_bytes(_PNG)
         url = f"/api/classes/{self.class_id}/live-question-images/{name}"
+        self._publish_image_on_item(url)
         first = self.student.get(url)
         self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers.get("Cache-Control"), _CACHE_CONTROL_IMMUTABLE)
         etag = first.headers.get("ETag", "")
-        cache = first.headers.get("Cache-Control", "")
-        self.assertIn("private", cache)
-        self.assertIn("immutable", cache)
-        self.assertIn("31536000", cache)
         self.assertIn(digest, etag)
         second = self.student.get(url, headers={"If-None-Match": etag})
         self.assertEqual(second.status_code, 304)
 
-    def test_other_class_cannot_fetch_live_question_image(self) -> None:
-        """Live question images stay scoped to the joined class."""
-        import hashlib
-
-        name = hashlib.sha256(_PNG).hexdigest() + ".png"
+    def test_unpublished_hash_image_denied_until_prefetch(self) -> None:
+        """Students cannot fetch arbitrary digests outside published or prefetch."""
+        digest = hashlib.sha256(_PNG).hexdigest()
+        name = f"{digest}.png"
         folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / name).write_bytes(_PNG)
-        other = self.class_id + 999_999
-        url = f"/api/classes/{other}/live-question-images/{name}"
+        url = f"/api/classes/{self.class_id}/live-question-images/{name}"
         res = self.student.get(url)
         self.assertIn(res.status_code, {403, 404})
 
     def test_sign_out_clear_site_data(self) -> None:
-        """Celebration sign-out clears cached live images."""
-        res = self.student.post("/student/celebration-done")
-        self.assertIn(res.status_code, {302, 403})
-        if res.status_code == 302:
-            self.assertIn("cache", res.headers.get("Clear-Site-Data", "").lower())
+        """Celebration sign-out and logout send Clear-Site-Data."""
+        done = self.student.post("/student/celebration-done")
+        if done.status_code == 302:
+            self.assertEqual(done.headers.get("Clear-Site-Data"), _CLEAR_SITE_DATA)
+        logout = self.student.get("/logout", follow_redirects=False)
+        self.assertIn(logout.status_code, {302, 303})
+        self.assertEqual(logout.headers.get("Clear-Site-Data"), _CLEAR_SITE_DATA)
 
-    def test_portal_wires_prefetch_and_gate(self) -> None:
-        """Student portal imports prefetch and image submit gate modules."""
-        portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
-        self.assertIn('from "/static/live_prefetch.js"', portal)
-        self.assertIn('from "/static/live_question_image_gate.js"', portal)
-        self.assertIn("applyLivePrefetch", portal)
-        self.assertIn("syncQuestionImageSubmitGates", portal)
+    def test_live_image_enrichment_uses_file_extension(self) -> None:
+        """SHA-256 live image URLs resolve to on-disk files and gain dimensions."""
+        from question_image_figures import enrich_student_image_figures, reset_image_dimension_cache_for_tests
+
+        reset_image_dimension_cache_for_tests()
+        digest = hashlib.sha256(_PNG).hexdigest()
+        name = f"{digest}.png"
+        folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(_PNG)
+        url = f"/api/classes/{self.class_id}/live-question-images/{name}"
+        out = enrich_student_image_figures(
+            {"image_url": url},
+            class_id=self.class_id,
+            data_dir=Path(self.school.data_dir),
+        )
+        figures = out.get("image_urls") or []
+        self.assertEqual(figures[0].get("width"), 1)
+        self.assertEqual(figures[0].get("height"), 1)
+
+    def test_curriculum_image_path_confined(self) -> None:
+        """Curriculum bank URLs cannot escape the cache root via ``..``."""
+        from question_image_figures import _resolve_image_path
+
+        root = Path(self.tmp.name) / "curriculum"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "safe.png").write_bytes(_PNG)
+        outside = Path(self.tmp.name) / "outside.png"
+        outside.write_bytes(_PNG)
+        ok = _resolve_image_path(
+            "/curriculum-bank-images/MCF3M/safe.png",
+            class_id=None,
+            data_dir=Path(self.school.data_dir),
+            curriculum_root=root,
+        )
+        self.assertIsNotNone(ok)
+        escaped = _resolve_image_path(
+            "/curriculum-bank-images/MCF3M/../outside.png",
+            class_id=None,
+            data_dir=Path(self.school.data_dir),
+            curriculum_root=root,
+        )
+        self.assertIsNone(escaped)
+
+    def test_prefetch_cards_reject_mismatched_class_id(self) -> None:
+        """Prefetch builder returns nothing when the session class disagrees."""
+        cards = build_student_prefetch_cards(
+            self.school,
+            self.session_id,
+            self.class_id + 99_999,
+        )
+        self.assertEqual(cards, [])
+
+    def test_landing_ended_clear_site_data(self) -> None:
+        """Landing after live end clears cached question images."""
+        anon = self.app.test_client()
+        res = anon.get("/?ended=1")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers.get("Clear-Site-Data"), _CLEAR_SITE_DATA)
+
+    def test_catchup_sign_out_clear_site_data(self) -> None:
+        """Catch-up sign-out redirect busts HTTP cache before the next student."""
+        res = self.student.get("/student/catchup/sign-out", follow_redirects=False)
+        self.assertIn(res.status_code, {302, 303})
+        self.assertEqual(res.headers.get("Clear-Site-Data"), _CLEAR_SITE_DATA)
+
+    def test_image_gate_js(self) -> None:
+        """Headless JS covers closed card paint and rank submit after fallback."""
+        node = LMS_DIR / "static" / "live_question_image_gate.test.mjs"
+        result = subprocess.run(
+            ["node", str(node)],
+            cwd=str(node.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr or result.stdout)
+        self.assertIn("ok", result.stdout)
 
 
 if __name__ == "__main__":

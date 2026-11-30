@@ -1590,6 +1590,7 @@ def _disconnect_student_live_if_bound() -> None:
         return
 
 
+
 def register_auth_routes(app: Flask) -> None:
     """Attach Google, verify, logout, and student-code routes."""
     try:
@@ -1833,6 +1834,7 @@ def register_auth_routes(app: Flask) -> None:
         _disconnect_student_live_if_bound()
         session.clear()
         resp = redirect(url_for("landing"))
+        resp.headers["Clear-Site-Data"] = '"cache"'
         clear_rejoin_cookie(resp)
         return resp
 

@@ -117,6 +117,7 @@ from app import (
     url_for,
     visit_token_from_request,
 )
+
 def register_live(app, school, shared):
     """Register live-class routes on the live blueprint.
 
@@ -1378,11 +1379,40 @@ def register_live(app, school, shared):
                     stat = path.stat()
                     response.set_etag(f"{stat.st_mtime_ns:x}-{stat.st_size:x}")
             elif is_content_addressed_live_image(safe_name):
+                user = current_user()
+                owner = user is not None and school.teacher_owns_class(
+                    int(user["id"]), int(class_id)
+                )
+                if not owner:
+                    ctx = _student_live_context()
+                    live_id = 0
+                    if isinstance(ctx, dict) and int(ctx.get("class_id") or 0) == int(
+                        class_id
+                    ):
+                        try:
+                            live_id = int(ctx.get("live_session_id") or 0)
+                        except (TypeError, ValueError):
+                            live_id = 0
+                    if live_id <= 0:
+                        abort(404)
+                    try:
+                        from live_prefetch import (
+                            student_allowed_content_addressed_live_images,
+                        )
+                    except ImportError:
+                        from lms.live_prefetch import (
+                            student_allowed_content_addressed_live_images,
+                        )
+                    allowed = student_allowed_content_addressed_live_images(
+                        school, live_id, int(class_id)
+                    )
+                    if safe_name.lower() not in allowed:
+                        abort(404)
                 digest = safe_name.rsplit(".", 1)[0].lower()
+                response.headers["Cache-Control"] = (
+                    "private, max-age=31536000, immutable"
+                )
                 response.set_etag(digest)
-                response.cache_control.private = True
-                response.cache_control.max_age = 31536000
-                response.cache_control.immutable = True
                 response = response.make_conditional(request.environ)
         live_transaction_data(
             **{
