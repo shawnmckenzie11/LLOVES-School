@@ -276,10 +276,114 @@ function mountCatchup() {
     if (submit instanceof HTMLButtonElement && submit.disabled) return;
     const answer = cardAnswer(card);
     if (!answer) return;
-    form.elements.namedItem("question_key").value = card.getAttribute("data-question-key") || "";
-    form.elements.namedItem("answer").value = answer;
-    form.submit();
+    const keyField = form.elements.namedItem("question_key");
+    const answerField = form.elements.namedItem("answer");
+    if (!(keyField instanceof HTMLInputElement) || !(answerField instanceof HTMLInputElement)) return;
+    keyField.value = card.getAttribute("data-question-key") || "";
+    answerField.value = answer;
+    if (submit instanceof HTMLButtonElement) submit.disabled = true;
+    void postCatchupAnswer(form, data, card, submit);
   });
 }
+
+/**
+ * Paint header, tab, and engagement numbers from a re-read submit reply.
+ * Values come from the server. This never adds to the on-screen number.
+ * @param {any} payload
+ */
+function paintCatchupProgress(payload) {
+  const body = payload && typeof payload === "object" ? payload : {};
+  const line = document.getElementById("catchup-progress-line");
+  if (line && Object.prototype.hasOwnProperty.call(body, "line")) {
+    const text = body.line == null ? "" : String(body.line);
+    line.textContent = text;
+    line.hidden = !text;
+  }
+  const tabs = body.tabs && typeof body.tabs === "object" ? body.tabs : {};
+  document.querySelectorAll("[data-catchup-tab]").forEach((btn) => {
+    const id = btn.getAttribute("data-catchup-tab") || "";
+    const count = btn.querySelector(".catchup-tab-count");
+    if (count && Object.prototype.hasOwnProperty.call(tabs, id)) {
+      count.textContent = String(tabs[id]);
+    }
+  });
+  const individual = document.getElementById("sd-individual-engagement");
+  if (individual && body.engagement != null) individual.textContent = String(body.engagement);
+  const group = document.getElementById("sd-group-engagement");
+  if (group && body.group_engagement != null) group.textContent = String(body.group_engagement);
+}
+
+/**
+ * Mark a just-answered card closed without reloading the page.
+ * @param {Element} card
+ * @param {string} tag
+ */
+function markCatchupCardAnswered(card, tag) {
+  card.classList.remove("is-active");
+  card.classList.add("is-closed");
+  const controls = card.querySelector(".student-live-answer-controls, .qboard-slot");
+  if (!controls) return;
+  const note = document.createElement("p");
+  note.className = "student-live-own-answer";
+  note.textContent = tag;
+  controls.replaceWith(note);
+}
+
+/**
+ * POST the answer, paint the re-read counts, and go home when the set is done.
+ * @param {HTMLFormElement} form
+ * @param {any} data
+ * @param {Element} card
+ * @param {Element} submit
+ */
+async function postCatchupAnswer(form, data, card, submit) {
+  let payload = null;
+  try {
+    const response = await fetch(form.action || window.location.href, {
+      method: "POST",
+      body: new FormData(form),
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+      },
+    });
+    const type = response.headers.get("content-type") || "";
+    if (type.includes("application/json")) {
+      payload = await response.json();
+    }
+    if (!response.ok) {
+      if (submit instanceof HTMLButtonElement) submit.disabled = false;
+      if (!payload) form.submit();
+      return;
+    }
+  } catch {
+    if (submit instanceof HTMLButtonElement) submit.disabled = false;
+    form.submit();
+    return;
+  }
+  if (!payload || typeof payload !== "object") {
+    form.submit();
+    return;
+  }
+  paintCatchupProgress(payload);
+  markCatchupCardAnswered(card, String(data.tag || ""));
+  if (payload.complete && payload.home_url) {
+    window.location.assign(String(payload.home_url));
+  }
+}
+
+/**
+ * Board Submit paints the same re-read counts. Values come from the
+ * server payload on the event. This never adds to the on-screen number.
+ */
+window.addEventListener("lloves-question-board-submitted", (event) => {
+  const payload = event.detail && event.detail.payload;
+  if (!payload || typeof payload !== "object") return;
+  paintCatchupProgress(payload);
+  if (payload.complete && payload.home_url) {
+    window.location.assign(String(payload.home_url));
+  }
+});
 
 mountCatchup();

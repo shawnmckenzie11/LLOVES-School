@@ -51,6 +51,7 @@ from app import (
     _same_origin_post,
     _start_live_and_wake,
     _student_post_live_end_destination,
+    _wants_json,
     abort,
     active_media_event,
     bind_student_session,
@@ -104,6 +105,7 @@ from app import (
     reward_title,
     send_from_directory,
     session,
+    set_dashboard_focus_catchup,
     set_rejoin_cookie,
     shutil,
     sqlite3,
@@ -5938,6 +5940,39 @@ def register_live(app, school, shared):
         return jsonify(reply)
 
     @bp.route(
+        "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/board-snapshots/<snapshot_id>.png"
+    )
+    def serve_board_snapshot(session_id: int, prompt_id: int, snapshot_id: str):
+        """Serve one board snapshot to a signed-in teacher or class student.
+
+        The file is the board's own snapshot, not a copy made for a vote.
+        The digest must belong to this prompt's run and boards; a snapshot
+        from another question, or a digest that is not one of those boards,
+        is 404. Access matches other live class assets. The image itself
+        has no name.
+        """
+        session_row = school.get_live_session(int(session_id))
+        if session_row is None:
+            abort(404)
+        class_id = int(session_row["class_id"])
+        if not _can_access_class_live_asset(class_id):
+            abort(403)
+        try:
+            from board_snapshot import snapshot_belongs_to_prompt, snapshot_path
+        except ImportError:
+            from lms.board_snapshot import snapshot_belongs_to_prompt, snapshot_path
+        if not snapshot_belongs_to_prompt(
+            school, int(session_id), int(prompt_id), snapshot_id
+        ):
+            abort(404)
+        path = snapshot_path(school, class_id, snapshot_id)
+        if path is None or not path.is_file():
+            abort(404)
+        response = send_from_directory(path.parent, path.name, mimetype="image/png")
+        response.headers["Cache-Control"] = "private, max-age=300"
+        return response
+
+    @bp.route(
         "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/boards/<path:board_key>",
         methods=["GET"],
     )
@@ -6144,6 +6179,37 @@ def register_live(app, school, shared):
             return _question_board_error(exc)
         return jsonify(reply)
 
+    def _catchup_board_submit_response(
+        token: str, class_id: int, student_id: int, reply: dict
+    ):
+        """Add re-read catch-up counts to a successful board submit reply.
+
+        The write already committed. This only reads progress and points,
+        then returns JSON, or a 302 home when an HTML POST finishes the set.
+
+        Args:
+            token: Catch-up link token. Not logged.
+            class_id: Class on the link.
+            student_id: Roster id from the catch-up login.
+            reply: JSON already returned by the write path.
+        """
+        from participation import catchup_submit_refresh_payload
+
+        payload = {
+            **reply,
+            **catchup_submit_refresh_payload(
+                school,
+                token,
+                int(student_id),
+                int(class_id),
+                home_url=url_for("student_dashboard"),
+            ),
+        }
+        if not (_wants_json() or request.is_json) and payload.get("complete"):
+            set_dashboard_focus_catchup(session, token)
+            return redirect(url_for("student_dashboard"))
+        return jsonify(payload)
+
     def _catchup_board_student(token: str):
         """Roster id for a catch-up login on this link, or an error response.
 
@@ -6238,7 +6304,7 @@ def register_live(app, school, shared):
             )
         except QuestionBoardError as exc:
             return _question_board_error(exc)
-        return jsonify(reply)
+        return _catchup_board_submit_response(token, int(_link["class_id"]), int(student_id), reply)
 
     @bp.route(
         "/api/catchup/<token>/group-boards/<path:question_key>/board",
@@ -6318,7 +6384,7 @@ def register_live(app, school, shared):
             )
         except QuestionBoardError as exc:
             return _question_board_error(exc)
-        return jsonify(reply)
+        return _catchup_board_submit_response(token, int(_link["class_id"]), int(student_id), reply)
 
     @bp.route(
         "/api/live-sessions/<int:session_id>/whiteboard-gallery/<path:board_key>/clear",

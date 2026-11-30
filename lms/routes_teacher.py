@@ -4857,6 +4857,7 @@ def register_teacher(app, school, shared):
             CATCHUP_PIN_IP_LIMIT,
             catchup_header_kicker,
             catchup_session_progress,
+            catchup_submit_refresh_payload,
             CATCHUP_SESSION_S,
             COPY_CATCHUP_TAG,
             COPY_CLOSED,
@@ -5085,6 +5086,24 @@ def register_teacher(app, school, shared):
                 if message not in (BLANK_DRAWING_ERROR, DRAWING_TOO_LARGE_ERROR):
                     raise
                 return jsonify({"ok": False, "error": message}), 400
+            # MCK-566: Submit still saves exactly what it saved before.
+            # After that save commits, re-read progress and points from
+            # the database. Never add to a client-side counter.
+            payload = {
+                "ok": True,
+                **catchup_submit_refresh_payload(
+                    school,
+                    token,
+                    int(student_id),
+                    class_id,
+                    home_url=url_for("student_dashboard"),
+                ),
+            }
+            if _wants_json():
+                return jsonify(payload)
+            if payload["complete"]:
+                set_dashboard_focus_catchup(session, token)
+                return redirect(url_for("student_dashboard"))
         if student_id is None:
             if landing_pending_student(session, class_id) is not None:
                 return pin_screen()

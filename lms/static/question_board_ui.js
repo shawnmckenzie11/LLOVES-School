@@ -565,12 +565,16 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     showLine(root, String(payload.status_line || fallback), "status");
     since = 0;
     poll.kick(true);
-    const promptId = place.slot.getAttribute("data-qboard-prompt") || "";
-    if (promptId) {
-      window.dispatchEvent(
-        new CustomEvent("lloves-question-board-submitted", { detail: { promptId } })
-      );
-    }
+    const promptId =
+      place.slot.getAttribute("data-qboard-prompt") ||
+      place.slot.getAttribute("data-qboard-catchup") ||
+      place.slot.getAttribute("data-qboard-group-key") ||
+      "";
+    window.dispatchEvent(
+      new CustomEvent("lloves-question-board-submitted", {
+        detail: { promptId, payload },
+      })
+    );
   });
   text.addEventListener("input", () => {
     if (root._editingLocked) return;

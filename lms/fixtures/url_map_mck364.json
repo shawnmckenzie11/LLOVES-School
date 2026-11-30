@@ -1176,6 +1176,15 @@
       "api_live_session_prompt_active"
     ],
     [
+      "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/board-snapshots/<snapshot_id>.png",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "serve_board_snapshot"
+    ],
+    [
       "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/boards",
       [
         "GET",

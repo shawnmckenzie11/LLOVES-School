@@ -76,7 +76,7 @@
     </form>
 {% else %}
     <h1>{{ codename or 'Catch-up' }}</h1>
-    {% if line %}<p class="sub line">{{ line }}</p>{% endif %}
+    <p class="sub line" id="catchup-progress-line"{% if not line %} hidden{% endif %}>{{ line or '' }}</p>
     {% if questions %}
       <div id="catchup-questions" class="catchup-questions" aria-live="polite"></div>
       <form id="catchup-answer" method="post" hidden>

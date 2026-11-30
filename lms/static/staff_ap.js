@@ -35,6 +35,7 @@ import {
 } from "/static/mc_results_graph.js";
 import { configureQuestionEditor, openQuestionEditor, showTypeMenu } from "/static/question_editor.js";
 import { configureVotePicker } from "/static/vote_picker.js";
+import { voteOptionTilesHtml } from "/static/live_question_card.js";
 import { bankLiveStart } from "/static/live_start.js";
 import { withoutRemovedCards } from "/static/deck_card_merge.js";
 import {
@@ -6537,7 +6538,20 @@ function paintLiveQuestionCards() {
         : Array.isArray(card.options)
           ? card.options
           : [];
+      const optionImages = Array.isArray(item.options_image_urls)
+        ? item.options_image_urls
+        : Array.isArray(card.options_image_urls)
+          ? card.options_image_urls
+          : [];
       const mcCard = !isRankCard && liveQuestionIsMultipleChoice(item, card);
+      const imageTiles = optionImages.some((row) => String(row || "").trim())
+        ? voteOptionTilesHtml({
+            images: optionImages,
+            labels: options,
+            thumbnail: true,
+            interactive: false,
+          })
+        : "";
       const optionHtml = isRankCard
         ? optionLabels.length
           ? `<ol class="rank-authored-list">${optionLabels
@@ -6869,6 +6883,7 @@ function paintLiveQuestionCards() {
           </div>
           ${thumb}
           ${liveQuestionEquationHtml(item, card)}
+          ${imageTiles}
           ${result?.rank || result?.tally?.kind === "rank" ? "" : optionHtml}
           ${extraGraphParts.graph}
           ${resultGraph.graph}
