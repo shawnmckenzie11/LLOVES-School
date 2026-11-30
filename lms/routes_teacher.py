@@ -4857,6 +4857,7 @@ def register_teacher(app, school, shared):
             CATCHUP_PIN_IP_LIMIT,
             catchup_header_kicker,
             catchup_session_progress,
+            catchup_submit_refresh_payload,
             CATCHUP_SESSION_S,
             COPY_CATCHUP_TAG,
             COPY_CLOSED,
@@ -5088,24 +5089,19 @@ def register_teacher(app, school, shared):
             # MCK-566: Submit still saves exactly what it saved before.
             # After that save commits, re-read progress and points from
             # the database. Never add to a client-side counter.
-            questions = school.catchup_questions(token, int(student_id))
-            progress = catchup_session_progress(questions)
-            dash = school.student_dashboard_payload(class_id, int(student_id))
-            remaining = sum(1 for question in questions if not question.get("answered"))
             payload = {
                 "ok": True,
-                "line": progress.get("line"),
-                "tabs": progress.get("tabs") or {},
-                "answered": int(progress.get("answered") or 0),
-                "offered": int(progress.get("offered") or 0),
-                "complete": remaining == 0,
-                "home_url": url_for("student_dashboard"),
-                "engagement": dash.get("individual_engagement"),
-                "group_engagement": dash.get("group_engagement"),
+                **catchup_submit_refresh_payload(
+                    school,
+                    token,
+                    int(student_id),
+                    class_id,
+                    home_url=url_for("student_dashboard"),
+                ),
             }
             if _wants_json():
                 return jsonify(payload)
-            if remaining == 0:
+            if payload["complete"]:
                 set_dashboard_focus_catchup(session, token)
                 return redirect(url_for("student_dashboard"))
         if student_id is None:

@@ -206,6 +206,46 @@ def catchup_session_progress(questions: list[dict[str, Any]] | None) -> dict[str
     }
 
 
+def catchup_submit_refresh_payload(
+    school: Any,
+    token: str,
+    student_id: int,
+    class_id: int,
+    *,
+    home_url: str,
+) -> dict[str, Any]:
+    """Re-read catch-up progress and engagement after a submit commits.
+
+    The write path is not changed here. Counts come from the database,
+    never from adding to a previous number.
+
+    Args:
+        school: Open school database.
+        token: Catch-up link token. Not logged.
+        student_id: Roster id.
+        class_id: Class id for the dashboard engagement read.
+        home_url: Student dashboard URL returned when the set is done.
+
+    Returns:
+        ``line``, ``tabs``, ``answered``, ``offered``, ``complete``,
+        ``home_url``, ``engagement``, and ``group_engagement``.
+    """
+    questions = school.catchup_questions(token, int(student_id))
+    progress = catchup_session_progress(questions)
+    dash = school.student_dashboard_payload(int(class_id), int(student_id))
+    remaining = sum(1 for question in questions if not question.get("answered"))
+    return {
+        "line": progress.get("line"),
+        "tabs": progress.get("tabs") or {},
+        "answered": int(progress.get("answered") or 0),
+        "offered": int(progress.get("offered") or 0),
+        "complete": remaining == 0,
+        "home_url": home_url,
+        "engagement": dash.get("individual_engagement"),
+        "group_engagement": dash.get("group_engagement"),
+    }
+
+
 def summary(answered: int, offered: int) -> dict[str, Any]:
     """Teacher cell: counts, percent, level."""
     pct = percent(answered, offered)

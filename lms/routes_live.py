@@ -51,6 +51,7 @@ from app import (
     _same_origin_post,
     _start_live_and_wake,
     _student_post_live_end_destination,
+    _wants_json,
     abort,
     active_media_event,
     bind_student_session,
@@ -104,6 +105,7 @@ from app import (
     reward_title,
     send_from_directory,
     session,
+    set_dashboard_focus_catchup,
     set_rejoin_cookie,
     shutil,
     sqlite3,
@@ -6144,6 +6146,37 @@ def register_live(app, school, shared):
             return _question_board_error(exc)
         return jsonify(reply)
 
+    def _catchup_board_submit_response(
+        token: str, class_id: int, student_id: int, reply: dict
+    ):
+        """Add re-read catch-up counts to a successful board submit reply.
+
+        The write already committed. This only reads progress and points,
+        then returns JSON, or a 302 home when an HTML POST finishes the set.
+
+        Args:
+            token: Catch-up link token. Not logged.
+            class_id: Class on the link.
+            student_id: Roster id from the catch-up login.
+            reply: JSON already returned by the write path.
+        """
+        from participation import catchup_submit_refresh_payload
+
+        payload = {
+            **reply,
+            **catchup_submit_refresh_payload(
+                school,
+                token,
+                int(student_id),
+                int(class_id),
+                home_url=url_for("student_dashboard"),
+            ),
+        }
+        if not (_wants_json() or request.is_json) and payload.get("complete"):
+            set_dashboard_focus_catchup(session, token)
+            return redirect(url_for("student_dashboard"))
+        return jsonify(payload)
+
     def _catchup_board_student(token: str):
         """Roster id for a catch-up login on this link, or an error response.
 
@@ -6238,7 +6271,7 @@ def register_live(app, school, shared):
             )
         except QuestionBoardError as exc:
             return _question_board_error(exc)
-        return jsonify(reply)
+        return _catchup_board_submit_response(token, int(_link["class_id"]), int(student_id), reply)
 
     @bp.route(
         "/api/catchup/<token>/group-boards/<path:question_key>/board",
@@ -6318,7 +6351,7 @@ def register_live(app, school, shared):
             )
         except QuestionBoardError as exc:
             return _question_board_error(exc)
-        return jsonify(reply)
+        return _catchup_board_submit_response(token, int(_link["class_id"]), int(student_id), reply)
 
     @bp.route(
         "/api/live-sessions/<int:session_id>/whiteboard-gallery/<path:board_key>/clear",
