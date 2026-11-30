@@ -2003,6 +2003,15 @@
       "api_student_mvp_vote"
     ],
     [
+      "/api/student/prefetch-cards",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "student_prefetch_cards"
+    ],
+    [
       "/api/student/question-board/<int:prompt_id>",
       [
         "GET",
