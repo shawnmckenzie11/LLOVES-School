@@ -12,14 +12,217 @@ import io
 import re
 from pathlib import Path
 from typing import Any
+from html import unescape
+from urllib.parse import unquote, urlparse
 
 from PIL import Image, ImageDraw, ImageFont
 
 SNAPSHOT_WIDTH = 640
 SNAPSHOT_HEIGHT = 480
+SNAPSHOT_RENDER_VERSION = 2
 SNAPSHOT_DIR = "board-snapshots"
 _HEX = re.compile(r"^[a-f0-9]{32}$")
 _RGB = re.compile(r"^#([0-9a-f]{3}|[0-9a-f]{6})$", re.IGNORECASE)
+_MODULE_FILE_PATH_RE = re.compile(
+    r"/(?:api/classes|staff/class)/(\d+)/module-files/(.+)$", re.IGNORECASE
+)
+
+_NEUTRAL_BACKGROUND_RGB = (245, 245, 245)
+
+_LIVE_QUESTION_MARKER = "/live-question-images/"
+_SVG_MAX_MARKUP_CHARS = 65536
+_SVG_ATTR_REF_RE = re.compile(
+    r"""(?:\bhref|\bxlink:href|\bsrc)\s*=\s*(?:(['"])(.*?)\1|([^\s>]+))""",
+    re.IGNORECASE | re.DOTALL,
+)
+_SVG_CSS_URL_RE = re.compile(
+    r"""url\s*\(\s*(['"]?)([^'")]+)\1\s*\)""",
+    re.IGNORECASE,
+)
+_SVG_CSS_IMPORT_QUOTED_RE = re.compile(
+    r"""@import\s+(['"])([^'"]+)\1""",
+    re.IGNORECASE,
+)
+_SVG_CSS_IMPORT_URL_RE = re.compile(
+    r"""@import\s+url\s*\(\s*(['"]?)([^'")]+)\1\s*\)""",
+    re.IGNORECASE,
+)
+
+
+def _normalized_svg_ref(raw: str) -> str:
+    """Normalize an SVG URL/reference after entity decoding and trimming."""
+    return unescape(str(raw or "").strip())
+
+
+def _svg_external_ref_allowed(ref: str) -> bool:
+    """Return True when a reference is an in-document fragment or inline data image."""
+    text = _normalized_svg_ref(ref)
+    if not text:
+        return True
+    low = text.lower()
+    if low.startswith("#"):
+        return True
+    if low.startswith("data:image/"):
+        return True
+    return False
+
+
+def _svg_collect_external_refs(markup: str) -> list[str]:
+    """Collect attribute and CSS references that might load external content."""
+    refs: list[str] = []
+    for match in _SVG_ATTR_REF_RE.finditer(markup):
+        quoted = match.group(2)
+        if quoted is not None:
+            refs.append(quoted)
+            continue
+        unquoted = match.group(3)
+        if unquoted:
+            refs.append(unquoted)
+    for match in _SVG_CSS_URL_RE.finditer(markup):
+        refs.append(match.group(2))
+    for match in _SVG_CSS_IMPORT_QUOTED_RE.finditer(markup):
+        refs.append(match.group(2))
+    for match in _SVG_CSS_IMPORT_URL_RE.finditer(markup):
+        refs.append(match.group(2))
+    return refs
+
+
+def _safe_live_question_basename(filename: str) -> str | None:
+    """Return a single-file name safe to read under a class upload folder."""
+    name = unquote(str(filename or "").strip())
+    if not name or name in {".", ".."} or ".." in name:
+        return None
+    if "/" in name or "\\" in name:
+        return None
+    base = Path(name).name
+    if not base or base in {".", ".."} or base != name:
+        return None
+    return base
+
+
+def _svg_is_safe_to_rasterize(data: bytes) -> bool:
+    """Reject SVGs that pull external resources before PyMuPDF rasterizes them."""
+    text = data.decode("utf-8", errors="ignore")
+    if len(text) > _SVG_MAX_MARKUP_CHARS:
+        return False
+    sample = text.lower()
+    if "<!doctype" in sample or "<!entity" in sample:
+        return False
+    if re.search(r"\bfile:", sample):
+        return False
+    for ref in _svg_collect_external_refs(text):
+        if not _svg_external_ref_allowed(ref):
+            return False
+    return True
+
+
+
+def _confined_file(path: Path, root: Path) -> Path | None:
+    """Return ``path`` when it resolves inside ``root`` and is a regular file."""
+    if not root:
+        return None
+    try:
+        allowed = root.resolve()
+        resolved = path.resolve()
+        resolved.relative_to(allowed)
+    except (OSError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
+def _confined_snapshot_path(school: Any, class_id: int, path: Path | None) -> Path | None:
+    """Ensure a board-snapshot file path stays under this class's snapshot directory."""
+    if path is None:
+        return None
+    data = Path(getattr(school, "data_dir", "") or "")
+    if not data:
+        return None
+    root = (data / SNAPSHOT_DIR / str(int(class_id))).resolve()
+    return _confined_file(path, root)
+
+
+def _background_bytes_for_url(
+    school: Any, class_id: int, image_url: str
+) -> bytes | None:
+    """Load background bytes, or a truthy placeholder when the URL is refused."""
+    wanted = str(image_url or "").strip()
+    if not wanted:
+        return None
+    loaded = _load_snapshot_background(school, int(class_id), wanted)
+    if loaded is not None:
+        return loaded
+    return b"\x00"
+
+
+def _looks_like_svg(data: bytes) -> bool:
+    """Return True when bytes look like an SVG document."""
+    head = data[:1024].lstrip().lower()
+    return head.startswith(b"<svg") or head.startswith(b"<?xml")
+
+
+def _rasterize_background_fitz(data: bytes, width: int, height: int) -> bytes | None:
+    """Rasterize SVG bytes to PNG at the board size using PyMuPDF."""
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        try:
+            import fitz  # type: ignore
+        except ImportError:
+            return None
+    if not _svg_is_safe_to_rasterize(data):
+        return None
+    doc = None
+    try:
+        doc = fitz.open(stream=data, filetype="svg")
+        page = doc[0]
+        rect = page.rect
+        if rect.width <= 0 or rect.height <= 0:
+            return None
+        matrix = fitz.Matrix(width / float(rect.width), height / float(rect.height))
+        pix = page.get_pixmap(matrix=matrix, alpha=False)
+        return pix.tobytes("png")
+    except Exception:
+        return None
+    finally:
+        if doc is not None:
+            doc.close()
+
+
+def _background_layer_image(
+    background: bytes, width: int, height: int
+) -> Image.Image | None:
+    """Decode background bytes to an RGB image at board size, when possible."""
+    if not background:
+        return None
+    try:
+        img = Image.open(io.BytesIO(background))
+        img.load()
+        return img.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+    except Exception:
+        pass
+    if _looks_like_svg(background):
+        raster = _rasterize_background_fitz(background, width, height)
+        if raster:
+            try:
+                img = Image.open(io.BytesIO(raster))
+                img.load()
+                return img.convert("RGB")
+            except Exception:
+                pass
+    return None
+
+
+def snapshot_id_v1(run_key: str, board_key: str) -> str:
+    """Digest used before MCK-568 composited backgrounds (render v1).
+
+    Args:
+        run_key: Question board run key.
+        board_key: ``solo:<id>`` or ``team:<n>``.
+    """
+    raw = f"{str(run_key or '').strip()}\0{str(board_key or '').strip()}".encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
 
 
 def snapshot_id(run_key: str, board_key: str) -> str:
@@ -29,8 +232,17 @@ def snapshot_id(run_key: str, board_key: str) -> str:
         run_key: Question board run key.
         board_key: ``solo:<id>`` or ``team:<n>``.
     """
-    raw = f"{str(run_key or '').strip()}\0{str(board_key or '').strip()}".encode()
+    raw = (
+        f"v{SNAPSHOT_RENDER_VERSION}\0"
+        f"{str(run_key or '').strip()}\0"
+        f"{str(board_key or '').strip()}"
+    ).encode()
     return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def snapshot_digests_for_board(run_key: str, board_key: str) -> tuple[str, str]:
+    """Return current and legacy digests for one board (v2, v1)."""
+    return snapshot_id(run_key, board_key), snapshot_id_v1(run_key, board_key)
 
 
 def snapshot_url(session_id: int, prompt_id: int, digest: str) -> str:
@@ -81,9 +293,57 @@ def snapshot_belongs_to_prompt(
         if not key or key in seen:
             continue
         seen.add(key)
-        if snapshot_id(run_key, key) == token:
+        v2, v1 = snapshot_digests_for_board(run_key, key)
+        if token == v2 or token == v1:
             return True
     return False
+
+
+def resolve_snapshot_file(
+    school: Any,
+    class_id: int,
+    session_id: int,
+    prompt_id: int,
+    digest: str,
+) -> Path | None:
+    """Resolve a snapshot PNG on disk for an authorized digest.
+
+    Catch-up and older vote tiles may still reference a v1 digest while
+    a newer v2 file exists for the same board, or the reverse.
+    """
+    token = str(digest or "").strip().lower()
+    if not snapshot_belongs_to_prompt(school, int(session_id), int(prompt_id), token):
+        return None
+    direct = snapshot_path(school, int(class_id), token)
+    confined = _confined_snapshot_path(school, int(class_id), direct)
+    if confined is not None:
+        return confined
+    try:
+        from question_board import question_run_key
+    except ImportError:
+        from lms.question_board import question_run_key
+
+    session = school.get_live_session(int(session_id))
+    if session is None:
+        return None
+    run_key = question_run_key(str(session.get("run_key") or ""), int(prompt_id))
+    if not run_key:
+        return None
+    seen: set[str] = set()
+    for item in school.boards.load_keys(run_key, None):
+        key = str(item.get("board_key") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        v2, v1 = snapshot_digests_for_board(run_key, key)
+        if token not in {v2, v1}:
+            continue
+        for alt in {v2, v1, token}:
+            candidate = snapshot_path(school, int(class_id), alt)
+            confined = _confined_snapshot_path(school, int(class_id), candidate)
+            if confined is not None:
+                return confined
+    return None
 
 
 def snapshot_path(school: Any, class_id: int, digest: str) -> Path | None:
@@ -126,14 +386,136 @@ def _points(raw: Any) -> list[tuple[float, float]]:
     return out
 
 
+def _read_path_bytes(path: Path) -> bytes | None:
+    """Read one image file from disk when it exists."""
+    if not path.is_file():
+        return None
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _load_live_question_image_bytes(
+    school: Any, class_id: int, path: str
+) -> bytes | None:
+    """Load bytes from this class's confined ``live-question-images`` folder only."""
+    if _LIVE_QUESTION_MARKER not in path:
+        return None
+    tail = unquote(path.split(_LIVE_QUESTION_MARKER, 1)[-1].strip("/"))
+    if not tail or ".." in tail.split("/"):
+        return None
+    segments = [seg for seg in tail.split("/") if seg]
+    if not segments:
+        return None
+    if len(segments) >= 2:
+        try:
+            folder = int(segments[0])
+        except ValueError:
+            return None
+        if folder != int(class_id):
+            return None
+        filename = segments[-1]
+    else:
+        filename = segments[0]
+    safe_name = _safe_live_question_basename(filename)
+    if safe_name is None:
+        return None
+    root = Path(getattr(school, "data_dir", "") or "")
+    if not root:
+        return None
+    base = (root / "live-question-images" / str(int(class_id))).resolve()
+    candidate = base / safe_name
+    confined = _confined_file(candidate, base)
+    if confined is None:
+        return None
+    return _read_path_bytes(confined)
+
+
+def _load_module_file_background_bytes(
+    school: Any, class_id: int, path: str
+) -> bytes | None:
+    """Load one pack module-file image the same way the module-file route does."""
+    match = _MODULE_FILE_PATH_RE.search(path)
+    if match is None:
+        return None
+    cid = int(match.group(1))
+    if cid != int(class_id):
+        cid = int(class_id)
+    rel = unquote(match.group(2).strip("/"))
+    try:
+        from components import library_file_path
+    except ImportError:
+        from lms.components import library_file_path
+    try:
+        from question_math import module_file_lookup_relpaths
+    except ImportError:
+        from lms.question_math import module_file_lookup_relpaths
+    try:
+        cls = school.enrich_class(school.game.get_class(cid))
+    except (KeyError, AttributeError):
+        return None
+    try:
+        from app import _ready_library
+    except ImportError:
+        from lms.app import _ready_library
+    library_id, _error = _ready_library(school, cls)
+    if not library_id:
+        return None
+    data_dir = Path(getattr(school, "data_dir", "") or "")
+    for candidate in module_file_lookup_relpaths(rel):
+        target = library_file_path(school, data_dir, int(library_id), candidate)
+        if target is not None:
+            data = _read_path_bytes(target)
+            if data is not None:
+                return data
+    return None
+
+
+def _load_snapshot_background(
+    school: Any, class_id: int, image_url: str
+) -> bytes | None:
+    """Load image bytes for ``question_board_image_url`` references under board ink."""
+    text = str(image_url or "").strip()
+    if not text or text.startswith("data:"):
+        return None
+    parsed = urlparse(text)
+    path = parsed.path if parsed.scheme or parsed.netloc else text
+    data = _load_live_question_image_bytes(school, int(class_id), path)
+    if data is not None:
+        return data
+    try:
+        from curriculum_bank_images import _static_file, file_for_curriculum_image_url
+    except ImportError:
+        from lms.curriculum_bank_images import _static_file, file_for_curriculum_image_url
+    static = _static_file(path if path.startswith("/static/") else text)
+    if static is not None:
+        return _read_path_bytes(static[0])
+    curriculum = file_for_curriculum_image_url(path)
+    if curriculum is not None:
+        return _read_path_bytes(curriculum)
+    return _load_module_file_background_bytes(school, int(class_id), path)
+
+
 def render_board_png(
     strokes: list[dict[str, Any]] | None,
     texts: list[dict[str, Any]] | None = None,
     equations: list[dict[str, Any]] | None = None,
+    *,
+    background: bytes | None = None,
 ) -> bytes:
-    """Paint stored ink onto a white PNG. Returns empty bytes when blank."""
+    """Paint stored ink onto a white PNG, optionally compositing a background.
+
+    Returns empty bytes when no visible ink remains after painting.
+    """
     width, height = SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT
     image = Image.new("RGB", (width, height), (255, 255, 255))
+    if background:
+        under = _background_layer_image(background, width, height)
+        if under is not None:
+            image.paste(under, (0, 0))
+        else:
+            image = Image.new("RGB", (width, height), _NEUTRAL_BACKGROUND_RGB)
     draw = ImageDraw.Draw(image)
     painted = False
     for stroke in strokes or []:
@@ -226,6 +608,7 @@ def ensure_board_snapshot(
     prompt_id: int,
     run_key: str,
     board_key: str,
+    background_image_url: str = "",
 ) -> str:
     """Write the board's snapshot once if needed, and return its signed-in URL.
 
@@ -252,10 +635,14 @@ def ensure_board_snapshot(
         if snapshot_is_usable(blob):
             return snapshot_url(int(session_id), int(prompt_id), digest)
     view = load_board_view(school, run_key, board_key)
+    background = _background_bytes_for_url(
+        school, int(class_id), background_image_url
+    )
     blob = render_board_png(
         list(view.get("strokes") or []),
         list(view.get("texts") or []),
         list(view.get("equations") or []),
+        background=background,
     )
     if not snapshot_is_usable(blob):
         raise ValueError("Show Your Work votes need a picture for each kept board.")
