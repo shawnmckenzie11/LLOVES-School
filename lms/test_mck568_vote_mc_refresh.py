@@ -267,13 +267,33 @@ class Mck568VoteMcTests(VotePickerFixture):
             self.assertTrue(resp.get_data().startswith(b"\x89PNG"))
 
     def test_load_snapshot_background_static_url(self) -> None:
-        """Static board backgrounds resolve through the URL load path."""
-        from board_snapshot import _load_snapshot_background
+        """Static SVG backgrounds load via URL and composite under ink in snapshots."""
+        from board_snapshot import (
+            SNAPSHOT_HEIGHT,
+            SNAPSHOT_WIDTH,
+            _load_snapshot_background,
+            render_board_png,
+        )
 
         static_url = "/static/bank-graphs/parabola-grid.svg"
         blob = _load_snapshot_background(self.school, self.class_id, static_url)
         self.assertTrue(blob)
         self.assertIn(b"svg", blob[:300].lower())
+        stroke = [{"color": "#111827", "points": [[0.45, 0.45], [0.55, 0.55]]}]
+        png = render_board_png(stroke, background=blob)
+        plain = render_board_png(stroke)
+        self.assertTrue(png and plain)
+
+        def _non_white_count(data: bytes) -> int:
+            img = Image.open(io.BytesIO(data)).convert("RGB")
+            return sum(1 for r, g, b in img.getdata() if r + g + b < 750)
+
+        self.assertGreater(_non_white_count(png), _non_white_count(plain) + 500)
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        near_x = int(0.44 * SNAPSHOT_WIDTH)
+        near_y = int(0.44 * SNAPSHOT_HEIGHT)
+        under = img.getpixel((near_x, near_y))
+        self.assertLess(sum(under), 3 * 250, under)
 
 if __name__ == "__main__":
     unittest.main()

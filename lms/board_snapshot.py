@@ -26,6 +26,64 @@ _MODULE_FILE_PATH_RE = re.compile(
     r"/(?:api/classes|staff/class)/(\d+)/module-files/(.+)$", re.IGNORECASE
 )
 
+_NEUTRAL_BACKGROUND_RGB = (245, 245, 245)
+
+
+def _looks_like_svg(data: bytes) -> bool:
+    """Return True when bytes look like an SVG document."""
+    head = data[:1024].lstrip().lower()
+    return head.startswith(b"<svg") or head.startswith(b"<?xml")
+
+
+def _rasterize_background_fitz(data: bytes, width: int, height: int) -> bytes | None:
+    """Rasterize SVG bytes to PNG at the board size using PyMuPDF."""
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        try:
+            import fitz  # type: ignore
+        except ImportError:
+            return None
+    doc = None
+    try:
+        doc = fitz.open(stream=data, filetype="svg")
+        page = doc[0]
+        rect = page.rect
+        if rect.width <= 0 or rect.height <= 0:
+            return None
+        matrix = fitz.Matrix(width / float(rect.width), height / float(rect.height))
+        pix = page.get_pixmap(matrix=matrix, alpha=False)
+        return pix.tobytes("png")
+    except Exception:
+        return None
+    finally:
+        if doc is not None:
+            doc.close()
+
+
+def _background_layer_image(
+    background: bytes, width: int, height: int
+) -> Image.Image | None:
+    """Decode background bytes to an RGB image at board size, when possible."""
+    if not background:
+        return None
+    try:
+        img = Image.open(io.BytesIO(background))
+        img.load()
+        return img.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+    except Exception:
+        pass
+    if _looks_like_svg(background):
+        raster = _rasterize_background_fitz(background, width, height)
+        if raster:
+            try:
+                img = Image.open(io.BytesIO(raster))
+                img.load()
+                return img.convert("RGB")
+            except Exception:
+                pass
+    return None
+
 
 def snapshot_id_v1(run_key: str, board_key: str) -> str:
     """Digest used before MCK-568 composited backgrounds (render v1).
@@ -312,12 +370,11 @@ def render_board_png(
     width, height = SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT
     image = Image.new("RGB", (width, height), (255, 255, 255))
     if background:
-        try:
-            under = Image.open(io.BytesIO(background)).convert("RGB")
-            under = under.resize((width, height), Image.Resampling.LANCZOS)
+        under = _background_layer_image(background, width, height)
+        if under is not None:
             image.paste(under, (0, 0))
-        except Exception:
-            pass
+        else:
+            image = Image.new("RGB", (width, height), _NEUTRAL_BACKGROUND_RGB)
     draw = ImageDraw.Draw(image)
     painted = False
     for stroke in strokes or []:
