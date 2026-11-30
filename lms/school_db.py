@@ -57491,16 +57491,34 @@ class SchoolDB(LovesDB):
         )
 
     def student_live_prefetch_cards(
-        self, session_id: int, class_id: int, *, limit: int = 3
+        self,
+        session_id: int,
+        class_id: int,
+        *,
+        limit: int | None = None,
+        teacher_state: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Next unpublished deck questions for the student prefetch channel."""
+        """Image-only prefetch rows for the current stage."""
         try:
-            from live_prefetch import build_student_prefetch_cards
+            from live_prefetch import (
+                PREFETCH_STAGE_IMAGE_CAP,
+                build_student_prefetch_cards,
+            )
         except ImportError:
-            from lms.live_prefetch import build_student_prefetch_cards
+            from lms.live_prefetch import (
+                PREFETCH_STAGE_IMAGE_CAP,
+                build_student_prefetch_cards,
+            )
 
+        cap = PREFETCH_STAGE_IMAGE_CAP if limit in (None, "") else int(limit)
         return build_student_prefetch_cards(
-            self, int(session_id), int(class_id), limit=limit
+            self,
+            int(session_id),
+            int(class_id),
+            limit=cap,
+            teacher_state=teacher_state,
+            metadata=metadata,
         )
 
     def _stamp_student_run_key(
@@ -57683,7 +57701,15 @@ class SchoolDB(LovesDB):
                         from lms.live_prefetch import prefetch_channel_token
 
                     channel = prefetch_channel_token(
-                        self, int(live_session_id), int(class_id)
+                        self,
+                        int(live_session_id),
+                        int(class_id),
+                        teacher_state=payload.get("teacher_state")
+                        if isinstance(payload.get("teacher_state"), dict)
+                        else None,
+                        metadata=payload.get("live_metadata")
+                        if isinstance(payload.get("live_metadata"), dict)
+                        else None,
                     )
                     prior = str(client_prefetch_stamp or "").strip()
                     if prior != channel:

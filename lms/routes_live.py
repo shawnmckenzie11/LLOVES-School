@@ -2553,10 +2553,21 @@ def register_live(app, school, shared):
             from live_prefetch import prefetch_channel_token
         except ImportError:
             from lms.live_prefetch import prefetch_channel_token
+        teacher = school.live_session_teacher_state_payload(live_session_id) or {}
+        metadata = school.live_class_metadata_for_session(int(live_session_id))
         cards = school.student_live_prefetch_cards(
-            live_session_id, int(class_id), limit=3
+            live_session_id,
+            int(class_id),
+            teacher_state=teacher,
+            metadata=metadata,
         )
-        channel = prefetch_channel_token(school, live_session_id, int(class_id))
+        channel = prefetch_channel_token(
+            school,
+            live_session_id,
+            int(class_id),
+            teacher_state=teacher,
+            metadata=metadata,
+        )
         return jsonify(
             {
                 "ok": True,

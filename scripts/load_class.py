@@ -2562,6 +2562,30 @@ def run_sqlite_budget(students: int, out: Path) -> int:
         summary["state_p95_ms"] = round(state_p95, 1)
         if state_p95 >= 800:
             errors.append(f"state p95 {state_p95:.1f} ms, want < 800")
+        try:
+            from probe_imgcycle import image_deck_budget_probe
+        except ImportError:
+            from scripts.probe_imgcycle import image_deck_budget_probe
+
+        probe_dir = Path(tempfile.mkdtemp(prefix="load-img-probe-"))
+        probe_fixtures, probe_app = seed(
+            probe_dir,
+            min(4, int(students)),
+            None,
+            classes=1,
+            items=1,
+            include_mc=True,
+            retain=True,
+        )
+        try:
+            probe_school = probe_app.config["SCHOOL_DB"]
+            probe_fx = probe_fixtures[0]
+            _budget_show_prepared_page(probe_school, probe_fx)
+            img_probe = image_deck_budget_probe(probe_school, probe_fx)
+            summary["image_deck_probe"] = img_probe
+            errors.extend(img_probe.get("errors") or [])
+        finally:
+            probe_app.config["SCHOOL_DB"].close()
         summary.update(_budget_per_seat_http(fx))
         summary["ok"] = not errors
         summary["errors"] = errors
@@ -2588,6 +2612,8 @@ def run_sqlite_budget(students: int, out: Path) -> int:
             f" per_seat_prefetch_bytes={summary.get('per_seat_prefetch_bytes')}"
             f" mc_publish_close_per_seat_requests={summary.get('mc_publish_close_traffic', {}).get('per_seat_requests')}"
             f" mc_publish_close_per_seat_bytes={summary.get('mc_publish_close_traffic', {}).get('per_seat_bytes')}"
+            f" image_deck_per_seat_requests={summary.get('image_deck_probe', {}).get('per_seat_requests')}"
+            f" image_deck_per_seat_bytes={summary.get('image_deck_probe', {}).get('per_seat_bytes')}"
             f" sentry_tap_logs={summary.get('sentry_tap_logs')}"
         )
         return 0

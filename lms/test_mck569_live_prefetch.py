@@ -574,6 +574,62 @@ class Mck569PrefetchTests(unittest.TestCase):
             if school is not None:
                 school.close()
 
+    def test_image_deck_publish_close_no_prefetch_bump(self) -> None:
+        """Stage-wide channel stays stable through publish/close on image decks."""
+        import importlib.util
+        import logging
+        import os
+        import tempfile
+
+        logging.disable(logging.WARNING)
+        os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
+        spec = importlib.util.spec_from_file_location(
+            "probe_imgcycle",
+            Path(__file__).resolve().parents[1] / "scripts" / "probe_imgcycle.py",
+        )
+        probe = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(probe)
+        spec2 = importlib.util.spec_from_file_location(
+            "load_class_script",
+            Path(__file__).resolve().parents[1] / "scripts" / "load_class.py",
+        )
+        load_class = importlib.util.module_from_spec(spec2)
+        assert spec2.loader is not None
+        spec2.loader.exec_module(load_class)
+        tmp = tempfile.mkdtemp()
+        try:
+            fixtures, app = load_class.seed(
+                Path(tmp), 4, None, classes=1, items=1, include_mc=True, retain=True
+            )
+            fx = fixtures[0]
+            school = app.config["SCHOOL_DB"]
+            load_class._budget_show_prepared_page(school, fx)
+            result = probe.image_deck_budget_probe(school, fx)
+            self.assertEqual(result.get("errors"), [], msg=result)
+        finally:
+            logging.disable(logging.NOTSET)
+            school.close()
+
+    def test_steady_poll_unchanged_bytes_budget(self) -> None:
+        """Unchanged poll with a matching prefetch_ch stays at the 196 B steady size."""
+        first = self.student.get("/api/student/state")
+        data = first.get_json() or {}
+        channel = str(data.get("prefetch_ch") or "")
+        self.assertTrue(channel)
+        second = self.student.get(
+            "/api/student/state",
+            query_string={
+                "seq": data.get("state_seq"),
+                "stamp": data.get("stamp"),
+                "prefetch_ch": channel,
+            },
+        )
+        body = second.get_json() or {}
+        self.assertTrue(body.get("unchanged"))
+        size = len(second.get_data() or b"")
+        self.assertLessEqual(size, 196, msg=f"steady poll {size} B exceeds 196 B budget")
+
     def test_prefetch_build_skips_list_live_session_items(self) -> None:
         """Prefetch card build uses readonly lifecycle rows."""
         from live_prefetch import build_student_prefetch_cards

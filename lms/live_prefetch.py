@@ -19,6 +19,9 @@ PREFETCH_ROW_KEYS = frozenset({"item_id", "placement_key", "page_number", "stage
 # Prefetch ``content`` carries image references only — no stem or choice text.
 PREFETCH_IMAGE_KEYS = frozenset({"image_url", "image_urls", "options_image_urls"})
 
+# Cap stage-wide prefetch so a huge deck cannot megabyte the channel.
+PREFETCH_STAGE_IMAGE_CAP = 64
+
 _PREFETCH_SKIP_KINDS = frozenset({"media", "whiteboard", "slides"})
 _LIVE_IMAGE_NAME = re.compile(r"^([a-f0-9]{64})\.[a-z0-9]+$", re.I)
 
@@ -213,40 +216,49 @@ def _metadata_row_image_filenames(row: dict[str, Any], class_id: int) -> tuple[s
     return tuple(sorted(names))
 
 
-def prefetch_channel_slices_readonly(
-    school: "SchoolDB",
-    session_id: int,
-    class_id: int,
-    *,
-    limit: int = 3,
-) -> tuple[str, list[tuple[str, tuple[str, ...]]]]:
-    """Stage and ordered upcoming prefetch slice (refs + image names).
+def stage_prefetch_metadata_rows(
+    metadata: dict[str, Any],
+    current_stage: str,
+) -> list[dict[str, Any]]:
+    """All prefetchable catalogue rows on the teacher's stage (published or not)."""
+    stage_key = str(current_stage or "").strip().lower()
+    rows = [
+        deepcopy(row)
+        for row in metadata.get("questions") or []
+        if isinstance(row, dict) and prefetchable_metadata_row(row)
+    ]
+    if not rows:
+        rows = [
+            deepcopy(row)
+            for row in metadata.get("items") or []
+            if isinstance(row, dict) and prefetchable_metadata_row(row)
+        ]
+    rows.sort(key=_placement_sort_key)
+    out: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
+    for row in rows:
+        row_stage = str(row.get("stage") or "").strip().lower()
+        if stage_key and row_stage and row_stage != stage_key:
+            continue
+        ref = prefetch_row_ref(row)
+        if ref and ref in seen_refs:
+            continue
+        if ref:
+            seen_refs.add(ref)
+        out.append(row)
+    return out
 
-    Uses readonly lifecycle rows and catalogue metadata only — no
-    ``list_live_session_items`` and no ``_student_public_item_payload``.
-    """
-    session_row = school.get_live_session(int(session_id))
-    if session_row is None or session_row.get("status") != "active":
-        return "", []
-    try:
-        session_class_id = int(session_row.get("class_id"))
-    except (TypeError, ValueError):
-        return "", []
-    if session_class_id != int(class_id):
-        return "", []
-    teacher = school.live_session_teacher_state_payload(int(session_id)) or {}
-    stage = str(teacher.get("stage") or "").strip().lower()
-    metadata = school.live_class_metadata_for_session(int(session_id))
-    published = published_catalogue_refs_readonly(
-        _readonly_live_session_item_rows(school, int(session_id))
-    )
+
+def stage_image_channel_slices(
+    metadata: dict[str, Any],
+    class_id: int,
+    current_stage: str,
+    *,
+    cap: int = PREFETCH_STAGE_IMAGE_CAP,
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Ordered placement ref and image basenames for one stage."""
     slices: list[tuple[str, tuple[str, ...]]] = []
-    for row in upcoming_prefetch_rows(
-        metadata,
-        published_refs=published,
-        current_stage=stage,
-        limit=limit,
-    ):
+    for row in stage_prefetch_metadata_rows(metadata, current_stage):
         names = _metadata_row_image_filenames(row, int(class_id))
         if not names:
             continue
@@ -254,18 +266,49 @@ def prefetch_channel_slices_readonly(
         if not ref:
             continue
         slices.append((ref, names))
-    return stage, slices
+        if len(slices) >= max(1, int(cap)):
+            break
+    return slices
 
 
 def prefetch_channel_token(
-    school: "SchoolDB", session_id: int, class_id: int
+    school: "SchoolDB",
+    session_id: int,
+    class_id: int,
+    *,
+    teacher_state: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+    item_rows: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Four-char token when stage or the upcoming prefetch slice changes."""
+    """Four-char token when stage or the stage image-name set changes.
+
+    Args:
+        school: School database.
+        session_id: ``live_class_sessions.id``.
+        class_id: Game-show ``classes.id``.
+        teacher_state: Already loaded teacher state from ``/state`` (optional).
+        metadata: Already loaded ``live_metadata`` from ``/state`` (optional).
+        item_rows: Unused for the token; callers pass prefetched rows so poll
+            code does not open another lifecycle query.
+    """
     import hashlib
 
-    stage, slices = prefetch_channel_slices_readonly(
-        school, int(session_id), int(class_id)
+    _ = item_rows
+    session_row = school.get_live_session(int(session_id))
+    if session_row is None or session_row.get("status") != "active":
+        return ""
+    teacher = (
+        teacher_state
+        if isinstance(teacher_state, dict)
+        else school.live_session_teacher_state_payload(int(session_id)) or {}
     )
+    stage = str(teacher.get("stage") or "").strip().lower()
+    meta = (
+        metadata
+        if isinstance(metadata, dict)
+        else school.live_class_metadata_for_session(int(session_id))
+    )
+    slices = stage_image_channel_slices(meta, int(class_id), stage)
     parts = [f"{ref}|{','.join(names)}" for ref, names in slices]
     blob = f"{int(class_id)}|{stage}|" + ";".join(parts)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:4]
@@ -276,19 +319,27 @@ def build_student_prefetch_cards(
     session_id: int,
     class_id: int,
     *,
-    limit: int = 3,
+    limit: int = PREFETCH_STAGE_IMAGE_CAP,
+    teacher_state: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+    item_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build up to ``limit`` student prefetch rows for ``/api/student/state``.
+    """Build image-only prefetch rows for every imaged card on the current stage.
 
     Args:
         school: School database API.
         session_id: ``live_class_sessions.id``.
         class_id: Game-show ``classes.id``.
-        limit: Maximum cards (default three).
+        limit: Maximum rows (defaults to ``PREFETCH_STAGE_IMAGE_CAP``).
+        teacher_state: Already loaded teacher state (optional).
+        metadata: Already loaded deck metadata (optional).
+        item_rows: Optional lifecycle rows; reserved for callers that already
+            read ``live_session_items`` during ``/state``.
 
     Returns:
         Rows whose ``content`` carries image URLs only (no stem or choices).
     """
+    _ = item_rows
     session_row = school.get_live_session(int(session_id))
     if session_row is None or session_row.get("status") != "active":
         return []
@@ -298,20 +349,21 @@ def build_student_prefetch_cards(
         return []
     if session_class_id != int(class_id):
         return []
-    teacher = school.live_session_teacher_state_payload(session_id) or {}
+    teacher = (
+        teacher_state
+        if isinstance(teacher_state, dict)
+        else school.live_session_teacher_state_payload(session_id) or {}
+    )
     current_stage = str(teacher.get("stage") or "").strip().lower()
-    metadata = school.live_class_metadata_for_session(int(session_id))
+    meta = (
+        metadata
+        if isinstance(metadata, dict)
+        else school.live_class_metadata_for_session(int(session_id))
+    )
     module = str(teacher.get("live_module") or "")
     course = school._section_code_for_class(int(class_id))
-    item_rows = _readonly_live_session_item_rows(school, int(session_id))
-    published = published_catalogue_refs_readonly(item_rows)
     cards: list[dict[str, Any]] = []
-    for row in upcoming_prefetch_rows(
-        metadata,
-        published_refs=published,
-        current_stage=current_stage,
-        limit=limit,
-    ):
+    for row in stage_prefetch_metadata_rows(meta, current_stage):
         public = school._student_public_item_payload(
             row,
             class_id=int(class_id),
@@ -330,6 +382,8 @@ def build_student_prefetch_cards(
             "content": content,
         }
         cards.append({key: item[key] for key in PREFETCH_ROW_KEYS if key in item})
+        if len(cards) >= max(1, int(limit)):
+            break
     return cards
 
 
@@ -422,9 +476,10 @@ def prefetch_live_image_filenames_readonly(
     session_id: int,
     class_id: int,
     *,
-    limit: int = 3,
+    teacher_state: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> set[str]:
-    """Upcoming prefetch image hashes without rank-display writes."""
+    """Stage image hashes for allowlist work (metadata, no rank-display writes)."""
     session_row = school.get_live_session(int(session_id))
     if session_row is None or session_row.get("status") != "active":
         return set()
@@ -434,32 +489,20 @@ def prefetch_live_image_filenames_readonly(
         return set()
     if session_class_id != int(class_id):
         return set()
-    teacher = school.live_session_teacher_state_payload(session_id) or {}
+    teacher = (
+        teacher_state
+        if isinstance(teacher_state, dict)
+        else school.live_session_teacher_state_payload(session_id) or {}
+    )
     current_stage = str(teacher.get("stage") or "").strip().lower()
-    metadata = school.live_class_metadata_for_session(int(session_id))
-    module = str(teacher.get("live_module") or "")
-    course = school._section_code_for_class(int(class_id))
-    published = published_catalogue_refs_readonly(
-        _readonly_live_session_item_rows(school, session_id)
+    meta = (
+        metadata
+        if isinstance(metadata, dict)
+        else school.live_class_metadata_for_session(int(session_id))
     )
     names: set[str] = set()
-    for row in upcoming_prefetch_rows(
-        metadata,
-        published_refs=published,
-        current_stage=current_stage,
-        limit=limit,
-    ):
-        public = school._student_public_item_payload(
-            row,
-            class_id=int(class_id),
-            module=module,
-            course_code=course,
-        )
-        content = prefetch_image_body(public)
-        if not content:
-            continue
-        fake = {"content": content}
-        names |= prefetch_card_image_filenames([fake])
+    for _, filenames in stage_image_channel_slices(meta, int(class_id), current_stage):
+        names.update(filenames)
     return names
 
 
