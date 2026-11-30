@@ -15,6 +15,7 @@ sys.path.insert(0, str(LMS_DIR))
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from board_student_images import (  # noqa: E402
+    can_read_board_image,
     purge_board_images_for_run,
     store_student_board_image,
 )
@@ -33,6 +34,15 @@ def _tiny_jpeg() -> bytes:
 
 class BoardStudentImageTests(unittest.TestCase):
     """Storage validation for student uploads."""
+
+    def test_phone_toolbar_puts_picture_in_more_slot(self) -> None:
+        """Insert image is wired for the phone overflow menu (MCK-573)."""
+        js = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
+        css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
+        self.assertIn("wirePhonePictureOverflow", js)
+        self.assertIn('data-tool="picture"', js)
+        self.assertIn('data-tool="more"', js)
+        self.assertIn(".qboard-tool-more-menu", css)
 
     def test_store_rejects_svg_and_reencodes_jpeg(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -131,6 +141,26 @@ class EditAfterSubmitTests(QuestionBoardTests):
 
     def test_snapshot_digest_tracks_board_seq(self) -> None:
         self.assertNotEqual(snapshot_id("rk", "solo:1", 1), snapshot_id("rk", "solo:1", 2))
+
+    def test_board_image_read_access_membership(self) -> None:
+        """Uploader and teammate may read; another student may not."""
+        prompt_id = self._prompt_id()
+        sid = self.ids[0]
+        other = self.ids[1]
+        self.school.append_question_board_ops(self.session_id, prompt_id, sid, _stroke("a"))
+        self.school.submit_question_board(self.session_id, prompt_id, sid, "")
+        from question_board import question_run_key
+
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
+        board_key = f"solo:{sid}"
+        self.assertTrue(
+            can_read_board_image(self.school, self.class_id, sid, run_key=run_key, board_key=board_key)
+        )
+        self.assertFalse(
+            can_read_board_image(self.school, self.class_id, other, run_key=run_key, board_key=board_key)
+        )
+        self.assertFalse(can_read_board_image(self.school, self.class_id, None, run_key=run_key, board_key=board_key))
 
 
 if __name__ == "__main__":

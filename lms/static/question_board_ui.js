@@ -152,6 +152,71 @@ function toolBar() {
 }
 
 /**
+ * On phone width, park Insert image in the corner "more" slot so Pen–Equation
+ * stay in the vertical column (MCK-573 / MCK-532).
+ *
+ * @param {HTMLElement} tools Toolbar cluster root.
+ */
+function wirePhonePictureOverflow(tools) {
+  const vertical = tools.querySelector(".live-canvas-toolbar-vertical");
+  const corner = tools.querySelector(".live-canvas-toolbar-corner");
+  const picture = tools.querySelector('[data-tool="picture"]');
+  if (!(vertical instanceof HTMLElement) || !(corner instanceof HTMLElement) || !(picture instanceof HTMLButtonElement)) {
+    return;
+  }
+  let more = corner.querySelector('[data-tool="more"]');
+  if (!(more instanceof HTMLButtonElement)) {
+    more = document.createElement("button");
+    more.type = "button";
+    more.dataset.tool = "more";
+    more.className = "qboard-tool-more";
+    more.setAttribute("aria-label", "More tools");
+    more.title = "More tools";
+    more.textContent = "⋯";
+    const menu = document.createElement("div");
+    menu.className = "qboard-tool-more-menu";
+    menu.hidden = true;
+    menu.setAttribute("role", "menu");
+    more.append(menu);
+    corner.insertBefore(more, corner.firstChild);
+  }
+  const menu = more.querySelector(".qboard-tool-more-menu");
+  const narrow = window.matchMedia("(max-width: 719.98px)");
+  /**
+   * Move picture between the vertical column and the overflow menu.
+   */
+  const sync = () => {
+    if (!narrow.matches) {
+      vertical.append(picture);
+      picture.hidden = false;
+      more.hidden = true;
+      if (menu instanceof HTMLElement) menu.hidden = true;
+      return;
+    }
+    if (picture.parentElement !== menu) {
+      menu?.append(picture);
+    }
+    more.hidden = false;
+  };
+  sync();
+  narrow.addEventListener("change", sync);
+  more.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (menu instanceof HTMLElement) menu.hidden = !menu.hidden;
+  });
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (!(menu instanceof HTMLElement) || menu.hidden) return;
+      const target = event.target;
+      if (target instanceof Node && more.contains(target)) return;
+      menu.hidden = true;
+    },
+    true
+  );
+}
+
+/**
  * Show a teacher note under the question card. The live overlay stays
  * on the old question frame; this block sits in the card flow.
  * @param {HTMLElement} slot
@@ -310,6 +375,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   canvas.setAttribute("aria-label", "Whiteboard");
   applyCanvasBoardBackground(canvas, slot.getAttribute("data-qboard-image") || "");
   const tools = toolBar();
+  wirePhonePictureOverflow(tools);
   stage.append(tools, canvas);
   const workspace = document.createElement("div");
   workspace.className = "live-canvas-workspace";
@@ -504,7 +570,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     const scratch = document.createElement("canvas");
     scratch.width = w;
     scratch.height = h;
-  const sctx = scratch.getContext("2d");
+    const sctx = scratch.getContext("2d");
     if (!sctx) throw new Error("canvas");
     sctx.drawImage(bitmap, 0, 0, w, h);
     const blob = await new Promise((resolve, reject) => {
