@@ -12,6 +12,7 @@ import io
 import re
 from pathlib import Path
 from typing import Any
+from html import unescape
 from urllib.parse import unquote, urlparse
 
 from PIL import Image, ImageDraw, ImageFont
@@ -29,10 +30,54 @@ _MODULE_FILE_PATH_RE = re.compile(
 _NEUTRAL_BACKGROUND_RGB = (245, 245, 245)
 
 _LIVE_QUESTION_MARKER = "/live-question-images/"
-_HREF_ATTR_RE = re.compile(
-    r"""(?:\bhref|\bxlink:href)\s*=\s*['\"]([^'\"]+)['\"]""",
+_SVG_ATTR_REF_RE = re.compile(
+    r"""(?:\bhref|\bxlink:href|\bsrc)\s*=\s*(['"])(.*?)\1""",
+    re.IGNORECASE | re.DOTALL,
+)
+_SVG_CSS_URL_RE = re.compile(
+    r"""url\s*\(\s*(['"]?)([^'")]+)\1\s*\)""",
     re.IGNORECASE,
 )
+_SVG_CSS_IMPORT_QUOTED_RE = re.compile(
+    r"""@import\s+(['"])([^'"]+)\1""",
+    re.IGNORECASE,
+)
+_SVG_CSS_IMPORT_URL_RE = re.compile(
+    r"""@import\s+url\s*\(\s*(['"]?)([^'")]+)\1\s*\)""",
+    re.IGNORECASE,
+)
+
+
+def _normalized_svg_ref(raw: str) -> str:
+    """Normalize an SVG URL/reference after entity decoding and trimming."""
+    return unescape(str(raw or "").strip())
+
+
+def _svg_external_ref_allowed(ref: str) -> bool:
+    """Return True when a reference is an in-document fragment or inline data image."""
+    text = _normalized_svg_ref(ref)
+    if not text:
+        return True
+    low = text.lower()
+    if low.startswith("#"):
+        return True
+    if low.startswith("data:image/"):
+        return True
+    return False
+
+
+def _svg_collect_external_refs(markup: str) -> list[str]:
+    """Collect attribute and CSS references that might load external content."""
+    refs: list[str] = []
+    for match in _SVG_ATTR_REF_RE.finditer(markup):
+        refs.append(match.group(2))
+    for match in _SVG_CSS_URL_RE.finditer(markup):
+        refs.append(match.group(2))
+    for match in _SVG_CSS_IMPORT_QUOTED_RE.finditer(markup):
+        refs.append(match.group(2))
+    for match in _SVG_CSS_IMPORT_URL_RE.finditer(markup):
+        refs.append(match.group(2))
+    return refs
 
 
 def _safe_live_question_basename(filename: str) -> str | None:
@@ -50,21 +95,17 @@ def _safe_live_question_basename(filename: str) -> str | None:
 
 def _svg_is_safe_to_rasterize(data: bytes) -> bool:
     """Reject SVGs that pull external resources before PyMuPDF rasterizes them."""
-    lowered = data[:65536].lower()
-    if b"file:" in lowered:
+    text = data.decode("utf-8", errors="ignore")[:65536]
+    sample = text.lower()
+    if "<!doctype" in sample or "<!entity" in sample:
         return False
-    if re.search(rb"https?://", lowered):
+    if re.search(r"\bfile:", sample):
         return False
-    text = data.decode("utf-8", errors="ignore")
-    for match in _HREF_ATTR_RE.finditer(text):
-        target = str(match.group(1) or "").strip()
-        if not target:
-            continue
-        low = target.lower()
-        if low.startswith("#") or low.startswith("data:"):
-            continue
-        return False
+    for ref in _svg_collect_external_refs(text):
+        if not _svg_external_ref_allowed(ref):
+            return False
     return True
+
 
 
 def _confined_file(path: Path, root: Path) -> Path | None:

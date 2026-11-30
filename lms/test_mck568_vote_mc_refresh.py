@@ -340,20 +340,93 @@ class Mck568VoteMcTests(VotePickerFixture):
         ok_url = f"/live-question-images/{self.class_id}/ok.png"
         self.assertIsNotNone(_load_snapshot_background(self.school, self.class_id, ok_url))
 
-    def test_unsafe_svg_background_falls_back_to_neutral(self) -> None:
-        """External-reference SVGs are refused before PyMuPDF and composite neutral."""
+    def test_parabola_grid_svg_is_safe_and_composites(self) -> None:
+        """Real static parabola SVG keeps xmlns and composites under ink."""
+        from pathlib import Path
+
         from board_snapshot import (
-            _NEUTRAL_BACKGROUND_RGB,
+            SNAPSHOT_HEIGHT,
+            SNAPSHOT_WIDTH,
+            _load_snapshot_background,
             _rasterize_background_fitz,
+            _svg_is_safe_to_rasterize,
             render_board_png,
         )
 
-        stroke = [{"color": "#111827", "points": [[0.25, 0.25], [0.35, 0.35]]}]
-        unsafe = b'<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.test/x.png"/></svg>'
-        self.assertIsNone(_rasterize_background_fitz(unsafe, 64, 64))
-        png = render_board_png(stroke, background=unsafe)
+        static_url = "/static/bank-graphs/parabola-grid.svg"
+        blob = _load_snapshot_background(self.school, self.class_id, static_url)
+        self.assertTrue(blob)
+        self.assertTrue(_svg_is_safe_to_rasterize(blob))
+        self.assertIsNotNone(_rasterize_background_fitz(blob, 64, 64))
+        stroke = [{"color": "#111827", "points": [[0.45, 0.45], [0.55, 0.55]]}]
+        png = render_board_png(stroke, background=blob)
+        plain = render_board_png(stroke)
+        self.assertTrue(png and plain)
+
+        def _non_white_count(data: bytes) -> int:
+            img = Image.open(io.BytesIO(data)).convert("RGB")
+            return sum(1 for r, g, b in img.getdata() if r + g + b < 750)
+
+        self.assertGreater(_non_white_count(png), _non_white_count(plain) + 500)
         img = Image.open(io.BytesIO(png)).convert("RGB")
-        self.assertEqual(img.getpixel((0, 0)), _NEUTRAL_BACKGROUND_RGB)
+        under = img.getpixel((int(0.44 * SNAPSHOT_WIDTH), int(0.44 * SNAPSHOT_HEIGHT)))
+        self.assertLess(sum(under), 3 * 250, under)
+
+    def _assert_unsafe_svg_renders_neutral(self, svg: bytes, label: str) -> None:
+        from board_snapshot import (
+            _NEUTRAL_BACKGROUND_RGB,
+            _svg_is_safe_to_rasterize,
+            render_board_png,
+        )
+
+        self.assertFalse(_svg_is_safe_to_rasterize(svg), label)
+        stroke = [{"color": "#111827", "points": [[0.25, 0.25], [0.35, 0.35]]}]
+        png = render_board_png(stroke, background=svg)
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        self.assertEqual(img.getpixel((0, 0)), _NEUTRAL_BACKGROUND_RGB, label)
+
+    def test_unsafe_svg_doctype_system_renders_neutral(self) -> None:
+        svg = (
+            b'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" '
+            b'"/data/lloves/evil.dtd"><svg xmlns="http://www.w3.org/2000/svg"></svg>'
+        )
+        self._assert_unsafe_svg_renders_neutral(svg, "doctype")
+
+    def test_unsafe_svg_entity_renders_neutral(self) -> None:
+        svg = (
+            b'<!ENTITY xxe SYSTEM "/data/lloves.sqlite">'
+            b'<svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>'
+        )
+        self._assert_unsafe_svg_renders_neutral(svg, "entity")
+
+    def test_unsafe_svg_css_url_data_path_renders_neutral(self) -> None:
+        svg = (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<style>rect { fill: url(/data/secret.png); }</style></svg>'
+        )
+        self._assert_unsafe_svg_renders_neutral(svg, "css-url")
+
+    def test_unsafe_svg_css_import_renders_neutral(self) -> None:
+        svg = (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<style>@import "/data/evil.css";</style></svg>'
+        )
+        self._assert_unsafe_svg_renders_neutral(svg, "import")
+
+    def test_unsafe_svg_file_href_renders_neutral(self) -> None:
+        svg = (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<image href="file:///data/secret.png"/></svg>'
+        )
+        self._assert_unsafe_svg_renders_neutral(svg, "file-href")
+
+    def test_unsafe_svg_http_href_renders_neutral(self) -> None:
+        svg = (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<image href="https://evil.test/x.png"/></svg>'
+        )
+        self._assert_unsafe_svg_renders_neutral(svg, "http-href")
+
 
     def test_resolve_snapshot_file_stays_confined(self) -> None:
         """On-disk snapshot paths must resolve inside the class snapshot directory."""
