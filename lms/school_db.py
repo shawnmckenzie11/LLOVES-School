@@ -12992,6 +12992,8 @@ class SchoolDB(LovesDB):
         except Exception:  # noqa: BLE001 - bank apply must not block boot
             logger.exception("MCF3M module 5-7 cartridge bank apply failed")
 
+
+
     def close(self) -> None:
         """Close both sqlite connections."""
         try:
@@ -16193,12 +16195,24 @@ class SchoolDB(LovesDB):
             number = self._module_number_for_images(module, payload)
             if not course or not question_images_in_scope(course, number):
                 return payload
-        return self._present_question_images(
-            payload,
-            course_code=course,
-            module_number=number,
-            source=self._question_payload_for_images(payload),
+        try:
+            from curriculum_bank_images import (
+                borrow_missing_image_fields,
+                prepare_student_question_images,
+            )
+        except ImportError:
+            from lms.curriculum_bank_images import (
+                borrow_missing_image_fields,
+                prepare_student_question_images,
+            )
+        base = payload
+        source = self._question_payload_for_images(payload)
+        if isinstance(source, dict):
+            base = borrow_missing_image_fields(payload, source)
+        shown, _missing = prepare_student_question_images(
+            course, number, base if isinstance(base, dict) else payload
         )
+        return shown
 
     def _same_course_section_classes(
         self,
@@ -32070,6 +32084,12 @@ class SchoolDB(LovesDB):
                 class_id=session_row.get("class_id"),
                 module=figure_module,
                 course_code=figure_course,
+            )
+            public_content = self._enrich_live_card_image_figures(
+                public_content,
+                class_id=int(session_row["class_id"])
+                if session_row and session_row.get("class_id") not in (None, "")
+                else None,
             )
             public_items.append(
                 {
@@ -57367,6 +57387,7 @@ class SchoolDB(LovesDB):
         participant_uuid: str = "",
         codename: str = "",
         unmatched: bool = False,
+        client_prefetch_stamp: str = "",
     ) -> dict[str, Any]:
         """Build the student home / ``/api/student/state`` snapshot.
 
@@ -57398,6 +57419,7 @@ class SchoolDB(LovesDB):
                 participant_uuid=participant_uuid,
                 codename=codename,
                 unmatched=unmatched,
+                client_prefetch_stamp=client_prefetch_stamp,
             )
         finally:
             end_poll_budget(token)
@@ -57453,6 +57475,64 @@ class SchoolDB(LovesDB):
             end_poll_budget(token)
 
 
+    def _enrich_live_card_image_figures(
+        self, payload: dict[str, Any], *, class_id: int | None
+    ) -> dict[str, Any]:
+        """Attach stem image width/height when the bytes are on disk."""
+        if not isinstance(payload, dict) or class_id in (None, ""):
+            return payload if isinstance(payload, dict) else {}
+        try:
+            from question_image_figures import enrich_student_image_figures
+        except ImportError:
+            from lms.question_image_figures import enrich_student_image_figures
+
+        course = self._section_code_for_class(int(class_id))
+        curriculum_root = (
+            Path(__file__).resolve().parent.parent
+            / ".local-data"
+            / "curriculum"
+            / str(course).split("-")[0]
+        )
+        if not curriculum_root.is_dir():
+            curriculum_root = None
+        return enrich_student_image_figures(
+            payload,
+            class_id=int(class_id),
+            data_dir=Path(str(self.data_dir)),
+            curriculum_root=curriculum_root,
+        )
+
+    def student_live_prefetch_cards(
+        self,
+        session_id: int,
+        class_id: int,
+        *,
+        limit: int | None = None,
+        teacher_state: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Image-only prefetch rows for the current stage."""
+        try:
+            from live_prefetch import (
+                PREFETCH_STAGE_IMAGE_CAP,
+                build_student_prefetch_cards,
+            )
+        except ImportError:
+            from lms.live_prefetch import (
+                PREFETCH_STAGE_IMAGE_CAP,
+                build_student_prefetch_cards,
+            )
+
+        cap = PREFETCH_STAGE_IMAGE_CAP if limit in (None, "") else int(limit)
+        return build_student_prefetch_cards(
+            self,
+            int(session_id),
+            int(class_id),
+            limit=cap,
+            teacher_state=teacher_state,
+            metadata=metadata,
+        )
+
     def _stamp_student_run_key(
         self, payload: dict[str, Any], session_row: dict[str, Any] | None
     ) -> None:
@@ -57484,6 +57564,7 @@ class SchoolDB(LovesDB):
         codename: str = "",
         unmatched: bool = False,
         shell_only: bool = False,
+        client_prefetch_stamp: str = "",
     ) -> dict[str, Any]:
         """Fill one student snapshot, stopping between slices at the budget.
 
@@ -57619,6 +57700,32 @@ class SchoolDB(LovesDB):
                 key = ""
             if key:
                 payload["board_key"] = key
+        if not shell_only:
+            ensure_poll_budget()
+            if (
+                session_row is not None
+                and session_row.get("status") == "active"
+            ):
+                with _live_span("live.state", "live.state.build.prefetch_ch"):
+                    try:
+                        from live_prefetch import prefetch_channel_token
+                    except ImportError:
+                        from lms.live_prefetch import prefetch_channel_token
+
+                    channel = prefetch_channel_token(
+                        self,
+                        int(live_session_id),
+                        int(class_id),
+                        teacher_state=payload.get("teacher_state")
+                        if isinstance(payload.get("teacher_state"), dict)
+                        else None,
+                        metadata=payload.get("live_metadata")
+                        if isinstance(payload.get("live_metadata"), dict)
+                        else None,
+                    )
+                    prior = str(client_prefetch_stamp or "").strip()
+                    if prior != channel:
+                        payload["prefetch_ch"] = channel
         self._stamp_student_run_key(payload, session_row)
         return payload
 

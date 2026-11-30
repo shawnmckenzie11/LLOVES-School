@@ -3141,7 +3141,15 @@ body.student-home.is-game-show-welcome .prompt-ack {
   aspect-ratio: 4 / 3;
   border: 1px solid rgba(15, 23, 42, 0.12);
   border-radius: 8px;
-  background: #fff;
+  background: #e8eaed;
+  opacity: 1;
+}
+html.js-live-image-fade .live-question-image.is-full:not(.is-painted) {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+html.js-live-image-fade .live-question-image.is-full.is-painted {
+  opacity: 1;
 }
 .live-q-zoom-badge {
   position: absolute;
@@ -3215,10 +3223,10 @@ body.student-home.is-game-show-welcome .prompt-ack {
 .student-live-card.is-open-extra > .live-q-figures {
   display: flex;
   align-items: flex-start;
-  flex: 1 1 0;
+  flex: 0 0 auto;
   max-height: 40%;
   min-height: 0;
-  overflow: hidden;
+  overflow: visible;
 }
 .student-live-card.is-open-focus .live-q-image-btn,
 .student-live-card.is-open-extra .live-q-image-btn {
@@ -3402,6 +3410,32 @@ body.staff-shell .prompt-choice .live-question-html img,
   display: block;
   max-width: 100%;
   height: auto;
+}
+.student-live-card .live-question-html img.live-question-stem-figure,
+.live-q-inline-figure > img.live-question-stem-figure {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  margin: 0.35rem 0;
+  object-fit: contain;
+  aspect-ratio: 4 / 3;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 8px;
+  background: #fff;
+}
+@media (max-width: 719.98px) {
+  .student-live-card .live-question-html img.live-question-stem-figure,
+  .live-q-inline-figure > img.live-question-stem-figure {
+    max-height: 28dvh;
+  }
+}
+@media (min-width: 720px) {
+  .student-live-card .live-question-html img.live-question-stem-figure,
+  .live-q-inline-figure > img.live-question-stem-figure {
+    max-height: 38dvh;
+    width: clamp(240px, 30vw, 420px);
+  }
 }
 .live-q-option-figure {
   position: relative;

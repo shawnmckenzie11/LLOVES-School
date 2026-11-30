@@ -869,8 +869,7 @@ class GoogleSlidesLiveTests(unittest.TestCase):
             self.class_id, question_png, filename="question.png"
         )
         question = self.student.get(stored["image_url"])
-        self.assertEqual(question.status_code, 200)
-        self.assertTrue(question.get_data().startswith(b"\x89PNG"))
+        self.assertEqual(question.status_code, 404)
         self.assertNotEqual(stored["image_url"], image_url)
 
     def test_private_deck_prompt_saves_the_readonly_token(self) -> None:

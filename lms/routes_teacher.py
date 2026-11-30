@@ -125,6 +125,7 @@ from app import (
     wrap_page,
 )
 
+
 def register_teacher(app, school, shared):
     """Register teacher, IT, and front-door routes on the teacher blueprint.
 
@@ -556,13 +557,18 @@ def register_teacher(app, school, shared):
                     raise
                 # Keep the rejoin cookie. A presence blip is not Leave.
                 note_presence_blip("landing auto-resume skipped")
-        return render_template(
-            "landing.html",
-            **landing_kwargs(
-                one_tap_auto=False,
-                student_code=request.args.get("student_code") or request.args.get("code") or "",
-            ),
+        resp = app.make_response(
+            render_template(
+                "landing.html",
+                **landing_kwargs(
+                    one_tap_auto=False,
+                    student_code=request.args.get("student_code") or request.args.get("code") or "",
+                ),
+            )
         )
+        if request.args.get("ended"):
+            resp.headers["Clear-Site-Data"] = '"cache"'
+        return resp
 
     @bp.route("/request-access", methods=["GET", "POST"])
     def request_access():
@@ -4496,7 +4502,9 @@ def register_teacher(app, school, shared):
         clear_catchup_browser_session(session)
         # MCK-42: signed_out=1 tells the landing page to clear the device's
         # unsent-answer outbox (localStorage) for the next student.
-        return redirect(url_for("landing", signed_out=1))
+        resp = redirect(url_for("landing", signed_out=1))
+        resp.headers["Clear-Site-Data"] = '"cache"'
+        return resp
 
     @bp.route("/api/student/catchup-landing")
     def api_student_catchup_landing():

@@ -16,6 +16,7 @@ import {
 } from "/static/live_question_card.js";
 import { bindWhiteboard } from "/static/live_whiteboard.js";
 import { canvasToPngDataUrl, catchupDrawControlsHtml } from "/static/team_draw.js";
+import { syncQuestionImagePaint } from "/static/live_question_image_gate.js";
 import { featureOn } from "/static/teacher_features.js";
 import { mountCatchupQuestionBoards } from "./question_board_ui.js";
 
@@ -223,6 +224,7 @@ function mountCatchup() {
     })
     .join("")}</div>`;
   root.innerHTML = tabBar + questions.map((q) => catchupCardHtml(q, String(data.tag || ""))).join("");
+  syncQuestionImagePaint(root);
   const showCategory = (id) => {
     root.querySelectorAll("[data-catchup-tab]").forEach((btn) => {
       const on = btn.getAttribute("data-catchup-tab") === id;

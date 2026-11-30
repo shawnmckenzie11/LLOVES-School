@@ -117,6 +117,7 @@ from app import (
     url_for,
     visit_token_from_request,
 )
+
 def register_live(app, school, shared):
     """Register live-class routes on the live blueprint.
 
@@ -173,6 +174,7 @@ def register_live(app, school, shared):
             overview_refresh_allowed,
         )
     _bound_student_class_id = shared._bound_student_class_id
+    # Catch-up image allowlist (no live join).
     _can_access_class_live_asset = shared._can_access_class_live_asset
     _content_questions_scope = shared._content_questions_scope
     _reject_basic_roster = shared._reject_basic_roster
@@ -181,6 +183,8 @@ def register_live(app, school, shared):
     _student_identity = shared._student_identity
     _student_live_context = shared._student_live_context
     _viewer_is_stmtg_tester = shared._viewer_is_stmtg_tester
+
+    from app import _catchup_student_for_class
 
     def _whiteboard_flags(session_id: int) -> tuple[bool, bool]:
         """Return ``(realtime, submit)`` for the caller of this live session.
@@ -1309,6 +1313,10 @@ def register_live(app, school, shared):
             abort(403)
         return send_from_directory(MGS_TEMPLATES, "live_session_overlay.html")
 
+    def _clear_student_live_http_cache(response):
+        """Drop cached live prefetch images when the session ends or the student signs out."""
+        response.headers["Clear-Site-Data"] = '"cache"'
+
     @bp.route(
         "/api/classes/<int:class_id>/live-question-images/<path:filename>"
     )
@@ -1331,10 +1339,11 @@ def register_live(app, school, shared):
             visibility = school.google_slide_image_visibility(int(class_id), filename)
             if visibility != "absent":
                 user = current_user()
-                owner = user is not None and school.teacher_owns_class(
-                    int(user["id"]), int(class_id)
+                staff_preview = user is not None and (
+                    str(user.get("role") or "").strip().lower() == "it"
+                    or school.teacher_owns_class(int(user["id"]), int(class_id))
                 )
-                if not owner:
+                if not staff_preview:
                     ctx = _student_live_context()
                     active = school.get_active_live_session_for_class(int(class_id))
                     try:
@@ -1360,6 +1369,12 @@ def register_live(app, school, shared):
             path = school.live_question_image_path(int(class_id), filename)
             if path is None:
                 abort(404)
+            safe_name = Path(str(filename or "")).name
+            try:
+                from question_image_figures import is_content_addressed_live_image
+            except ImportError:
+                from lms.question_image_figures import is_content_addressed_live_image
+
             response = send_from_directory(path.parent, path.name)
             if visibility != "absent":
                 response.headers["Cache-Control"] = "private, max-age=300"
@@ -1367,6 +1382,52 @@ def register_live(app, school, shared):
                 if not etag:
                     stat = path.stat()
                     response.set_etag(f"{stat.st_mtime_ns:x}-{stat.st_size:x}")
+            elif is_content_addressed_live_image(safe_name):
+                user = current_user()
+                staff_preview = user is not None and (
+                    str(user.get("role") or "").strip().lower() == "it"
+                    or school.teacher_owns_class(int(user["id"]), int(class_id))
+                )
+                if not staff_preview:
+                    try:
+                        from live_prefetch import (
+                            catchup_student_live_image_filenames,
+                            student_content_addressed_live_image_allowed,
+                        )
+                    except ImportError:
+                        from lms.live_prefetch import (
+                            catchup_student_live_image_filenames,
+                            student_content_addressed_live_image_allowed,
+                        )
+                    ctx = _student_live_context()
+                    live_id = 0
+                    if isinstance(ctx, dict) and int(ctx.get("class_id") or 0) == int(
+                        class_id
+                    ):
+                        try:
+                            live_id = int(ctx.get("live_session_id") or 0)
+                        except (TypeError, ValueError):
+                            live_id = 0
+                    if live_id > 0:
+                        if not student_content_addressed_live_image_allowed(
+                            school, live_id, int(class_id), safe_name
+                        ):
+                            abort(404)
+                    else:
+                        student_id = _catchup_student_for_class(school, int(class_id))
+                        if student_id is None:
+                            abort(404)
+                        allowed = catchup_student_live_image_filenames(
+                            school, int(class_id), int(student_id)
+                        )
+                        if safe_name.lower() not in {name.lower() for name in allowed}:
+                            abort(404)
+                digest = safe_name.rsplit(".", 1)[0].lower()
+                response.headers["Cache-Control"] = (
+                    "private, max-age=31536000, immutable"
+                )
+                response.set_etag(digest)
+                response = response.make_conditional(request.environ)
         live_transaction_data(
             **{
                 "image.status": int(response.status_code),
@@ -1396,6 +1457,7 @@ def register_live(app, school, shared):
             )
         else:
             resp = redirect(dest)
+        _clear_student_live_http_cache(resp)
         clear_rejoin_cookie(resp)
         return resp
 
@@ -1410,7 +1472,7 @@ def register_live(app, school, shared):
             live_session_id: Session the client was polling.
         """
         _note_live_session_gone(live_session_id)
-        return jsonify(
+        resp = jsonify(
             {
                 "ok": True,
                 "status": "ended",
@@ -1423,6 +1485,8 @@ def register_live(app, school, shared):
                 ),
             }
         )
+        _clear_student_live_http_cache(resp)
+        return resp
 
     def _require_active_live_attendee(
         *,
@@ -2053,6 +2117,7 @@ def register_live(app, school, shared):
         clear_student_session_keys(session)
         resp = redirect(url_for("landing"))
         resp.headers["Cache-Control"] = "no-store"
+        _clear_student_live_http_cache(resp)
         clear_rejoin_cookie(resp)
         return resp
 
@@ -2396,6 +2461,7 @@ def register_live(app, school, shared):
                         or ""
                     ),
                     unmatched=unmatched,
+                    client_prefetch_stamp=str(request.args.get("prefetch_ch") or request.args.get("prefetch_stamp") or "").strip(),
                 )
             payload["display_time"] = school.live_session_display_time(int(class_id))
             payload["stamp"] = stamp
@@ -2455,6 +2521,56 @@ def register_live(app, school, shared):
             }
         )
         return reply
+
+    @bp.route("/api/student/prefetch-cards")
+    @student_required
+    @_guard_live_poll
+    def student_prefetch_cards():
+        """Upcoming question images for HTTP warm-cache (separate from /state)."""
+        denied = _require_active_live_attendee(as_json=True)
+        if denied is not None:
+            return denied
+        ctx = _student_live_context()
+        if ctx is None or _bound_student_class_id(ctx) is None:
+            return jsonify({"ok": True, "prefetch_cards": [], "prefetch_ch": ""})
+        ident = _student_identity()
+        if ident is None:
+            return jsonify({"ok": True, "prefetch_cards": [], "prefetch_ch": ""})
+        _offering, class_id, student_id = ident
+        live_raw = (ctx or {}).get("live_session_id") or session.get(
+            "student_live_session_id"
+        )
+        try:
+            live_session_id = int(live_raw)
+        except (TypeError, ValueError):
+            return jsonify({"ok": True, "prefetch_cards": [], "prefetch_ch": ""})
+        try:
+            from live_prefetch import prefetch_channel_token
+        except ImportError:
+            from lms.live_prefetch import prefetch_channel_token
+        teacher = school.live_session_teacher_state_payload(live_session_id) or {}
+        metadata = school.live_class_metadata_for_session(int(live_session_id))
+        cards = school.student_live_prefetch_cards(
+            live_session_id,
+            int(class_id),
+            teacher_state=teacher,
+            metadata=metadata,
+        )
+        channel = prefetch_channel_token(
+            school,
+            live_session_id,
+            int(class_id),
+            teacher_state=teacher,
+            metadata=metadata,
+        )
+        return jsonify(
+            {
+                "ok": True,
+                "prefetch_cards": json_safe(cards),
+                "prefetch_ch": channel,
+            }
+        )
+
 
     @bp.route("/api/student/live-prompt")
     @student_required
