@@ -432,19 +432,147 @@ class Mck569PrefetchTests(unittest.TestCase):
 
 
 
-    def test_prefetch_ch_changes_after_publish(self) -> None:
-        """Prefetch channel token advances when the published set changes."""
+    def test_prefetch_ch_changes_when_upcoming_slice_changes(self) -> None:
+        """Prefetch channel moves when stage or the next-3 image slice changes."""
         from live_prefetch import prefetch_channel_token
 
         before = prefetch_channel_token(self.school, self.session_id, self.class_id)
-        self._publish_image_on_item(
-            f"/api/classes/{self.class_id}/live-question-images/{hashlib.sha256(_PNG).hexdigest()}.png"
+        meta = self.school.live_class_metadata_for_session(self.session_id)
+        stage = str(
+            (self.school.live_session_teacher_state_payload(self.session_id) or {}).get(
+                "stage"
+            )
+            or ""
+        ).strip()
+        alt = ""
+        for page in meta.get("pages") or []:
+            if not isinstance(page, dict):
+                continue
+            candidate = str(page.get("stage") or "").strip()
+            if candidate and candidate.lower() != stage.lower():
+                alt = candidate
+                break
+        self.assertTrue(alt, msg="expected two stages in seeded metadata")
+        staff = self.app.test_client()
+        staff.get("/auth/google?portal=staff")
+        staff.get("/auth/google/callback?email=teacher@gmail.com&name=Teacher")
+        verify = self.school.get_user_by_email("teacher@gmail.com")["verification_code"]
+        staff.post("/verify-email", data={"code": verify})
+        staff.post(
+            f"/api/live-sessions/{self.session_id}/teacher-state",
+            json={"stage": alt, "page_id": alt},
         )
         after = prefetch_channel_token(self.school, self.session_id, self.class_id)
         self.assertNotEqual(before, after)
         first = self.student.get("/api/student/state")
         ch = (first.get_json() or {}).get("prefetch_ch")
         self.assertEqual(ch, after)
+
+    def test_prefetch_ch_stable_after_close_on_published_item(self) -> None:
+        """Close does not move the channel when the upcoming prefetch slice is unchanged."""
+        import importlib.util
+        import logging
+        import os
+        import tempfile
+
+        from live_prefetch import prefetch_channel_token
+
+        logging.disable(logging.WARNING)
+        os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
+        spec = importlib.util.spec_from_file_location(
+            "load_class_script",
+            Path(__file__).resolve().parents[1] / "scripts" / "load_class.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        tmp = tempfile.mkdtemp()
+        school = None
+        try:
+            fixtures, app = mod.seed(
+                Path(tmp), 4, None, classes=1, items=1, include_mc=True, retain=True
+            )
+            fx = fixtures[0]
+            school = app.config["SCHOOL_DB"]
+            mod._budget_show_prepared_page(school, fx)
+            mc = next(item for item in fx["items"] if item.get("kind") == "mc")
+            self.assertEqual(200, mod._budget_publish(fx, mc))
+            after_publish = prefetch_channel_token(
+                school, int(fx["session_id"]), int(fx["class_id"])
+            )
+            mod._budget_close(fx, mc)
+            after_close = prefetch_channel_token(
+                school, int(fx["session_id"]), int(fx["class_id"])
+            )
+            self.assertEqual(
+                after_publish,
+                after_close,
+                msg="close should not change prefetch_ch when upcoming slice is stable",
+            )
+        finally:
+            logging.disable(logging.NOTSET)
+            if school is not None:
+                school.close()
+
+    def test_load_budget_phones_prefetch_on_channel_change(self) -> None:
+        """Budget phones GET prefetch-cards only when prefetch_ch changes."""
+        import importlib.util
+        import logging
+        import os
+        import tempfile
+
+        from live_prefetch import prefetch_channel_token
+
+        logging.disable(logging.WARNING)
+        os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
+        spec = importlib.util.spec_from_file_location(
+            "load_class_script",
+            Path(__file__).resolve().parents[1] / "scripts" / "load_class.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        tmp = tempfile.mkdtemp()
+        school = None
+        try:
+            fixtures, app = mod.seed(
+                Path(tmp), 4, None, classes=1, items=1, include_mc=True, retain=True
+            )
+            fx = fixtures[0]
+            school = app.config["SCHOOL_DB"]
+            mod._budget_reset_phone_http(fx)
+            mod._budget_warmup(fx)
+            traffic = mod._budget_per_seat_http(fx)
+            self.assertGreaterEqual(traffic["per_seat_prefetch_requests"], 1.0)
+            mc = next(item for item in fx["items"] if item.get("kind") == "mc")
+            mod._budget_publish(fx, mc)
+            for row in fx["students"]:
+                mod._budget_student_poll(row)
+            after_publish = prefetch_channel_token(
+                school, int(fx["session_id"]), int(fx["class_id"])
+            )
+            prefetch_after_publish = mod._budget_per_seat_http(fx)[
+                "per_seat_prefetch_requests"
+            ]
+            mod._budget_close(fx, mc)
+            after_close = prefetch_channel_token(
+                school, int(fx["session_id"]), int(fx["class_id"])
+            )
+            self.assertEqual(after_publish, after_close)
+            for row in fx["students"]:
+                mod._budget_student_poll(row)
+            prefetch_after_close = mod._budget_per_seat_http(fx)[
+                "per_seat_prefetch_requests"
+            ]
+            self.assertEqual(
+                prefetch_after_close,
+                prefetch_after_publish,
+                msg="prefetch GET count should not rise on close when channel is stable",
+            )
+        finally:
+            logging.disable(logging.NOTSET)
+            if school is not None:
+                school.close()
 
     def test_prefetch_build_skips_list_live_session_items(self) -> None:
         """Prefetch card build uses readonly lifecycle rows."""

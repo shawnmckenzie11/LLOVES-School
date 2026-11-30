@@ -956,6 +956,9 @@ def start_phone_threads(
             params["seq"] = st["seq"]
         if st.get("stamp"):
             params["stamp"] = st["stamp"]
+        prior_ch = str(st.get("prefetch_ch") or "").strip()
+        if prior_ch:
+            params["prefetch_ch"] = prior_ch
         t0 = time.perf_counter()
         try:
             rv = sess.get(base + "/api/student/state", params=params, timeout=60)
@@ -989,6 +992,25 @@ def start_phone_threads(
             st["seq"] = body.get("state_seq")
         if body.get("stamp"):
             st["stamp"] = str(body["stamp"])
+        new_ch = str(body.get("prefetch_ch") or "").strip()
+        if new_ch and new_ch != prior_ch:
+            st["prefetch_ch"] = new_ch
+            t1 = time.perf_counter()
+            try:
+                pr = sess.get(base + "/api/student/prefetch-cards", timeout=60)
+                rec.add(
+                    "student_prefetch_cards",
+                    pr.status_code,
+                    (time.perf_counter() - t1) * 1000,
+                    scope=str(sid),
+                )
+            except Exception:  # noqa: BLE001
+                rec.add(
+                    "student_prefetch_cards_error",
+                    599,
+                    (time.perf_counter() - t1) * 1000,
+                    scope=str(sid),
+                )
         st["payload"] = body
 
     def phone_stream(st: dict[str, Any]) -> None:
@@ -1754,20 +1776,61 @@ def _budget_state_p95_ms(fx: dict[str, Any]) -> float:
     return float(ordered[index])
 
 
+def _budget_track_http(
+    student: dict[str, Any], *, kind: str, status: int, nbytes: int
+) -> None:
+    """Accumulate per-seat HTTP counters for budget reports."""
+    student[f"{kind}_requests"] = int(student.get(f"{kind}_requests") or 0) + 1
+    student[f"{kind}_bytes"] = int(student.get(f"{kind}_bytes") or 0) + int(nbytes)
+
+
+def _budget_maybe_prefetch(student: dict[str, Any], body: dict[str, Any]) -> None:
+    """GET ``/api/student/prefetch-cards`` when ``prefetch_ch`` moves (real phones)."""
+    prior = str(student.get("prefetch_ch") or "").strip()
+    new_ch = str(body.get("prefetch_ch") or "").strip()
+    if not new_ch or new_ch == prior:
+        return
+    student["prefetch_ch"] = new_ch
+    rv = student["client"].get("/api/student/prefetch-cards")
+    _budget_track_http(student, kind="prefetch", status=int(rv.status_code), nbytes=len(rv.get_data() or b""))
+
+
+def _budget_student_poll(student: dict[str, Any]) -> int:
+    """One ``/state`` poll plus prefetch when the channel changes.
+
+    Returns:
+        ``1`` when the poll rebuilt, else ``0``.
+    """
+    query: dict[str, Any] = {}
+    if student.get("seq") is not None:
+        query["seq"] = student["seq"]
+    if student.get("stamp"):
+        query["stamp"] = student["stamp"]
+    prior_ch = str(student.get("prefetch_ch") or "").strip()
+    if prior_ch:
+        query["prefetch_ch"] = prior_ch
+    rv = student["client"].get("/api/student/state", query_string=query)
+    body = rv.get_json(silent=True) or {}
+    _budget_track_http(
+        student, kind="state", status=int(rv.status_code), nbytes=len(rv.get_data() or b"")
+    )
+    if body.get("state_seq") is not None:
+        student["seq"] = body.get("state_seq")
+    if body.get("stamp"):
+        student["stamp"] = str(body["stamp"])
+    _budget_maybe_prefetch(student, body)
+    student["payload"] = body
+    return 0 if body.get("unchanged") else 1
+
+
 def _budget_warmup(fx: dict[str, Any]) -> None:
-    """Store each phone's seq and stamp after a full ``/state``.
+    """Store each phone's seq, stamp, and prefetch channel like a real poll.
 
     Args:
         fx: One retained class fixture.
     """
     for student in fx["students"]:
-        rv = student["client"].get("/api/student/state")
-        body = rv.get_json(silent=True) or {}
-        student["seq"] = body.get("state_seq")
-        student["stamp"] = body.get("stamp")
-        if body.get("prefetch_ch"):
-            student["prefetch_ch"] = str(body.get("prefetch_ch"))
-        student["payload"] = body
+        _budget_student_poll(student)
 
 
 def _budget_rebuilds(fx: dict[str, Any]) -> int:
@@ -1776,21 +1839,56 @@ def _budget_rebuilds(fx: dict[str, Any]) -> int:
     Args:
         fx: One retained class fixture with seq and stamp stored.
     """
-    builds = 0
-    for student in fx["students"]:
-        rv = student["client"].get(
-            "/api/student/state",
-            query_string={
-                "seq": student.get("seq"),
-                "stamp": student.get("stamp"),
-                **({"prefetch_ch": student.get("prefetch_ch")} if student.get("prefetch_ch") else {}),
-            },
-        )
-        body = rv.get_json(silent=True) or {}
-        if not body.get("unchanged"):
-            builds += 1
+    builds = sum(_budget_student_poll(student) for student in fx["students"])
     fx["staff_client"].get(f"/api/live-sessions/{fx['session_id']}/state")
     return builds + 1
+
+
+def _budget_per_seat_http(fx: dict[str, Any]) -> dict[str, float]:
+    """Average student ``/state`` and prefetch traffic per joined seat."""
+    students = fx.get("students") or []
+    n = max(1, len(students))
+    state_req = sum(int(row.get("state_requests") or 0) for row in students)
+    prefetch_req = sum(int(row.get("prefetch_requests") or 0) for row in students)
+    state_bytes = sum(int(row.get("state_bytes") or 0) for row in students)
+    prefetch_bytes = sum(int(row.get("prefetch_bytes") or 0) for row in students)
+    total_req = state_req + prefetch_req
+    total_bytes = state_bytes + prefetch_bytes
+    return {
+        "per_seat_state_requests": round(state_req / n, 2),
+        "per_seat_prefetch_requests": round(prefetch_req / n, 2),
+        "per_seat_requests": round(total_req / n, 2),
+        "per_seat_state_bytes": round(state_bytes / n, 1),
+        "per_seat_prefetch_bytes": round(prefetch_bytes / n, 1),
+        "per_seat_bytes": round(total_bytes / n, 1),
+    }
+
+
+def _budget_reset_phone_http(fx: dict[str, Any]) -> None:
+    """Clear per-seat HTTP counters before a measured segment."""
+    for student in fx.get("students") or []:
+        for key in (
+            "state_requests",
+            "prefetch_requests",
+            "state_bytes",
+            "prefetch_bytes",
+        ):
+            student.pop(key, None)
+
+
+def _budget_publish_close_cycle_traffic(
+    fx: dict[str, Any], item: dict[str, Any]
+) -> dict[str, float]:
+    """Measure one publish plus close for each phone (state + prefetch)."""
+    _budget_reset_phone_http(fx)
+    _budget_warmup(fx)
+    _budget_publish(fx, item)
+    for student in fx["students"]:
+        _budget_student_poll(student)
+    _budget_close(fx, item)
+    for student in fx["students"]:
+        _budget_student_poll(student)
+    return _budget_per_seat_http(fx)
 
 
 def _budget_show_prepared_page(school: Any, fx: dict[str, Any]) -> None:
@@ -2374,6 +2472,7 @@ def run_sqlite_budget(students: int, out: Path) -> int:
         _budget_attach_slide_deck(school, fx, 22)
         mc = next(item for item in fx["items"] if item.get("kind") == "mc")
         rank = next(item for item in fx["items"] if item.get("kind") == "rank")
+        _budget_reset_phone_http(fx)
         mc_stages = _budget_publish_timed(school, fx, mc)
         errors.extend(_push_latency_errors("mc", mc_stages, roster))
         if int(mc_stages.get("status") or 0) == 200:
@@ -2401,6 +2500,9 @@ def run_sqlite_budget(students: int, out: Path) -> int:
             summary["sentry_tap_events"] += transport.events - before_sentry[0]
             summary["sentry_tap_logs"] += transport.logs - before_sentry[1]
         _budget_close(fx, mc)
+        for student in fx["students"]:
+            _budget_student_poll(student)
+        summary["mc_publish_close_traffic"] = _budget_per_seat_http(fx)
         rank_stages = _budget_publish_timed(school, fx, rank)
         summary["push_latency"] = {"mc": mc_stages, "rank": rank_stages}
         errors.extend(_push_latency_errors("rank", rank_stages, roster))
@@ -2460,6 +2562,7 @@ def run_sqlite_budget(students: int, out: Path) -> int:
         summary["state_p95_ms"] = round(state_p95, 1)
         if state_p95 >= 800:
             errors.append(f"state p95 {state_p95:.1f} ms, want < 800")
+        summary.update(_budget_per_seat_http(fx))
         summary["ok"] = not errors
         summary["errors"] = errors
         (out / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -2479,6 +2582,12 @@ def run_sqlite_budget(students: int, out: Path) -> int:
             f" slide_forward_reload_peak={summary.get('slide_forward_reload_peak')}"
             f" slide_forward_light_postcards={summary.get('slide_forward_light_postcards')}"
             f" sentry_tap_events={summary.get('sentry_tap_events')}"
+            f" per_seat_requests={summary.get('per_seat_requests')}"
+            f" per_seat_prefetch_requests={summary.get('per_seat_prefetch_requests')}"
+            f" per_seat_bytes={summary.get('per_seat_bytes')}"
+            f" per_seat_prefetch_bytes={summary.get('per_seat_prefetch_bytes')}"
+            f" mc_publish_close_per_seat_requests={summary.get('mc_publish_close_traffic', {}).get('per_seat_requests')}"
+            f" mc_publish_close_per_seat_bytes={summary.get('mc_publish_close_traffic', {}).get('per_seat_bytes')}"
             f" sentry_tap_logs={summary.get('sentry_tap_logs')}"
         )
         return 0

@@ -192,41 +192,82 @@ def prefetch_cards_stamp(cards: list[dict[str, Any]]) -> str:
     blob = json.dumps(cards, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
-def _published_lifecycle_channel_marker(
-    school: "SchoolDB", session_id: int
-) -> tuple[int, str]:
-    """Read-only published/closed lifecycle marker for the prefetch channel."""
-    sid = int(session_id)
-    with school._lock:
-        row = school.conn.execute(
-            """
-            SELECT
-                COUNT(*) AS published_count,
-                MAX(COALESCE(updated_at, published_at, closed_at, '')) AS last_touch
-            FROM live_session_items
-            WHERE live_session_id = ?
-              AND (
-                published_at IS NOT NULL
-                OR LOWER(COALESCE(status, '')) IN ('active', 'closed')
-              )
-            """,
-            (sid,),
-        ).fetchone()
-    count = int(row["published_count"] or 0) if row is not None else 0
-    touch = str(row["last_touch"] or "") if row is not None else ""
-    return count, touch
+def _metadata_row_image_filenames(row: dict[str, Any], class_id: int) -> tuple[str, ...]:
+    """Content-addressed image basenames on a catalogue row (metadata only)."""
+    names: set[str] = set()
+    blob = json.dumps(row, sort_keys=True, separators=(",", ":"), default=str)
+    names |= _live_image_hashes_in_blob(blob, int(class_id))
+    for field in ("image_url",):
+        name = Path(str(row.get(field) or "").strip()).name
+        if _LIVE_IMAGE_NAME.match(name):
+            names.add(name.lower())
+    for field in ("image_urls", "options_image_urls"):
+        listed = row.get(field)
+        if not isinstance(listed, list):
+            continue
+        for entry in listed:
+            url = entry.get("url") if isinstance(entry, dict) else entry
+            name = Path(str(url or "").strip()).name
+            if _LIVE_IMAGE_NAME.match(name):
+                names.add(name.lower())
+    return tuple(sorted(names))
+
+
+def prefetch_channel_slices_readonly(
+    school: "SchoolDB",
+    session_id: int,
+    class_id: int,
+    *,
+    limit: int = 3,
+) -> tuple[str, list[tuple[str, tuple[str, ...]]]]:
+    """Stage and ordered upcoming prefetch slice (refs + image names).
+
+    Uses readonly lifecycle rows and catalogue metadata only — no
+    ``list_live_session_items`` and no ``_student_public_item_payload``.
+    """
+    session_row = school.get_live_session(int(session_id))
+    if session_row is None or session_row.get("status") != "active":
+        return "", []
+    try:
+        session_class_id = int(session_row.get("class_id"))
+    except (TypeError, ValueError):
+        return "", []
+    if session_class_id != int(class_id):
+        return "", []
+    teacher = school.live_session_teacher_state_payload(int(session_id)) or {}
+    stage = str(teacher.get("stage") or "").strip().lower()
+    metadata = school.live_class_metadata_for_session(int(session_id))
+    published = published_catalogue_refs_readonly(
+        _readonly_live_session_item_rows(school, int(session_id))
+    )
+    slices: list[tuple[str, tuple[str, ...]]] = []
+    for row in upcoming_prefetch_rows(
+        metadata,
+        published_refs=published,
+        current_stage=stage,
+        limit=limit,
+    ):
+        names = _metadata_row_image_filenames(row, int(class_id))
+        if not names:
+            continue
+        ref = prefetch_row_ref(row)
+        if not ref:
+            continue
+        slices.append((ref, names))
+    return stage, slices
 
 
 def prefetch_channel_token(
     school: "SchoolDB", session_id: int, class_id: int
 ) -> str:
-    """Four-char token when stage or the published/closed set changes."""
+    """Four-char token when stage or the upcoming prefetch slice changes."""
     import hashlib
 
-    teacher = school.live_session_teacher_state_payload(int(session_id)) or {}
-    stage = str(teacher.get("stage") or "").strip().lower()
-    count, touch = _published_lifecycle_channel_marker(school, int(session_id))
-    blob = f"{int(class_id)}|{stage}|{count}|{touch}"
+    stage, slices = prefetch_channel_slices_readonly(
+        school, int(session_id), int(class_id)
+    )
+    parts = [f"{ref}|{','.join(names)}" for ref, names in slices]
+    blob = f"{int(class_id)}|{stage}|" + ";".join(parts)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:4]
 
 
