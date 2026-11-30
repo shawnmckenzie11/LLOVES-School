@@ -431,6 +431,39 @@ class Mck569PrefetchTests(unittest.TestCase):
 
 
 
+
+    def test_prefetch_ch_changes_after_publish(self) -> None:
+        """Prefetch channel token advances when the published set changes."""
+        from live_prefetch import prefetch_channel_token
+
+        before = prefetch_channel_token(self.school, self.session_id, self.class_id)
+        self._publish_image_on_item(
+            f"/api/classes/{self.class_id}/live-question-images/{hashlib.sha256(_PNG).hexdigest()}.png"
+        )
+        after = prefetch_channel_token(self.school, self.session_id, self.class_id)
+        self.assertNotEqual(before, after)
+        first = self.student.get("/api/student/state")
+        ch = (first.get_json() or {}).get("prefetch_ch")
+        self.assertEqual(ch, after)
+
+    def test_prefetch_build_skips_list_live_session_items(self) -> None:
+        """Prefetch card build uses readonly lifecycle rows."""
+        from live_prefetch import build_student_prefetch_cards
+
+        calls: list[int] = []
+        original = self.school.list_live_session_items
+
+        def tracking(session_id: int):
+            calls.append(int(session_id))
+            return original(session_id)
+
+        self.school.list_live_session_items = tracking
+        try:
+            build_student_prefetch_cards(self.school, self.session_id, self.class_id)
+        finally:
+            self.school.list_live_session_items = original
+        self.assertEqual(calls, [])
+
     def test_prefetch_ch_omitted_when_channel_matches(self) -> None:
         """Repeat polls omit prefetch_ch when the client already has the channel."""
         first = self.student.get("/api/student/state")

@@ -12975,7 +12975,6 @@ class SchoolDB(LovesDB):
         self._module_bank_mc_cache_misses = 0
         self._module_bank_mc_cache_enabled = True
         self._module_bank_mc_cache_ttl = float(self.MODULE_BANK_MC_CACHE_TTL_SECONDS)
-        self._live_image_allowlist_revision: dict[int, int] = {}
         try:
             self.purge_orphaned_attendance_participation()
         except Exception:  # noqa: BLE001 - orphan cleanup must not block boot
@@ -12993,58 +12992,6 @@ class SchoolDB(LovesDB):
         except Exception:  # noqa: BLE001 - bank apply must not block boot
             logger.exception("MCF3M module 5-7 cartridge bank apply failed")
 
-
-
-    def live_image_allowlist_revision(self, session_id: int) -> int:
-        """Monotonic revision for readonly live image allowlists on this worker."""
-        return int(self._live_image_allowlist_revision.get(int(session_id), 0))
-
-    def bump_live_image_allowlist_revision(self, session_id: int) -> None:
-        """Bump worker-local revision when allowlist inputs change outside item rows."""
-        sid = int(session_id)
-        self._live_image_allowlist_revision[sid] = self.live_image_allowlist_revision(sid) + 1
-
-    def live_session_image_allowlist_stamp(self, session_id: int) -> tuple[int, str, int]:
-        """Cheap DB marker for readonly live image allowlists (multi-worker safe).
-
-        Returns publish count, latest item touch time, and this worker's extra revision.
-        """
-        sid = int(session_id)
-        with self._lock:
-            row = self.conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS published_count,
-                    MAX(COALESCE(updated_at, published_at, closed_at, '')) AS last_touch
-                FROM live_session_items
-                WHERE live_session_id = ?
-                  AND (
-                    published_at IS NOT NULL
-                    OR LOWER(COALESCE(status, '')) IN ('active', 'closed')
-                  )
-                """,
-                (sid,),
-            ).fetchone()
-        count = int(row["published_count"] or 0) if row is not None else 0
-        touch = str(row["last_touch"] or "") if row is not None else ""
-        return count, touch, self.live_image_allowlist_revision(sid)
-
-    def catchup_link_set_stamp(self, class_id: int) -> tuple[int, str]:
-        """Revision for catch-up link rows on one class (count + latest updated_at)."""
-        cid = int(class_id)
-        with self._lock:
-            row = self.conn.execute(
-                """
-                SELECT COUNT(*) AS link_count,
-                       MAX(COALESCE(updated_at, created_at, '')) AS last_touch
-                FROM catchup_links
-                WHERE class_id = ?
-                """,
-                (cid,),
-            ).fetchone()
-        count = int(row["link_count"] or 0) if row is not None else 0
-        touch = str(row["last_touch"] or "") if row is not None else ""
-        return count, touch
 
 
     def close(self) -> None:
@@ -25067,7 +25014,6 @@ class SchoolDB(LovesDB):
             self.conn.commit()
         if self.rank_display_order(item):
             self._clear_rank_display_pending(int(item["id"]))
-        self.bump_live_image_allowlist_revision(int(session_id))
         published = self.get_live_session_item(session_id, int(item["id"]))
         published_id = str(published.get("item_id") or "").strip().lower().replace(
             "-", "_"
@@ -25097,7 +25043,6 @@ class SchoolDB(LovesDB):
                 session_id, str(published.get("publish_mode") or "")
             )
         self._note_published_here(session_id, published)
-        self.bump_live_image_allowlist_revision(int(session_id))
         return published
 
     def _note_published_here(
@@ -43147,8 +43092,6 @@ class SchoolDB(LovesDB):
                 session_id, payload, chain_state=state, fire_open=False
             )
         stage_moved = str(payload.get("stage") or "") != str(prev_stage or "")
-        if stage_moved:
-            self.bump_live_image_allowlist_revision(int(session_id))
         if "page_number" not in kwargs and ("page_id" in kwargs or stage_moved):
             self._stamp_page_number_for_legacy_stage(
                 session_id, payload, prev_stage=prev_stage
@@ -57735,13 +57678,12 @@ class SchoolDB(LovesDB):
             ):
                 with _live_span("live.state", "live.state.build.prefetch_ch"):
                     try:
-                        from live_prefetch import prefetch_channel_token_from_teacher
+                        from live_prefetch import prefetch_channel_token
                     except ImportError:
-                        from lms.live_prefetch import prefetch_channel_token_from_teacher
+                        from lms.live_prefetch import prefetch_channel_token
 
-                    teacher = payload.get("teacher_state") if isinstance(payload.get("teacher_state"), dict) else {}
-                    channel = prefetch_channel_token_from_teacher(
-                        teacher, live_session_id=int(live_session_id)
+                    channel = prefetch_channel_token(
+                        self, int(live_session_id), int(class_id)
                     )
                     prior = str(client_prefetch_stamp or "").strip()
                     if prior != channel:

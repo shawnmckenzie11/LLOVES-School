@@ -1765,6 +1765,8 @@ def _budget_warmup(fx: dict[str, Any]) -> None:
         body = rv.get_json(silent=True) or {}
         student["seq"] = body.get("state_seq")
         student["stamp"] = body.get("stamp")
+        if body.get("prefetch_ch"):
+            student["prefetch_ch"] = str(body.get("prefetch_ch"))
         student["payload"] = body
 
 
@@ -1778,7 +1780,11 @@ def _budget_rebuilds(fx: dict[str, Any]) -> int:
     for student in fx["students"]:
         rv = student["client"].get(
             "/api/student/state",
-            query_string={"seq": student.get("seq"), "stamp": student.get("stamp")},
+            query_string={
+                "seq": student.get("seq"),
+                "stamp": student.get("stamp"),
+                **({"prefetch_ch": student.get("prefetch_ch")} if student.get("prefetch_ch") else {}),
+            },
         )
         body = rv.get_json(silent=True) or {}
         if not body.get("unchanged"):

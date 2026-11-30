@@ -192,32 +192,41 @@ def prefetch_cards_stamp(cards: list[dict[str, Any]]) -> str:
     blob = json.dumps(cards, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
+def _published_lifecycle_channel_marker(
+    school: "SchoolDB", session_id: int
+) -> tuple[int, str]:
+    """Read-only published/closed lifecycle marker for the prefetch channel."""
+    sid = int(session_id)
+    with school._lock:
+        row = school.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS published_count,
+                MAX(COALESCE(updated_at, published_at, closed_at, '')) AS last_touch
+            FROM live_session_items
+            WHERE live_session_id = ?
+              AND (
+                published_at IS NOT NULL
+                OR LOWER(COALESCE(status, '')) IN ('active', 'closed')
+              )
+            """,
+            (sid,),
+        ).fetchone()
+    count = int(row["published_count"] or 0) if row is not None else 0
+    touch = str(row["last_touch"] or "") if row is not None else ""
+    return count, touch
 
 
-
-def prefetch_channel_token_from_teacher(
-    teacher: dict[str, Any], *, live_session_id: int
+def prefetch_channel_token(
+    school: "SchoolDB", session_id: int, class_id: int
 ) -> str:
-    """Cheap prefetch channel token without extra sqlite (state poll budget)."""
-    import hashlib
-
-    stage = str((teacher or {}).get("stage") or "").strip().lower()
-    seq = int((teacher or {}).get("state_seq") or 0)
-    blob = f"{int(live_session_id)}|{stage}|{seq}"
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:4]
-
-def student_prefetch_channel_token(
-    school: "SchoolDB",
-    session_id: int,
-    class_id: int,
-) -> str:
-    """Four-character token when the prefetch channel changes (stage or publish)."""
+    """Four-char token when stage or the published/closed set changes."""
     import hashlib
 
     teacher = school.live_session_teacher_state_payload(int(session_id)) or {}
     stage = str(teacher.get("stage") or "").strip().lower()
-    count, touch, rev = school.live_session_image_allowlist_stamp(int(session_id))
-    blob = f"{int(class_id)}|{stage}|{count}|{touch}|{rev}"
+    count, touch = _published_lifecycle_channel_marker(school, int(session_id))
+    blob = f"{int(class_id)}|{stage}|{count}|{touch}"
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:4]
 
 
@@ -253,7 +262,8 @@ def build_student_prefetch_cards(
     metadata = school.live_class_metadata_for_session(int(session_id))
     module = str(teacher.get("live_module") or "")
     course = school._section_code_for_class(int(class_id))
-    published = published_catalogue_refs(school.list_live_session_items(int(session_id)))
+    item_rows = _readonly_live_session_item_rows(school, int(session_id))
+    published = published_catalogue_refs_readonly(item_rows)
     cards: list[dict[str, Any]] = []
     for row in upcoming_prefetch_rows(
         metadata,
