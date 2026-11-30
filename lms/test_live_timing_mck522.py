@@ -34,6 +34,7 @@ from live_news_wire import (  # noqa: E402
     log_for,
     news_db_path,
     prompt_event,
+    close_item_postcards,
     results_view_event,
 )
 from minds_on import MINDS_ON_CHOICES  # noqa: E402
@@ -405,6 +406,24 @@ class LiveTimingServerTests(unittest.TestCase):
         self.assertEqual(stored.get("event_ms"), stamp)
         self.assertEqual(stored.get("minimized"), 1)
         self.assertEqual(stored.get("closed"), 1)
+
+
+    def test_close_item_postcard_carries_event_ms(self) -> None:
+        """MCK-571: close_item_postcards stamps event_ms for push close timing."""
+        item = {"id": 7, "kind": "mc"}
+
+        class _School:
+            def results_view_answer(self, _body: object) -> str:
+                return "a"
+
+        with mock.patch("live_news_wire.epoch_ms", return_value=1_795_000_000_123):
+            cards = close_item_postcards(_School(), item)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0].get("closed"), 1)
+        self.assertEqual(cards[0].get("event_ms"), 1_795_000_000_123)
+        cleaned = _clean_event(cards[0])
+        self.assertIsNotNone(cleaned)
+        self.assertEqual(cleaned.get("event_ms"), 1_795_000_000_123)
 
     def test_minimize_postcard_carries_event_ms(self) -> None:
         """MCK-571: settings minimize writes event_ms students can time on push."""

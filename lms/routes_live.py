@@ -4752,19 +4752,14 @@ def register_live(app, school, shared):
             )
         except (KeyError, ValueError) as exc:
             return _json_error(exc)
-        seq = teacher_state_seq(school, session_id)
-        from live_news_wire import surface_show_for_item
+        from live_news_wire import emit_close_item_news
 
-        emit_session_news(
-            school,
-            session_id,
-            [
-                surface_show_for_item(
-                    item if isinstance(item, dict) else None, hidden=True
-                ),
-                flag_work_event("close", seq),
-            ],
+        answer = (
+            school.results_view_answer(item)
+            if isinstance(item, dict) and item.get("show_answer")
+            else None
         )
+        emit_close_item_news(school, session_id, item, answer=answer)
         return jsonify({"ok": True, "item": item, "results": results})
 
     @bp.route(
@@ -5959,15 +5954,13 @@ def register_live(app, school, shared):
         if not _can_access_class_live_asset(class_id):
             abort(403)
         try:
-            from board_snapshot import snapshot_belongs_to_prompt, snapshot_path
+            from board_snapshot import resolve_snapshot_file
         except ImportError:
-            from lms.board_snapshot import snapshot_belongs_to_prompt, snapshot_path
-        if not snapshot_belongs_to_prompt(
-            school, int(session_id), int(prompt_id), snapshot_id
-        ):
-            abort(404)
-        path = snapshot_path(school, class_id, snapshot_id)
-        if path is None or not path.is_file():
+            from lms.board_snapshot import resolve_snapshot_file
+        path = resolve_snapshot_file(
+            school, class_id, int(session_id), int(prompt_id), snapshot_id
+        )
+        if path is None:
             abort(404)
         response = send_from_directory(path.parent, path.name, mimetype="image/png")
         response.headers["Cache-Control"] = "private, max-age=300"

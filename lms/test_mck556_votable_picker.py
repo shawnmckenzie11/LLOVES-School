@@ -604,8 +604,8 @@ class VotePickerTests(VotePickerFixture):
 
             walk((state.get_json() or {}).get("live_metadata") or {})
 
-    def test_zero_or_one_kept_is_blocked_and_seven_is_too_many(self) -> None:
-        """The vote needs 2 to 6 kept answers."""
+    def test_zero_or_one_kept_is_blocked_and_many_kept_is_allowed(self) -> None:
+        """The vote needs at least two kept answers and allows more than six."""
         self._add(
             {
                 "type": "poll",
@@ -640,9 +640,15 @@ class VotePickerTests(VotePickerFixture):
             {"id": f"poll:extra{index}", "text": label, "count": 1, "names": [], "student_ids": []}
             for index, label in enumerate(labels)
         ]
-        with self.assertRaises(ValueError) as overflow:
-            kept_options(extras, [row["id"] for row in extras])
-        self.assertIn("6", str(overflow.exception))
+        kept = kept_options(extras, [row["id"] for row in extras])
+        self.assertEqual(len(kept), len(extras))
+        extras_many = extras + [
+            {"id": "poll:extra7", "text": "h", "count": 1, "names": [], "student_ids": []},
+            {"id": "poll:extra8", "text": "i", "count": 1, "names": [], "student_ids": []},
+            {"id": "poll:extra9", "text": "j", "count": 1, "names": [], "student_ids": []},
+        ]
+        kept_many = kept_options(extras_many, [row["id"] for row in extras_many])
+        self.assertEqual(len(kept_many), len(extras_many))
         with self.assertRaises(ValueError) as none:
             kept_options(extras, [])
         self.assertIn("2", str(none.exception))
