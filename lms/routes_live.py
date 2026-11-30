@@ -5958,15 +5958,13 @@ def register_live(app, school, shared):
         if not _can_access_class_live_asset(class_id):
             abort(403)
         try:
-            from board_snapshot import snapshot_belongs_to_prompt, snapshot_path
+            from board_snapshot import resolve_snapshot_file
         except ImportError:
-            from lms.board_snapshot import snapshot_belongs_to_prompt, snapshot_path
-        if not snapshot_belongs_to_prompt(
-            school, int(session_id), int(prompt_id), snapshot_id
-        ):
-            abort(404)
-        path = snapshot_path(school, class_id, snapshot_id)
-        if path is None or not path.is_file():
+            from lms.board_snapshot import resolve_snapshot_file
+        path = resolve_snapshot_file(
+            school, class_id, int(session_id), int(prompt_id), snapshot_id
+        )
+        if path is None:
             abort(404)
         response = send_from_directory(path.parent, path.name, mimetype="image/png")
         response.headers["Cache-Control"] = "private, max-age=300"

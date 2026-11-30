@@ -31842,7 +31842,22 @@ class SchoolDB(LovesDB):
                 continue
             kind = str(row.get("kind") or "").strip().lower()
             item_id_raw = str(row.get("item_id") or "")
-            if kind not in {"media", "whiteboard", "slides"} and deck_ids:
+            nested_payload = (
+                row.get("item") if isinstance(row.get("item"), dict) else {}
+            )
+            skip_deck_gate = False
+            if nested_payload:
+                try:
+                    from vote_build import is_vote_mc
+                except ImportError:
+                    from lms.vote_build import is_vote_mc
+
+                skip_deck_gate = is_vote_mc(nested_payload)
+            if (
+                kind not in {"media", "whiteboard", "slides"}
+                and deck_ids
+                and not skip_deck_gate
+            ):
                 if not any(
                     item_id_raw == deck_id
                     or self._same_live_item_id(item_id_raw, deck_id)
@@ -34251,6 +34266,14 @@ class SchoolDB(LovesDB):
         questions_mode = self._questions_view_mode(session_id)
         response = dict(response or {})
         response["question_view"] = questions_mode
+        try:
+            from vote_build import is_vote_mc, normalize_vote_mc_response
+        except ImportError:
+            from lms.vote_build import is_vote_mc, normalize_vote_mc_response
+
+        vote_mc = is_vote_mc(payload)
+        if vote_mc:
+            response = normalize_vote_mc_response(response, payload)
         now = _now()
         body = json.dumps(response or {})
         replay = False
@@ -34326,6 +34349,37 @@ class SchoolDB(LovesDB):
                     student_id=int(sid),
                     prompt_id=int(prompt_id),
                 )
+                if vote_mc:
+                    try:
+                        from vote_build import credit_vote_bonus_on_submit
+                    except ImportError:
+                        from lms.vote_build import credit_vote_bonus_on_submit
+
+                    with self._lock:
+                        item_row = self.conn.execute(
+                            """
+                            SELECT * FROM live_session_items
+                            WHERE prompt_id = ?
+                            ORDER BY id ASC
+                            LIMIT 1
+                            """,
+                            (int(prompt_id),),
+                        ).fetchone()
+                    if item_row is not None:
+                        item_dict = dict(item_row)
+                        try:
+                            parsed = json.loads(item_dict.get("item_json") or "{}")
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            parsed = {}
+                        item_dict["item"] = parsed if isinstance(parsed, dict) else {}
+                        credit_vote_bonus_on_submit(
+                            self,
+                            session_id,
+                            int(sid),
+                            item_dict,
+                            answered_at=now,
+                        )
+                        self.bump_live_card_cache()
                 self._attach_live_engagement(result, session_id, int(sid))
                 if recorded:
                     result["_answer_event_recorded"] = True
@@ -44283,6 +44337,26 @@ class SchoolDB(LovesDB):
                 WHERE i.live_session_id = ? AND i.published_at IS NOT NULL
                   AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
                   AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
+                  AND COALESCE(
+                    json_type(
+                      CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.vote_source')
+                           WHEN json_valid(i.item_json)
+                           THEN json_extract(i.item_json, '$.vote_source')
+                      END
+                    ),
+                    'null'
+                  ) != 'object'
+                  AND COALESCE(
+                    CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.participation_grade')
+                         WHEN json_valid(i.item_json)
+                         THEN json_extract(i.item_json, '$.participation_grade')
+                    END,
+                    1
+                  ) != 0
                   AND EXISTS (
                     SELECT 1 FROM live_session_responses r
                     WHERE r.prompt_id = i.prompt_id AND r.student_id IS NOT NULL
@@ -44317,6 +44391,26 @@ class SchoolDB(LovesDB):
                 WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
                   AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
                   AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
+                  AND COALESCE(
+                    json_type(
+                      CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.vote_source')
+                           WHEN json_valid(i.item_json)
+                           THEN json_extract(i.item_json, '$.vote_source')
+                      END
+                    ),
+                    'null'
+                  ) != 'object'
+                  AND COALESCE(
+                    CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.participation_grade')
+                         WHEN json_valid(i.item_json)
+                         THEN json_extract(i.item_json, '$.participation_grade')
+                    END,
+                    1
+                  ) != 0
                 """,
                 (class_id, run_key, module, sid),
             )
@@ -44356,6 +44450,26 @@ class SchoolDB(LovesDB):
             WHERE i.live_session_id = ? AND i.published_at IS NOT NULL
               AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
               AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
+              AND COALESCE(
+                json_type(
+                  CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.vote_source')
+                       WHEN json_valid(i.item_json)
+                       THEN json_extract(i.item_json, '$.vote_source')
+                  END
+                ),
+                'null'
+              ) != 'object'
+              AND COALESCE(
+                CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.participation_grade')
+                     WHEN json_valid(i.item_json)
+                     THEN json_extract(i.item_json, '$.participation_grade')
+                END,
+                1
+              ) != 0
 
             """,
             (class_id, run_key, module, slot, now, sid),
@@ -44387,6 +44501,26 @@ class SchoolDB(LovesDB):
             WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
               AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
               AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
+              AND COALESCE(
+                json_type(
+                  CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.vote_source')
+                       WHEN json_valid(i.item_json)
+                       THEN json_extract(i.item_json, '$.vote_source')
+                  END
+                ),
+                'null'
+              ) != 'object'
+              AND COALESCE(
+                CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.participation_grade')
+                     WHEN json_valid(i.item_json)
+                     THEN json_extract(i.item_json, '$.participation_grade')
+                END,
+                1
+              ) != 0
             """,
             (class_id, run_key, module, sid),
         )
@@ -51869,6 +52003,14 @@ class SchoolDB(LovesDB):
                 f"""
                 DELETE FROM lesson_slides_latest
                 WHERE class_id = ? AND run_key IN ({key_ph})
+                """,
+                key_params,
+            )
+            self.conn.execute(
+                f"""
+                DELETE FROM participation_answers
+                WHERE class_id = ? AND run_key IN ({key_ph})
+                  AND source IN ('vote_bonus', 'win_bonus')
                 """,
                 key_params,
             )

@@ -1,7 +1,7 @@
 """MCK-556: pick vote-worthy answers and build a no-key MC vote.
 
 MCK-551 only stored a votable flag. This module lists submitted Poll and
-Show Your Work answers, lets the teacher keep 2 to 6 of them, and places
+Show Your Work answers, lets the teacher keep two or more of them, and places
 an unpublished multiple-choice question on the same page. Student-facing
 options are A, B, C with no names and no answer key.
 """
@@ -13,6 +13,7 @@ import binascii
 import hashlib
 import json
 import re
+import string
 import uuid
 from datetime import datetime
 from typing import Any
@@ -24,7 +25,6 @@ except ImportError:
     from lms.votable import accepts_votable
 
 VOTE_MIN = 2
-VOTE_MAX = 6
 BONUS_DEFAULT = 0.25
 BONUS_STEP = 0.05
 BONUS_MIN = 0.0
@@ -42,7 +42,7 @@ WIN_BONUS_SOURCE = "win_bonus"
 VOTE_BONUS_KEY_SUFFIX = "~vote_bonus"
 WIN_BONUS_KEY_SUFFIX = "~win_bonus"
 PARTICIPATION_GRADE_KEY = "participation_grade"
-CHOICE_LETTERS = "ABCDEF"
+_CHOICE_ALPHA = string.ascii_uppercase
 
 _DATA_URL = re.compile(
     r"^data:image/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=\s]+)$",
@@ -382,6 +382,12 @@ def _attach_board_snapshot_urls(
         from board_snapshot import ensure_board_snapshot
     except ImportError:
         from lms.board_snapshot import ensure_board_snapshot
+    try:
+        from question_board import question_board_image_url
+    except ImportError:
+        from lms.question_board import question_board_image_url
+
+    background = question_board_image_url(school, int(session_id), int(prompt_id))
 
     for row in options:
         if str(row.get("kind") or "") != "board":
@@ -394,6 +400,7 @@ def _attach_board_snapshot_urls(
                 prompt_id=int(prompt_id),
                 run_key=str(row.get("run_key") or ""),
                 board_key=str(row.get("board_key") or ""),
+                background_image_url=background,
             )
         except ValueError:
             row["image_url"] = ""
@@ -416,6 +423,14 @@ def _board_option_image_urls(
 
     if prompt_id in (None, ""):
         raise ValueError("Show Your Work votes need a picture for each kept board.")
+    try:
+        from question_board import question_board_image_url
+    except ImportError:
+        from lms.question_board import question_board_image_url
+
+    background = question_board_image_url(
+        school, int(session_id), int(prompt_id)
+    )
     urls: list[str] = []
     for row in options:
         url = str(row.get("image_url") or "").strip()
@@ -427,6 +442,7 @@ def _board_option_image_urls(
                 prompt_id=int(prompt_id),
                 run_key=str(row.get("run_key") or ""),
                 board_key=str(row.get("board_key") or ""),
+                background_image_url=background,
             )
         if not url or url.startswith("data:"):
             raise ValueError("Show Your Work votes need a picture for each kept board.")
@@ -459,9 +475,16 @@ def kept_options(
     count = len(wanted)
     if count < VOTE_MIN:
         raise ValueError("Keep at least 2 answers.")
-    if count > VOTE_MAX:
-        raise ValueError("Pick 6 answers or fewer.")
     return [by_id[token] for token in wanted]
+
+
+def option_letter(index: int) -> str:
+    """Return A–Z for indices 0–25, then 1-based digits for larger indices."""
+    if 0 <= index < len(_CHOICE_ALPHA):
+        return _CHOICE_ALPHA[index]
+    if index >= 0:
+        return str(index + 1)
+    return ""
 
 
 def _decode_data_image(raw: str) -> tuple[bytes, str]:
@@ -612,6 +635,7 @@ def add_vote_mc(
                 "count": int(row.get("count") or 1),
             }
         )
+    vote_option_letters = [option_letter(index) for index in range(len(labels))]
     item_payload: dict[str, Any] = {
         "type": "mc",
         "kind": "mc",
@@ -619,6 +643,7 @@ def add_vote_mc(
         "prompt": stem,
         "options": labels,
         "choices": labels,
+        "vote_option_letters": vote_option_letters,
         "options_image_urls": list(image_urls),
         "show_live_results": True,
         "live_show_results": True,
@@ -795,24 +820,70 @@ def is_vote_mc(payload: Any) -> bool:
     return isinstance(payload.get("vote_source"), dict)
 
 
-def _choice_letter(response: Any) -> str:
-    """Return A-F from a stored multiple-choice response, else blank."""
+def _choice_letter(
+    response: Any,
+    options: list[Any] | None = None,
+    *,
+    letters: list[str] | None = None,
+) -> str:
+    """Resolve a vote MC choice to a single option letter, or blank."""
     if not isinstance(response, dict):
         return ""
     raw = response.get("choice", response.get("value"))
-    token = str(raw or "").strip().upper()
+    token = str(raw or "").strip()
     if not token:
         return ""
-    letter = token[0]
-    return letter if letter in CHOICE_LETTERS else ""
+    upper = token.upper()
+    if len(upper) == 1 and upper.isalpha():
+        return upper
+    if letters:
+        for index, letter in enumerate(letters):
+            if str(letter or "").strip().upper() == upper:
+                return option_letter(index)
+    opts = [str(opt or "").strip() for opt in (options or [])]
+    if opts:
+        folded = token.casefold()
+        for index, opt in enumerate(opts):
+            if opt.casefold() == folded:
+                return option_letter(index)
+    if upper.isdigit():
+        try:
+            index = int(upper) - 1
+        except ValueError:
+            index = -1
+        if 0 <= index < len(opts) or (letters and 0 <= index < len(letters)):
+            return option_letter(index)
+    return ""
+
+
+def normalize_vote_mc_response(
+    response: dict[str, Any] | None,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Store vote multiple-choice answers as option letters, not option text."""
+    body = dict(response or {})
+    options = list(payload.get("options") or payload.get("choices") or [])
+    letters = list(payload.get("vote_option_letters") or [])
+    letter = _choice_letter(body, options, letters=letters)
+    if letter:
+        body["choice"] = letter
+    return body
 
 
 def _option_authors(sources: list[Any], letter: str) -> list[int]:
     """Student ids who authored the original answer for one vote option."""
-    if letter not in CHOICE_LETTERS:
+    token = str(letter or "").strip().upper()
+    if not token:
         return []
-    index = CHOICE_LETTERS.index(letter)
-    if index >= len(sources):
+    index: int | None = None
+    if len(token) == 1 and token.isalpha():
+        index = ord(token) - ord("A")
+    elif token.isdigit():
+        try:
+            index = int(token) - 1
+        except ValueError:
+            index = None
+    if index is None or index < 0 or index >= len(sources):
         return []
     row = sources[index]
     if not isinstance(row, dict):
@@ -831,6 +902,58 @@ def _option_authors(sources: list[Any], letter: str) -> list[int]:
     return out
 
 
+def credit_vote_bonus_on_submit(
+    school: Any,
+    session_id: int,
+    student_id: int,
+    item: dict[str, Any],
+    *,
+    answered_at: str,
+) -> None:
+    """Write the voting bonus row when a student submits a vote MC (idempotent)."""
+    payload = _item_payload(item)
+    if not is_vote_mc(payload):
+        return
+    bonuses = stored_bonuses(payload)
+    if bonuses["vote_bonus"] <= 0:
+        return
+    base_key = participation_item_key(item)
+    if not base_key:
+        return
+    try:
+        class_id, run_key, module = _session_run_and_module(
+            school, int(session_id), item
+        )
+    except KeyError:
+        return
+    if not run_key:
+        return
+    vote_key = bonus_question_key(base_key, VOTE_BONUS_SOURCE)
+    when = str(answered_at or "").strip() or _stamp()
+    with school._lock:
+        school.conn.execute(
+            """
+            INSERT OR IGNORE INTO participation_answers (
+                class_id, run_key, live_module, question_key,
+                student_id, source, answer_json, answered_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                class_id,
+                run_key,
+                module,
+                vote_key,
+                int(student_id),
+                VOTE_BONUS_SOURCE,
+                json.dumps(
+                    {"points": bonuses["vote_bonus"], "kind": VOTE_BONUS_SOURCE}
+                ),
+                when,
+            ),
+        )
+        school.conn.commit()
+
+
 def _session_run_and_module(
     school: Any, session_id: int, item: dict[str, Any]
 ) -> tuple[int, str, str]:
@@ -840,8 +963,6 @@ def _session_run_and_module(
         raise KeyError(f"live session {session_id}")
     class_id = int(session["class_id"])
     run_key = str(session.get("run_key") or "").strip()
-    if not run_key:
-        run_key = f"session:{int(session_id)}:{session.get('started_at') or ''}"
     module = str(
         _placement_coords(school, class_id, item).get("module") or ""
     ).strip().upper()
@@ -872,9 +993,13 @@ def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> No
         return
     bonuses = stored_bonuses(payload)
     class_id, run_key, module = _session_run_and_module(school, int(session_id), item)
+    if not run_key:
+        return
     vote_key = bonus_question_key(base_key, VOTE_BONUS_SOURCE)
     win_key = bonus_question_key(base_key, WIN_BONUS_SOURCE)
     sources = list(payload.get("vote_option_sources") or [])
+    options = list(payload.get("options") or payload.get("choices") or [])
+    vote_letters = list(payload.get("vote_option_letters") or [])
     with school._lock:
         rows = school.conn.execute(
             """
@@ -891,7 +1016,11 @@ def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> No
                 body = json.loads(row["response_json"] or "{}")
             except (TypeError, ValueError, json.JSONDecodeError):
                 body = {}
-            letter = _choice_letter(body if isinstance(body, dict) else {})
+            letter = _choice_letter(
+                body if isinstance(body, dict) else {},
+                options,
+                letters=vote_letters,
+            )
             if not letter:
                 continue
             try:

@@ -376,6 +376,7 @@ function hasStoredIndividualAnswer(item) {
   if (String(response.kind || "") === "team_draw") return true;
   if (Array.isArray(response.order) && response.order.length) return true;
   const token = String(response.choice ?? response.value ?? response.text ?? "").trim();
+  if (/^[A-Za-z]$/.test(token)) return true;
   return Boolean(token);
 }
 
