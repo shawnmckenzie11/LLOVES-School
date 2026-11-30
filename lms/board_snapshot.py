@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 SNAPSHOT_WIDTH = 640
 SNAPSHOT_HEIGHT = 480
-SNAPSHOT_RENDER_VERSION = 2
+SNAPSHOT_RENDER_VERSION = 3
 SNAPSHOT_DIR = "board-snapshots"
 _HEX = re.compile(r"^[a-f0-9]{32}$")
 _RGB = re.compile(r"^#([0-9a-f]{3}|[0-9a-f]{6})$", re.IGNORECASE)
@@ -225,17 +225,21 @@ def snapshot_id_v1(run_key: str, board_key: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
-def snapshot_id(run_key: str, board_key: str) -> str:
+def snapshot_id(
+    run_key: str, board_key: str, board_seq: int | None = None
+) -> str:
     """Stable id for one board's snapshot file.
 
     Args:
         run_key: Question board run key.
         board_key: ``solo:<id>`` or ``team:<n>``.
+        board_seq: Highest sequence included. Omit for legacy callers.
     """
     raw = (
         f"v{SNAPSHOT_RENDER_VERSION}\0"
         f"{str(run_key or '').strip()}\0"
-        f"{str(board_key or '').strip()}"
+        f"{str(board_key or '').strip()}\0"
+        f"{int(board_seq or 0)}"
     ).encode()
     return hashlib.sha256(raw).hexdigest()[:32]
 
@@ -472,15 +476,59 @@ def _load_module_file_background_bytes(
     return None
 
 
+def _load_student_board_image_bytes(
+    school: Any, class_id: int, path: str
+) -> bytes | None:
+    """Load one confined student upload from ``board-images`` storage.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        path: Request path containing ``/board-images/``.
+    """
+    try:
+        from board_student_images import (
+            BOARD_IMAGES_DIR,
+            board_image_file,
+            parse_board_image_api_path,
+        )
+    except ImportError:
+        from lms.board_student_images import (
+            BOARD_IMAGES_DIR,
+            board_image_file,
+            parse_board_image_api_path,
+        )
+    parsed = parse_board_image_api_path(path)
+    if parsed is None:
+        marker = f"/{BOARD_IMAGES_DIR}/"
+        if marker not in path:
+            return None
+        tail = path.split(marker, 1)[-1].strip("/")
+        parts = [p for p in tail.split("/") if p]
+        if len(parts) != 3 or int(parts[0]) != int(class_id):
+            return None
+        parsed = (int(class_id), parts[1], parts[2])
+    cid, run_segment, filename = parsed
+    if int(cid) != int(class_id):
+        return None
+    target = board_image_file(school, int(class_id), str(run_segment), str(filename))
+    if target is None or not target.is_file():
+        return None
+    return _read_path_bytes(target)
+
+
 def _load_snapshot_background(
     school: Any, class_id: int, image_url: str
 ) -> bytes | None:
-    """Load image bytes for ``question_board_image_url`` references under board ink."""
+    """Load image bytes for board ink backgrounds and question stems."""
     text = str(image_url or "").strip()
     if not text or text.startswith("data:"):
         return None
     parsed = urlparse(text)
     path = parsed.path if parsed.scheme or parsed.netloc else text
+    student = _load_student_board_image_bytes(school, int(class_id), path)
+    if student is not None:
+        return student
     data = _load_live_question_image_bytes(school, int(class_id), path)
     if data is not None:
         return data
@@ -497,12 +545,57 @@ def _load_snapshot_background(
     return _load_module_file_background_bytes(school, int(class_id), path)
 
 
+def _paste_board_image_layer(
+    image: Image.Image,
+    board_image: dict[str, Any] | None,
+    student_bytes: bytes | None,
+) -> bool:
+    """Composite a student upload under future ink on a snapshot tile.
+
+    Args:
+        image: Mutable RGB canvas.
+        board_image: Folded ``board_image`` with url and normalized rect.
+        student_bytes: Loaded JPEG/PNG bytes when already resolved.
+
+    Returns:
+        True when a visible image layer was painted.
+    """
+    if not isinstance(board_image, dict):
+        return False
+    data = student_bytes
+    if data is None:
+        return False
+    try:
+        under = Image.open(io.BytesIO(data))
+        under.load()
+        under = under.convert("RGB")
+    except Exception:
+        return False
+    width, height = image.size
+    try:
+        x = float(board_image.get("x") or 0) * width
+        y = float(board_image.get("y") or 0) * height
+        w = float(board_image.get("w") or 0) * width
+        h = float(board_image.get("h") or 0) * height
+    except (TypeError, ValueError):
+        return False
+    if w <= 1 or h <= 1:
+        return False
+    gap = Image.new("RGB", (int(round(w)), int(round(h))), _NEUTRAL_BACKGROUND_RGB)
+    fitted = under.resize(gap.size, Image.Resampling.LANCZOS)
+    gap.paste(fitted, (0, 0))
+    image.paste(gap, (int(round(x)), int(round(y))))
+    return True
+
+
 def render_board_png(
     strokes: list[dict[str, Any]] | None,
     texts: list[dict[str, Any]] | None = None,
     equations: list[dict[str, Any]] | None = None,
     *,
     background: bytes | None = None,
+    board_image: dict[str, Any] | None = None,
+    student_image_bytes: bytes | None = None,
 ) -> bytes:
     """Paint stored ink onto a white PNG, optionally compositing a background.
 
@@ -516,6 +609,9 @@ def render_board_png(
             image.paste(under, (0, 0))
         else:
             image = Image.new("RGB", (width, height), _NEUTRAL_BACKGROUND_RGB)
+    student_layer = False
+    if board_image and student_image_bytes:
+        student_layer = _paste_board_image_layer(image, board_image, student_image_bytes)
     draw = ImageDraw.Draw(image)
     painted = False
     for stroke in strokes or []:
@@ -557,7 +653,7 @@ def render_board_png(
             continue
         draw.text((x, y), latex, fill=_parse_color(eq.get("color")), font=font)
         painted = True
-    if not painted:
+    if not painted and not student_layer:
         return b""
     buf = io.BytesIO()
     image.save(buf, format="PNG")
@@ -626,7 +722,13 @@ def ensure_board_snapshot(
     Raises:
         ValueError: The board has no usable ink snapshot.
     """
-    digest = snapshot_id(run_key, board_key)
+    head = 0
+    try:
+        rows = school.boards.load_keys(str(run_key), [str(board_key)])
+        head = max((int(r.get("board_seq") or 0) for r in rows), default=0)
+    except Exception:
+        head = 0
+    digest = snapshot_id(run_key, board_key, head)
     path = snapshot_path(school, int(class_id), digest)
     if path is None:
         raise ValueError("Show Your Work votes need a picture for each kept board.")
@@ -638,11 +740,19 @@ def ensure_board_snapshot(
     background = _background_bytes_for_url(
         school, int(class_id), background_image_url
     )
+    board_image = view.get("board_image") if isinstance(view.get("board_image"), dict) else None
+    student_bytes = None
+    if board_image:
+        student_bytes = _load_snapshot_background(
+            school, int(class_id), str(board_image.get("url") or "")
+        )
     blob = render_board_png(
         list(view.get("strokes") or []),
         list(view.get("texts") or []),
         list(view.get("equations") or []),
         background=background,
+        board_image=board_image if student_bytes else None,
+        student_image_bytes=student_bytes,
     )
     if not snapshot_is_usable(blob):
         raise ValueError("Show Your Work votes need a picture for each kept board.")

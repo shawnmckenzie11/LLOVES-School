@@ -459,6 +459,19 @@ def compact_saved_copy(rows: list[dict[str, Any]], board_seq: int) -> dict[str, 
         item.pop("name", None)
         item.pop("codename", None)
         texts.append(item)
+    image = view.get("board_image")
+    if isinstance(image, dict) and str(image.get("url") or "").strip():
+        try:
+            from board_student_images import normalize_board_image_rect
+        except ImportError:
+            from lms.board_student_images import normalize_board_image_rect
+        rect = normalize_board_image_rect(image)
+        if rect is not None:
+            return {
+                "strokes": strokes,
+                "texts": texts,
+                "board_image": {"url": str(image.get("url") or ""), **rect},
+            }
     return {"strokes": strokes, "texts": texts}
 
 
@@ -699,6 +712,12 @@ def submitted_copy_covers(rows: Any, board_key: str, owner: str) -> bool:
         submitted = _copy_field(row, "submitted_at", 2)
         if not str(submitted or "").strip():
             continue
+        unlocked = _copy_field(row, "student_edit_unlocked", 3)
+        try:
+            if int(unlocked or 0):
+                continue
+        except (TypeError, ValueError):
+            pass
         key = str(_copy_field(row, "board_key", 0) or "")
         if key == wanted or (owner_s and key == f"solo:{owner_s}"):
             return True
@@ -760,7 +779,7 @@ def refuse_submitted_student_ink(
     try:
         cursor = exec_(
             """
-            SELECT board_key, member_ids_json, submitted_at
+            SELECT board_key, member_ids_json, submitted_at, student_edit_unlocked
             FROM board_answer_copies
             WHERE run_key = ?
             """,
@@ -1499,19 +1518,29 @@ def submit_live_board(
                 raise QuestionBoardError(SIZE_LINE, 413)
             strokes = copy.get("strokes") or []
             labels = copy.get("texts") or []
-            if not strokes and not labels and not typed.strip():
+            board_image = copy.get("board_image")
+            has_image = isinstance(board_image, dict) and str(
+                board_image.get("url") or ""
+            ).strip()
+            if not strokes and not labels and not typed.strip() and not has_image:
                 raise QuestionBoardError(EMPTY_LINE, 400)
-            if mode == "board" and not strokes and not labels:
+            if mode == "board" and not strokes and not labels and not has_image:
                 raise QuestionBoardError(EMPTY_LINE, 400)
             prior = school.conn.execute(
                 """
-                SELECT submitted_at, board_seq FROM board_answer_copies
+                SELECT submitted_at, board_seq, student_edit_unlocked
+                FROM board_answer_copies
                 WHERE class_id = ? AND run_key = ? AND board_key = ?
                 """,
                 (int(_session["class_id"]), run_key, board_key),
             ).fetchone()
             if prior is not None and str(prior["submitted_at"] or "").strip():
-                raise QuestionBoardError(LOCKED_LINE, 409)
+                try:
+                    unlocked = int(prior["student_edit_unlocked"] or 0)
+                except (TypeError, ValueError, KeyError):
+                    unlocked = 0
+                if not unlocked:
+                    raise QuestionBoardError(LOCKED_LINE, 409)
             blob = copy_json(copy)
             landed = _upsert_copy(
                 school,
@@ -1526,6 +1555,15 @@ def submit_live_board(
                 member_ids=members,
                 now=now,
             )
+            if landed:
+                school.conn.execute(
+                    """
+                    UPDATE board_answer_copies
+                    SET student_edit_unlocked = 0
+                    WHERE class_id = ? AND run_key = ? AND board_key = ?
+                    """,
+                    (int(_session["class_id"]), run_key, board_key),
+                )
             pointer = answer_pointer(
                 answer_with=mode,
                 text=typed,
@@ -1544,7 +1582,10 @@ def submit_live_board(
                     member_ids=_live_award_ids(school, item, members),
                     now=now,
                 )
-                if not group:
+                first_submit = prior is None or not str(
+                    (prior["submitted_at"] if prior else "") or ""
+                ).strip()
+                if not group and first_submit:
                     credit = getattr(school, "_credit_participation_on_submit", None)
                     if callable(credit):
                         credit(
@@ -1940,6 +1981,75 @@ def _since_view(
     return body
 
 
+def reopen_student_question_board(
+    school: Any,
+    session_id: int,
+    prompt_id: int,
+    student_id: int,
+) -> dict[str, Any]:
+    """Unlock a submitted board while the question is still open.
+
+    Any teammate may reopen a team board. Reopening clears teacher
+  feedback and sets ``student_edit_unlocked`` so ink is accepted again.
+  """
+    session, base = _session_base(school, int(session_id))
+    _prompt, item = _question_item(school, int(session_id), int(prompt_id))
+    _require_open_item(item)
+    board_key, group = _resolve_board_key(
+        school, int(session_id), int(student_id), item
+    )
+    run_key = question_run_key(base, int(prompt_id))
+    now = _now_stamp(school)
+    with school._lock:
+        started = _begin_immediate(school)
+        try:
+            fresh = school.conn.execute(
+                "SELECT status FROM live_session_items WHERE id = ?",
+                (int(item["id"]),),
+            ).fetchone()
+            if fresh is None or str(fresh["status"] or "") != "active":
+                raise QuestionBoardError(CLOSED_LINE, 409)
+            row = school.conn.execute(
+                """
+                SELECT submitted_at, member_ids_json
+                FROM board_answer_copies
+                WHERE class_id = ? AND run_key = ? AND board_key = ?
+                """,
+                (int(session["class_id"]), run_key, board_key),
+            ).fetchone()
+            if row is None or not str(row["submitted_at"] or "").strip():
+                raise QuestionBoardError("Nothing submitted yet.", 400)
+            if group:
+                try:
+                    members = json.loads(row["member_ids_json"] or "[]")
+                except (TypeError, ValueError):
+                    members = []
+                allowed = {int(student_id)}
+                for member in members if isinstance(members, list) else []:
+                    try:
+                        allowed.add(int(member))
+                    except (TypeError, ValueError):
+                        continue
+                if int(student_id) not in allowed:
+                    raise QuestionBoardError(LOCKED_LINE, 403)
+            elif board_key != f"solo:{int(student_id)}":
+                raise QuestionBoardError(LOCKED_LINE, 403)
+            school.conn.execute(
+                """
+                UPDATE board_answer_copies
+                SET student_edit_unlocked = 1,
+                    feedback_text = '',
+                    updated_at = ?
+                WHERE class_id = ? AND run_key = ? AND board_key = ?
+                """,
+                (now, int(session["class_id"]), run_key, board_key),
+            )
+            _finish_write(school, started)
+        finally:
+            _abort_write(school, started)
+    return {"ok": True, "editing_locked": False, "feedback": ""}
+
+
 def read_student_question_board(
     school: Any,
     session_id: int,
@@ -1983,6 +2093,10 @@ def read_student_question_board(
         ).fetchone()
     saved = dict(copy) if copy is not None else {}
     submitted_at = str(saved.get("submitted_at") or "").strip()
+    try:
+        edit_unlocked = int(saved.get("student_edit_unlocked") or 0)
+    except (TypeError, ValueError):
+        edit_unlocked = 0
     if closed and submitted_at:
         view = _loads(saved.get("strokes_json"))
         if "strokes" not in view:
@@ -2007,7 +2121,7 @@ def read_student_question_board(
         "snapshot": True,
         "canvas_view": view,
         "read_only": closed or str(session.get("status") or "") != "active",
-        "editing_locked": bool(submitted_at),
+        "editing_locked": bool(submitted_at) and not edit_unlocked,
         "group": group,
         "viewer_id": int(student_id),
         "answer_with": answer_with_of(payload),
@@ -2086,6 +2200,37 @@ def append_question_board_ops(
             continue
         item_op = scrub_op(op)
         item_op.pop("layer", None)
+        kind = str(item_op.get("type") or item_op.get("op") or "").strip()
+        if kind == "board_image_set":
+            try:
+                from board_student_images import (
+                    board_image_url_allowed,
+                    normalize_board_image_rect,
+                )
+            except ImportError:
+                from lms.board_student_images import (
+                    board_image_url_allowed,
+                    normalize_board_image_rect,
+                )
+            url = str(item_op.get("url") or "").strip()
+            rect = normalize_board_image_rect(item_op)
+            if not url or rect is None:
+                continue
+            if not board_image_url_allowed(
+                url, int(_session["class_id"]), run_key
+            ):
+                continue
+            item_op = {
+                "type": "board_image_set",
+                "id": str(item_op.get("id") or "board-image")[:80],
+                "url": url,
+                **rect,
+            }
+        elif kind == "board_image_remove":
+            item_op = {
+                "type": "board_image_remove",
+                "id": str(item_op.get("id") or "board-image")[:80],
+            }
         cleaned.append(item_op)
     who = "teacher" if owner == "teacher" else str(int(student_id))
     saved = school.append_live_board_ops(
@@ -2166,7 +2311,13 @@ def body_is_presence(body: Any) -> bool:
     if str(body.get("equation_id") or "").strip():
         return True
     kind = str(body.get("op") or body.get("type") or "")
-    if kind in {"stroke_remove", "board_wipe", "board_unwipe"}:
+    if kind in {
+        "stroke_remove",
+        "board_wipe",
+        "board_unwipe",
+        "board_image_set",
+        "board_image_remove",
+    }:
         return True
     return isinstance(body.get("points"), list)
 
@@ -2271,6 +2422,16 @@ def apply_question_presence(
         school, int(session_id), int(student_id), item
     )
     run_key = _require_claimed_run(body.get("run_key"), question_run_key(base, int(prompt_id)))
+    op_kind = str(body.get("op") or body.get("type") or "").strip()
+    if op_kind in {"board_image_set", "board_image_remove"}:
+        return append_question_board_ops(
+            school,
+            int(session_id),
+            int(prompt_id),
+            int(student_id),
+            [body],
+            client_batch_id=str(body.get("client_batch_id") or "").strip() or None,
+        )
     boards = getattr(school, "boards", None)
     if boards is None:
         raise QuestionBoardError(DOWN_LINE, 503)
@@ -2542,6 +2703,22 @@ def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
         raise QuestionBoardError(
             "Couldn't remove that question's board. Try again.", 503
         ) from exc
+    try:
+        from board_student_images import purge_board_images_for_run
+    except ImportError:
+        from lms.board_student_images import purge_board_images_for_run
+    session = school.conn.execute(
+        """
+        SELECT class_id FROM live_session_prompts AS p
+        JOIN live_class_sessions AS s ON s.id = p.live_session_id
+        WHERE p.id = ?
+        """,
+        (int(prompt_id),),
+    ).fetchone()
+    if session is not None:
+        purge_board_images_for_run(
+            school, int(session["class_id"]), run_key
+        )
 
 
 def delete_question_copies(school: Any, class_id: int, run_key: str) -> None:
@@ -2560,6 +2737,11 @@ def delete_question_copies(school: Any, class_id: int, run_key: str) -> None:
             """,
             (int(class_id), str(run_key)),
         )
+    try:
+        from board_student_images import purge_board_images_for_run
+    except ImportError:
+        from lms.board_student_images import purge_board_images_for_run
+    purge_board_images_for_run(school, int(class_id), str(run_key))
 
 
 def purge_run_copies(school: Any, session_id: int, *, keep_submitted: bool) -> None:

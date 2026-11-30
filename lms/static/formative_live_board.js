@@ -357,7 +357,17 @@ export function tileBitmapSize(width = 320) {
  */
 export function paintBoardView(canvas, view, background = null) {
   const bag = foldGalleryInk(null, { snapshot: true, canvas_view: view || {} }, STUDENT_INK);
-  paintTile(canvas, bag.strokes, bag.texts, STUDENT_INK, background, bag.equations);
+  const studentImage =
+    view && typeof view.board_image === "object" ? view.board_image : null;
+  paintTile(
+    canvas,
+    bag.strokes,
+    bag.texts,
+    STUDENT_INK,
+    background,
+    bag.equations,
+    studentImage
+  );
 }
 
 /**
@@ -401,6 +411,11 @@ function loadCanvasView(state, view) {
   for (const label of picture.texts || []) {
     if (!label?.id) continue;
     state.texts[String(label.id)] = label;
+  }
+  if (picture.board_image && typeof picture.board_image === "object") {
+    state.board_image = picture.board_image;
+  } else {
+    state.board_image = null;
   }
   for (const eq of picture.equations || []) {
     if (!eq?.id || !String(eq.latex || "").trim()) continue;
@@ -490,6 +505,20 @@ function foldDelta(state, delta, fallbackColor) {
     }
     if (type === "equation_upsert") {
       applyEquation(state, op, fallbackColor);
+      continue;
+    }
+    if (type === "board_image_set") {
+      state.board_image = {
+        url: String(op.url || ""),
+        x: Number(op.x),
+        y: Number(op.y),
+        w: Number(op.w),
+        h: Number(op.h),
+      };
+      continue;
+    }
+    if (type === "board_image_remove") {
+      state.board_image = null;
       continue;
     }
     if (type === "stroke_remove") {
@@ -721,12 +750,36 @@ export function syncWhiteboardGrid(grid, tiles, hooks) {
  * @param {HTMLImageElement | null} [background]
  * @param {Record<string, any>} [equations]
  */
-function paintTile(canvas, strokes, texts, fallbackColor, background = null, equations = {}) {
+function paintBoardImageRect(ctx, w, h, spec, bitmap) {
+  if (!spec || !bitmap) return;
+  const bx = Number(spec.x) * w;
+  const by = Number(spec.y) * h;
+  const bw = Number(spec.w) * w;
+  const bh = Number(spec.h) * h;
+  if (!(bw > 0 && bh > 0)) return;
+  ctx.drawImage(bitmap, bx, by, bw, bh);
+}
+
+function paintTile(
+  canvas,
+  strokes,
+  texts,
+  fallbackColor,
+  background = null,
+  equations = {},
+  boardImage = null
+) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
-  drawFittedBoardBackground(ctx, w, h, background);
+  ctx.fillStyle = "#f5f5f5";
+  ctx.fillRect(0, 0, w, h);
+  if (boardImage && background) {
+    paintBoardImageRect(ctx, w, h, boardImage, background);
+  } else {
+    drawFittedBoardBackground(ctx, w, h, background);
+  }
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   ctx.lineWidth = 2;

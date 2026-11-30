@@ -969,6 +969,7 @@ CREATE TABLE IF NOT EXISTS board_answer_copies (
     submitted_at TEXT,
     updated_at TEXT NOT NULL,
     feedback_text TEXT NOT NULL DEFAULT '',
+    student_edit_unlocked INTEGER NOT NULL DEFAULT 0,
     UNIQUE(class_id, run_key, board_key)
 );
 
@@ -2876,7 +2877,7 @@ class LovesDB:
         try:
             rows = self.conn.execute(
                 """
-                SELECT board_key, member_ids_json, submitted_at
+                SELECT board_key, member_ids_json, submitted_at, student_edit_unlocked
                 FROM board_answer_copies
                 WHERE run_key = ?
                 """,
@@ -5699,6 +5700,11 @@ class LovesDB:
             self.conn.execute(
                 "ALTER TABLE board_answer_copies "
                 "ADD COLUMN feedback_text TEXT NOT NULL DEFAULT ''"
+            )
+        if "student_edit_unlocked" not in cols:
+            self.conn.execute(
+                "ALTER TABLE board_answer_copies "
+                "ADD COLUMN student_edit_unlocked INTEGER NOT NULL DEFAULT 0"
             )
         self.conn.commit()
 
@@ -42619,6 +42625,41 @@ class SchoolDB(LovesDB):
         from question_board import clear_question_board as _clear
 
         return _clear(self, int(session_id), int(prompt_id), str(board_key))
+
+    def reopen_student_question_board(
+        self, session_id: int, prompt_id: int, student_id: int
+    ) -> dict[str, Any]:
+        """Unlock a submitted question board while the item is open."""
+        from question_board import reopen_student_question_board as _reopen
+
+        return _reopen(self, int(session_id), int(prompt_id), int(student_id))
+
+    def store_student_question_board_image(
+        self,
+        session_id: int,
+        prompt_id: int,
+        student_id: int,
+        uploaded: Any,
+    ) -> dict[str, str]:
+        """Store one student upload for this question board run.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            prompt_id: ``live_session_prompts.id``.
+            student_id: Roster id.
+            uploaded: Flask upload or raw bytes.
+        """
+        from question_board import question_run_key, _session_base
+
+        session, base = _session_base(self, int(session_id))
+        run_key = question_run_key(base, int(prompt_id))
+        try:
+            from board_student_images import store_student_board_image
+        except ImportError:
+            from lms.board_student_images import store_student_board_image
+        return store_student_board_image(
+            self, int(session["class_id"]), run_key, uploaded
+        )
 
     def submit_question_board(
         self, session_id: int, prompt_id: int, student_id: int, text: Any = ""
