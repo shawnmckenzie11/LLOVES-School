@@ -3177,11 +3177,29 @@ class ModuleBankImportApiTests(unittest.TestCase):
         self.assertEqual(packed_gz_response.mimetype, "image/svg+xml")
 
     def test_student_can_get_live_question_image(self) -> None:
-        """Staff-authored live-question-images are GET-able by the student."""
+        """Content-addressed live images require a published lifecycle row."""
         stored = self.school.store_live_question_image(
             self.class_id, _TINY_PNG, filename="graph.png"
         )
         student = self._join_maple_student()
+        rv = student.get(stored["image_url"])
+        self.assertEqual(rv.status_code, 404)
+        items = self.school.ensure_live_session_items(self.session_id)
+        self.assertTrue(items)
+        body = items[0]
+        raw = body.get("item_json")
+        payload = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+        payload["image_url"] = stored["image_url"]
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE live_session_items
+                SET item_json = ?, status = 'active', published_at = datetime('now')
+                WHERE id = ?
+                """,
+                (json.dumps(payload), int(items[0]["id"])),
+            )
+            self.school.conn.commit()
         rv = student.get(stored["image_url"])
         self.assertEqual(rv.status_code, 200)
         self.assertEqual(rv.get_data(), _TINY_PNG)

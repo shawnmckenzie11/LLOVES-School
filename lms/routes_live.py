@@ -1314,6 +1314,29 @@ def register_live(app, school, shared):
         """Drop cached live prefetch images when the session ends or the student signs out."""
         response.headers["Clear-Site-Data"] = '"cache"'
 
+    def _student_allowed_hash_images(live_id: int, class_id: int) -> set[str]:
+        """Per-request cache for content-addressed image allowlist (MCK-569)."""
+        from flask import g
+
+        cache = getattr(g, "_student_allowed_hash_images", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            g._student_allowed_hash_images = cache
+        key = (int(live_id), int(class_id))
+        if key not in cache:
+            try:
+                from live_prefetch import (
+                    student_allowed_content_addressed_live_images,
+                )
+            except ImportError:
+                from lms.live_prefetch import (
+                    student_allowed_content_addressed_live_images,
+                )
+            cache[key] = student_allowed_content_addressed_live_images(
+                school, int(live_id), int(class_id)
+            )
+        return cache[key]
+
     @bp.route(
         "/api/classes/<int:class_id>/live-question-images/<path:filename>"
     )
@@ -1395,17 +1418,7 @@ def register_live(app, school, shared):
                             live_id = 0
                     if live_id <= 0:
                         abort(404)
-                    try:
-                        from live_prefetch import (
-                            student_allowed_content_addressed_live_images,
-                        )
-                    except ImportError:
-                        from lms.live_prefetch import (
-                            student_allowed_content_addressed_live_images,
-                        )
-                    allowed = student_allowed_content_addressed_live_images(
-                        school, live_id, int(class_id)
-                    )
+                    allowed = _student_allowed_hash_images(live_id, int(class_id))
                     if safe_name.lower() not in allowed:
                         abort(404)
                 digest = safe_name.rsplit(".", 1)[0].lower()

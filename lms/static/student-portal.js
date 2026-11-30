@@ -179,7 +179,9 @@ const meRankValueEl = document.getElementById("me-rank-value");
 const meRankOfEl = document.getElementById("me-rank-of");
 const saveWorkBtn = document.getElementById("save-work");
 const saveWorkToast = document.getElementById("save-work-toast");
-document.documentElement.classList.add("js-live-image-fade");
+if (document.documentElement) {
+  document.documentElement.classList.add("js-live-image-fade");
+}
 const body = document.body;
 const SAVE_WORK_OK = "Saved to your downloads.";
 /** @type {string} */
@@ -7058,7 +7060,9 @@ function applyResultsView(event) {
     }
   }
   paintLifecycleQuestionStack(lastStudentPayload);
-  liveTiming.noteResultsView(event);
+  if (typeof liveTiming.noteResultsView === "function") {
+    liveTiming.noteResultsView(event);
+  }
 }
 
 function applySurfaceShow(event) {
