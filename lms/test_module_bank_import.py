@@ -3200,6 +3200,7 @@ class ModuleBankImportApiTests(unittest.TestCase):
                 (json.dumps(payload), int(items[0]["id"])),
             )
             self.school.conn.commit()
+        self.school.bump_live_image_allowlist_revision(self.session_id)
         rv = student.get(stored["image_url"])
         self.assertEqual(rv.status_code, 200)
         self.assertEqual(rv.get_data(), _TINY_PNG)
