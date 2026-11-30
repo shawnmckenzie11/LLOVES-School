@@ -2549,14 +2549,17 @@ def register_live(app, school, shared):
             live_session_id = int(live_raw)
         except (TypeError, ValueError):
             return jsonify({"ok": True, "prefetch_cards": [], "prefetch_ch": ""})
+        teacher = school.live_session_teacher_state_payload(live_session_id) or {}
         try:
-            from live_prefetch import student_prefetch_channel_token
+            from live_prefetch import prefetch_channel_token_from_teacher
         except ImportError:
-            from lms.live_prefetch import student_prefetch_channel_token
+            from lms.live_prefetch import prefetch_channel_token_from_teacher
         cards = school.student_live_prefetch_cards(
             live_session_id, int(class_id), limit=3
         )
-        channel = student_prefetch_channel_token(school, live_session_id, int(class_id))
+        channel = prefetch_channel_token_from_teacher(
+            teacher, live_session_id=live_session_id
+        )
         return jsonify(
             {
                 "ok": True,

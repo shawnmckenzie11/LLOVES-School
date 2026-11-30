@@ -57735,12 +57735,13 @@ class SchoolDB(LovesDB):
             ):
                 with _live_span("live.state", "live.state.build.prefetch_ch"):
                     try:
-                        from live_prefetch import student_prefetch_channel_token
+                        from live_prefetch import prefetch_channel_token_from_teacher
                     except ImportError:
-                        from lms.live_prefetch import student_prefetch_channel_token
+                        from lms.live_prefetch import prefetch_channel_token_from_teacher
 
-                    channel = student_prefetch_channel_token(
-                        self, int(live_session_id), int(class_id)
+                    teacher = payload.get("teacher_state") if isinstance(payload.get("teacher_state"), dict) else {}
+                    channel = prefetch_channel_token_from_teacher(
+                        teacher, live_session_id=int(live_session_id)
                     )
                     prior = str(client_prefetch_stamp or "").strip()
                     if prior != channel:

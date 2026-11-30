@@ -193,6 +193,19 @@ def prefetch_cards_stamp(cards: list[dict[str, Any]]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
+
+
+def prefetch_channel_token_from_teacher(
+    teacher: dict[str, Any], *, live_session_id: int
+) -> str:
+    """Cheap prefetch channel token without extra sqlite (state poll budget)."""
+    import hashlib
+
+    stage = str((teacher or {}).get("stage") or "").strip().lower()
+    seq = int((teacher or {}).get("state_seq") or 0)
+    blob = f"{int(live_session_id)}|{stage}|{seq}"
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:4]
+
 def student_prefetch_channel_token(
     school: "SchoolDB",
     session_id: int,
