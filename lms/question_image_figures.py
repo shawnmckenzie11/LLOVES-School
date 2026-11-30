@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from collections import OrderedDict
 
 import re
 import struct
@@ -132,13 +132,27 @@ def _probe_image_header(path: Path) -> tuple[int, int] | None:
     return probe_image_size_bytes(prefix)
 
 
-@lru_cache(maxsize=2048)
+_DIMENSION_CACHE: OrderedDict[str, tuple[int, int]] = OrderedDict()
+_DIMENSION_CACHE_MAXSIZE = 2048
+
+
 def _probed_dimensions_for_path(resolved_path: str) -> tuple[int, int] | None:
-    """Probe one confined file path; LRU does not retain misses."""
+    """Probe one confined file path; only successful reads are memoized."""
+    cached = _DIMENSION_CACHE.get(resolved_path)
+    if cached is not None:
+        _DIMENSION_CACHE.move_to_end(resolved_path)
+        return cached
     path = Path(resolved_path)
     if not path.is_file():
         return None
-    return _probe_image_header(path)
+    dims = _probe_image_header(path)
+    if dims is None:
+        return None
+    _DIMENSION_CACHE[resolved_path] = dims
+    _DIMENSION_CACHE.move_to_end(resolved_path)
+    if len(_DIMENSION_CACHE) > _DIMENSION_CACHE_MAXSIZE:
+        _DIMENSION_CACHE.popitem(last=False)
+    return dims
 
 
 def _cached_image_dimensions(url: str, path: Path | None) -> tuple[int, int] | None:
@@ -156,7 +170,7 @@ def _cached_image_dimensions(url: str, path: Path | None) -> tuple[int, int] | N
 
 def reset_image_dimension_cache_for_tests() -> None:
     """Clear the in-process dimension memo (unit tests only)."""
-    _probed_dimensions_for_path.cache_clear()
+    _DIMENSION_CACHE.clear()
 
 
 def enrich_student_image_figures(
