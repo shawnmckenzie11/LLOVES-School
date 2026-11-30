@@ -35,6 +35,11 @@ from flask import Response, has_request_context, jsonify, request, session
 from auth import current_user
 from student_portal import resolve_student_live_context
 
+try:
+    from sentry_wire import epoch_ms
+except ImportError:
+    from lms.sentry_wire import epoch_ms
+
 logger = logging.getLogger(__name__)
 
 # 30 students + the teacher. MCK-43. A real class stays on the push line.
@@ -109,7 +114,16 @@ _FIELDS: dict[str, frozenset[str]] = {
     # Bar order and Show answer. One class-wide postcard. The answer
     # string is present only while reveal is on.
     "results_view": frozenset(
-        {"type", "item_id", "order", "reveal", "answer", "minimized", "closed"}
+        {
+            "type",
+            "item_id",
+            "order",
+            "reveal",
+            "answer",
+            "minimized",
+            "closed",
+            "event_ms",
+        }
     ),
     # Current slide only. No roster. image_url is empty until the page is shared.
     "google_slide": frozenset(
@@ -915,6 +929,12 @@ def _clean_event(raw: dict[str, Any]) -> dict[str, Any] | None:
             event["minimized"] = 1 if _as_int(event.get("minimized")) else 0
         if "closed" in event:
             event["closed"] = 1 if _as_int(event.get("closed")) else 0
+        if "event_ms" in event:
+            stamp = _as_int(event.get("event_ms"), 0)
+            if 0 < stamp < 10**14:
+                event["event_ms"] = stamp
+            else:
+                event.pop("event_ms", None)
     if kind == "google_slide":
         event["index"] = max(0, min(40, _as_int(event.get("index"))))
         event["page_count"] = max(0, min(40, _as_int(event.get("page_count"))))
@@ -1611,6 +1631,7 @@ def results_view_event(
     answer: str | None = None,
     minimized: bool | None = None,
     closed: bool | None = None,
+    event_ms: int | None = None,
 ) -> dict[str, Any]:
     """One class-wide postcard for Show answer, bar order, Minimize, or Close.
 
@@ -1646,6 +1667,10 @@ def results_view_event(
         event["minimized"] = 1 if minimized else 0
     if closed:
         event["closed"] = 1
+    if event_ms is not None:
+        stamp = int(event_ms)
+        if 0 < stamp < 10**14:
+            event["event_ms"] = stamp
     return event
 
 
@@ -1683,7 +1708,14 @@ def close_item_postcards(
     reveal_answer = answer
     if reveal_answer is None and body.get("show_answer"):
         reveal_answer = school.results_view_answer(body)
-    return [results_view_event(body, answer=reveal_answer, closed=True)]
+    return [
+        results_view_event(
+            body,
+            answer=reveal_answer,
+            closed=True,
+            event_ms=epoch_ms(),
+        )
+    ]
 
 
 def emit_close_item_news(
