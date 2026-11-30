@@ -16193,12 +16193,24 @@ class SchoolDB(LovesDB):
             number = self._module_number_for_images(module, payload)
             if not course or not question_images_in_scope(course, number):
                 return payload
-        return self._present_question_images(
-            payload,
-            course_code=course,
-            module_number=number,
-            source=self._question_payload_for_images(payload),
+        try:
+            from curriculum_bank_images import (
+                borrow_missing_image_fields,
+                prepare_student_question_images,
+            )
+        except ImportError:
+            from lms.curriculum_bank_images import (
+                borrow_missing_image_fields,
+                prepare_student_question_images,
+            )
+        base = payload
+        source = self._question_payload_for_images(payload)
+        if isinstance(source, dict):
+            base = borrow_missing_image_fields(payload, source)
+        shown, _missing = prepare_student_question_images(
+            course, number, base if isinstance(base, dict) else payload
         )
+        return shown
 
     def _same_course_section_classes(
         self,

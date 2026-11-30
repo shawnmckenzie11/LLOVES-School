@@ -89,23 +89,6 @@ def _m5_item() -> dict:
 
 
 
-def _bank_search_shows_figure(row: dict) -> bool:
-    """True when bank search resolved a figure on the display copy.
-
-    MCK-572 may inline the graph into stem HTML and drop duplicate ``image_url``.
-    """
-    if str(row.get("image_url") or "").startswith("/curriculum-bank-images/"):
-        return True
-    for key in ("text_html", "stem_html"):
-        if "<img" in str(row.get(key) or "").lower():
-            return True
-    urls = row.get("image_urls")
-    if isinstance(urls, list) and urls:
-        first = str(urls[0] or "")
-        if first.startswith("/curriculum-bank-images/"):
-            return True
-    return False
-
 
 class Mcf3mBankImageTests(unittest.TestCase):
     """Figure paths for modules 5–7 are served; other modules stay plain."""
@@ -326,7 +309,7 @@ class Mcf3mBankImageTests(unittest.TestCase):
         found = self.school.search_module_bank_mcs(self.library_id, 5, "triangle ABC")
         rows = [row for row in found["items"] if row.get("type") == "mc"]
         self.assertTrue(rows)
-        self.assertTrue(_bank_search_shows_figure(rows[0]))
+        self.assertTrue(str(rows[0].get("image_url") or "").startswith("/curriculum-bank-images/"))
         self.assertIn(rows[0].get("correct_answer"), list("ABCD"))
         bank_id = int(rows[0]["bank_id"])
         self.school.conn.execute(
@@ -408,7 +391,9 @@ class Mcf3mBankImageTests(unittest.TestCase):
         triangle = self.school.search_module_bank_mcs(self.library_id, 5, "sin B")
         triangle_rows = [row for row in triangle["items"] if row.get("type") == "mc"]
         self.assertTrue(triangle_rows)
-        self.assertTrue(_bank_search_shows_figure(triangle_rows[0]))
+        self.assertTrue(
+            str(triangle_rows[0].get("image_url") or "").startswith("/curriculum-bank-images/")
+        )
         second = apply_mcf3m_m567_cartridge_banks(self.school)
         self.assertTrue(second["skipped"])
         other_banks = self.school.conn.execute(

@@ -23,6 +23,7 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 from curriculum_bank_images import (  # noqa: E402
     _safe_stem_img_tag,
     describe_question_images,
+    prepare_student_question_images,
 )
 
 _M6_SEED = LMS_DIR / "seeds" / "mcf3m_m567_banks" / "M6.json"
@@ -53,13 +54,16 @@ class Mck572StemFigureTests(unittest.TestCase):
         """The M6 amplitude item keeps exactly one stem ``<img>``."""
         original = _m6_graph_item()
         snapshot = json.dumps(original)
-        shown, missing = describe_question_images("MCF3M", 6, original)
+        staff, missing = describe_question_images("MCF3M", 6, original)
+        student, _ = prepare_student_question_images("MCF3M", 6, original)
         self.assertEqual(json.dumps(original), snapshot)
         self.assertEqual(missing, [])
-        self.assertEqual(_img_count(shown), 1)
-        self.assertIn("live-question-stem-figure", str(shown.get("stem_html") or ""))
-        self.assertNotIn("<strong></strong>", shown.get("stem_html") or "")
-        self.assertNotIn("image_urls", shown)
+        self.assertEqual(_img_count(staff), 0)
+        self.assertTrue(str(staff.get("image_url") or staff.get("image_urls") or ""))
+        self.assertEqual(_img_count(student), 1)
+        self.assertIn("live-question-stem-figure", str(student.get("stem_html") or ""))
+        self.assertNotIn("<strong></strong>", student.get("stem_html") or "")
+        self.assertNotIn("image_urls", student)
 
     def test_stem_without_placeholder_appends_one_img(self) -> None:
         """When the empty ``<strong>`` is absent, the figure lands after the stem."""
@@ -68,11 +72,11 @@ class Mck572StemFigureTests(unittest.TestCase):
         item["stem_html"] = (
             "<div><p>Consider the graph below:</p><p>The amplitude is:</p></div>"
         )
-        shown, missing = describe_question_images("MCF3M", 6, item)
+        student, missing = prepare_student_question_images("MCF3M", 6, item)
         self.assertEqual(missing, [])
-        self.assertEqual(_img_count(shown), 1)
-        self.assertIn("live-question-stem-figure", shown["stem_html"])
-        self.assertNotIn("image_urls", shown)
+        self.assertEqual(_img_count(student), 1)
+        self.assertIn("live-question-stem-figure", student["stem_html"])
+        self.assertNotIn("image_urls", student)
 
     def test_hostile_url_is_not_injected(self) -> None:
         """Off-site ``image_url`` values stay refused and never appear in stem HTML."""
@@ -81,8 +85,9 @@ class Mck572StemFigureTests(unittest.TestCase):
         item["image_paths"] = []
         item["image_urls"] = [_OFFSITE]
         item["image_url"] = _OFFSITE
-        shown, missing = describe_question_images("MCF3M", 6, item)
-        self.assertEqual(_img_count(shown), 0)
+        staff, missing = describe_question_images("MCF3M", 6, item)
+        student, _ = prepare_student_question_images("MCF3M", 6, item)
+        self.assertEqual(_img_count(student), 0)
         self.assertIn(
             (_OFFSITE, "off-site image link refused"),
             {(row["ref"], row["reason"]) for row in missing},
@@ -90,7 +95,7 @@ class Mck572StemFigureTests(unittest.TestCase):
         self.assertEqual(_safe_stem_img_tag(_OFFSITE), "")
         self.assertEqual(_safe_stem_img_tag(_OFFSITE, alt='"><script>'), "")
         for key in ("stem_html", "text_html"):
-            stem = str(shown.get(key) or "")
+            stem = str(student.get(key) or "")
             self.assertNotIn(_OFFSITE, stem)
             self.assertNotIn("<script>", stem)
 
@@ -108,7 +113,7 @@ class Mck572StemFigureTests(unittest.TestCase):
                 item["image_paths"] = []
                 item["image_urls"] = [attack]
                 item["image_url"] = attack
-                shown, _missing = describe_question_images("MCF3M", 6, item)
+                shown, _missing = prepare_student_question_images("MCF3M", 6, item)
                 self.assertEqual(_img_count(shown), 0)
                 self.assertEqual(_safe_stem_img_tag(attack), "")
                 self.assertNotIn(attack, str(shown.get("stem_html") or ""))
@@ -127,6 +132,26 @@ class Mck572StemFigureTests(unittest.TestCase):
         self.assertEqual(_img_count(shown), 0)
         self.assertEqual(_safe_stem_img_tag(bad), "")
         self.assertNotIn("%ffb", str(shown.get("stem_html") or ""))
+
+    def test_staff_bank_row_keeps_gallery_without_inline_stem(self) -> None:
+        """Teacher bank search still exposes image_urls and no inline stem img."""
+        original = _m6_graph_item()
+        staff, _missing = describe_question_images("MCF3M", 6, original)
+        self.assertEqual(_img_count(staff), 0)
+        urls = staff.get("image_urls")
+        self.assertIsInstance(urls, list)
+        self.assertTrue(str(urls[0] if urls else "").startswith("/curriculum-bank-images/"))
+
+    def test_malformed_percent_sequences_reject_direct_safe_tag(self) -> None:
+        """Invalid and double-encoded percent sequences never build a tag."""
+        for bad in (
+            "/static/a%ffb.png",
+            "/static/%252e%252e/secrets.png",
+            "/curriculum-bank-images/MCF3M/cartridge/%zz.jpg",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(_safe_stem_img_tag(bad), "")
+
 
 def _shoot_ready() -> bool:
     """True when headless shoot prerequisites exist on this machine."""

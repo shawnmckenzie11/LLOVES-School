@@ -106,6 +106,47 @@ export function newQuestionScrollPlan(state) {
  * @param {any} body Question payload.
  * @returns {{url: string, alt: string, width: number, height: number}[]}
  */
+/**
+ * Normalize one image URL for duplicate checks on a student card.
+ * @param {unknown} url
+ * @returns {string}
+ */
+function normalizeFigureUrl(url) {
+  let raw = String(url || "").trim();
+  if (!raw) return "";
+  raw = raw.split("?")[0].split("#")[0];
+  let decoded = raw;
+  for (let step = 0; step < 4; step += 1) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch (_err) {
+      return "";
+    }
+  }
+  return decoded.replace(/\\/g, "/").toLowerCase();
+}
+
+/**
+ * Collect image src identities already painted in stem HTML.
+ * @param {any} body
+ * @returns {Set<string>}
+ */
+function stemFigureUrls(body) {
+  const source = body && typeof body === "object" ? body : {};
+  const html = String(source.text_html || source.stem_html || "");
+  const found = new Set();
+  const re = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
+  let match = re.exec(html);
+  while (match) {
+    const ident = normalizeFigureUrl(match[1]);
+    if (ident) found.add(ident);
+    match = re.exec(html);
+  }
+  return found;
+}
+
 function studentFigures(body) {
   const source = body && typeof body === "object" ? body : {};
   const listed = Array.isArray(source.image_urls) ? source.image_urls : [];
@@ -116,6 +157,7 @@ function studentFigures(body) {
       : [];
   const alts = Array.isArray(source.image_alts) ? source.image_alts : [];
   const singleAlt = String(source.image_alt || source.alt || "").trim();
+  const stemUrls = stemFigureUrls(source);
   return raw
     .map((item, index) => {
       const record = item && typeof item === "object" ? item : { url: item };
@@ -131,7 +173,10 @@ function studentFigures(body) {
         height: Number(record.height) || 0,
       };
     })
-    .filter((figure) => figure.url);
+    .filter((figure) => {
+      const ident = normalizeFigureUrl(figure.url);
+      return figure.url && (!ident || !stemUrls.has(ident));
+    });
 }
 
 /**
