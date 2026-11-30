@@ -1391,13 +1391,13 @@ def register_live(app, school, shared):
                 if not staff_preview:
                     try:
                         from live_prefetch import (
-                            build_live_student_image_allowlist,
                             catchup_student_live_image_filenames,
+                            student_content_addressed_live_image_allowed,
                         )
                     except ImportError:
                         from lms.live_prefetch import (
-                            build_live_student_image_allowlist,
                             catchup_student_live_image_filenames,
+                            student_content_addressed_live_image_allowed,
                         )
                     ctx = _student_live_context()
                     live_id = 0
@@ -1408,25 +1408,20 @@ def register_live(app, school, shared):
                             live_id = int(ctx.get("live_session_id") or 0)
                         except (TypeError, ValueError):
                             live_id = 0
-                    allowed: set[str] = set()
                     if live_id > 0:
-                        allowed = set(
-                            build_live_student_image_allowlist(
-                                school, live_id, int(class_id)
-                            )
-                        )
+                        if not student_content_addressed_live_image_allowed(
+                            school, live_id, int(class_id), safe_name
+                        ):
+                            abort(404)
                     else:
                         student_id = _catchup_student_for_class(school, int(class_id))
-                        if student_id is not None:
-                            allowed = set(
-                                catchup_student_live_image_filenames(
-                                    school, int(class_id), int(student_id)
-                                )
-                            )
-                    if not allowed:
-                        abort(404)
-                    if safe_name.lower() not in allowed:
-                        abort(404)
+                        if student_id is None:
+                            abort(404)
+                        allowed = catchup_student_live_image_filenames(
+                            school, int(class_id), int(student_id)
+                        )
+                        if safe_name.lower() not in {name.lower() for name in allowed}:
+                            abort(404)
                 digest = safe_name.rsplit(".", 1)[0].lower()
                 response.headers["Cache-Control"] = (
                     "private, max-age=31536000, immutable"

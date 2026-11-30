@@ -230,10 +230,19 @@ def stage_prefetch_metadata_rows(
         copy_rows: When true, deep-copy each row before returning it.
     """
     stage_key = str(current_stage or "").strip().lower()
-    pool = metadata.get("questions") or metadata.get("items") or []
+    questions = metadata.get("questions") or []
+    items = metadata.get("items") or []
+    pool: list[dict[str, Any]] = []
+    for row in questions:
+        if isinstance(row, dict) and prefetchable_metadata_row(row):
+            pool.append(row)
+    if not pool:
+        for row in items:
+            if isinstance(row, dict) and prefetchable_metadata_row(row):
+                pool.append(row)
     candidates: list[dict[str, Any]] = []
     for row in pool:
-        if not isinstance(row, dict) or not prefetchable_metadata_row(row):
+        if not isinstance(row, dict):
             continue
         row_stage = str(row.get("stage") or "").strip().lower()
         if stage_key and row_stage and row_stage != stage_key:
@@ -507,6 +516,8 @@ def prefetch_live_image_filenames_readonly(
     course = school._section_code_for_class(int(class_id))
     names: set[str] = set()
     for row in stage_prefetch_metadata_rows(meta, current_stage, copy_rows=False):
+        if not _metadata_row_image_filenames(row, int(class_id)):
+            continue
         for name in _student_safe_image_filenames_from_catalogue_row(
             school,
             row,
@@ -549,6 +560,68 @@ def build_live_student_image_allowlist(
     allowed = published_live_image_filenames_readonly(school, sid, cid)
     allowed |= prefetch_live_image_filenames_readonly(school, sid, cid)
     return frozenset(allowed)
+
+
+def student_content_addressed_live_image_allowed(
+    school: SchoolDB,
+    session_id: int,
+    class_id: int,
+    filename: str,
+    *,
+    teacher_state: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> bool:
+    """Return whether one content-addressed hash may be served on a live GET.
+
+    Matches the basename against raw catalogue row hashes first, then runs
+    ``_student_public_item_payload`` only on rows that reference the hash so
+    teacher-only images (for example in ``key``) are rejected without scanning
+    the whole stage with a public build per row.
+    """
+    safe_name = Path(str(filename or "")).name.lower()
+    if not _LIVE_IMAGE_NAME.match(safe_name):
+        return False
+    sid = int(session_id)
+    cid = int(class_id)
+    published = published_live_image_filenames_readonly(school, sid, cid)
+    if safe_name in {name.lower() for name in published}:
+        return True
+    session_row = school.get_live_session(sid)
+    if session_row is None or session_row.get("status") != "active":
+        return False
+    try:
+        session_class_id = int(session_row.get("class_id"))
+    except (TypeError, ValueError):
+        return False
+    if session_class_id != cid:
+        return False
+    teacher = (
+        teacher_state
+        if isinstance(teacher_state, dict)
+        else school.live_session_teacher_state_payload(sid) or {}
+    )
+    current_stage = str(teacher.get("stage") or "").strip().lower()
+    meta = (
+        metadata
+        if isinstance(metadata, dict)
+        else school.live_class_metadata_for_session(sid)
+    )
+    module = str(teacher.get("live_module") or "")
+    course = school._section_code_for_class(cid)
+    for row in stage_prefetch_metadata_rows(meta, current_stage, copy_rows=False):
+        raw = _metadata_row_image_filenames(row, cid)
+        if safe_name not in {name.lower() for name in raw}:
+            continue
+        safe = _student_safe_image_filenames_from_catalogue_row(
+            school,
+            row,
+            class_id=cid,
+            module=module,
+            course=course,
+        )
+        if safe_name in {name.lower() for name in safe}:
+            return True
+    return False
 
 
 def filenames_from_student_question_content(content: dict[str, Any]) -> set[str]:

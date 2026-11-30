@@ -294,6 +294,71 @@ class Mck569PrefetchTests(unittest.TestCase):
             self.school.live_class_metadata_for_session = original_meta
             reset_live_image_allowlist_cache_for_tests()
 
+    def test_live_image_get_one_public_payload_per_request(self) -> None:
+        """Each content-addressed GET runs at most one student-public payload build."""
+        from live_prefetch import reset_live_image_allowlist_cache_for_tests
+
+        reset_live_image_allowlist_cache_for_tests()
+        public_bytes = _PNG + b"perf-public"
+        public_name = f"{hashlib.sha256(public_bytes).hexdigest()}.png"
+        folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / public_name).write_bytes(public_bytes)
+        public_url = f"/api/classes/{self.class_id}/live-question-images/{public_name}"
+        teacher = self.school.live_session_teacher_state_payload(self.session_id) or {}
+        stage = str(teacher.get("stage") or "").strip()
+        decoys: list[dict] = []
+        for index in range(32):
+            other_name = f"{hashlib.sha256(_PNG + bytes([index])).hexdigest()}.png"
+            other_url = f"/api/classes/{self.class_id}/live-question-images/{other_name}"
+            decoys.append(
+                {
+                    "item_id": f"mck569:decoy:{index}",
+                    "placement_key": f"mck569:decoy:{index}",
+                    "stage": stage,
+                    "type": "mc",
+                    "text": f"Decoy {index}",
+                    "options": ["A", "B"],
+                    "image_url": other_url,
+                }
+            )
+        probe_row = {
+            "item_id": "mck569:perf-public",
+            "placement_key": "mck569:perf-public",
+            "stage": stage,
+            "type": "mc",
+            "text": "Target",
+            "options": ["A", "B", "C", "D"],
+            "image_url": public_url,
+        }
+        original_meta = self.school.live_class_metadata_for_session
+
+        def merged_metadata(session_id: int) -> dict:
+            base = original_meta(session_id)
+            merged = dict(base)
+            merged["questions"] = list(base.get("questions") or []) + decoys + [probe_row]
+            return merged
+
+        original_public = self.school._student_public_item_payload
+        builds: list[int] = []
+
+        def counting_public(*args, **kwargs):
+            builds.append(1)
+            return original_public(*args, **kwargs)
+
+        self.school.live_class_metadata_for_session = merged_metadata
+        self.school._student_public_item_payload = counting_public
+        try:
+            reset_live_image_allowlist_cache_for_tests()
+            response = self.student.get(public_url)
+            self.assertEqual(response.status_code, 200)
+            self.assertLessEqual(len(builds), 1)
+            self.assertEqual(len(builds), 1)
+        finally:
+            self.school.live_class_metadata_for_session = original_meta
+            self.school._student_public_item_payload = original_public
+            reset_live_image_allowlist_cache_for_tests()
+
 
     def test_sign_out_clear_site_data(self) -> None:
         """Celebration sign-out and logout send Clear-Site-Data."""
