@@ -5,7 +5,6 @@
  */
 
 const VOTE_MIN = 2;
-const VOTE_MAX = 6;
 
 /** @type {null | {
  *   classId: () => number,
@@ -40,6 +39,17 @@ function bindPicker() {
   $("live-vote-picker-cancel")?.addEventListener("click", closeVotePicker);
   $("live-vote-picker-build")?.addEventListener("click", () => {
     void buildVote();
+  });
+  $("live-vote-picker-check-all")?.addEventListener("click", () => {
+    if (!listing) return;
+    kept = new Set((listing.options || []).map((row) => String(row.id)));
+    syncPickerCards();
+    paintFooter();
+  });
+  $("live-vote-picker-uncheck-all")?.addEventListener("click", () => {
+    kept = new Set();
+    syncPickerCards();
+    paintFooter();
   });
   $("live-vote-picker-grid")?.addEventListener("click", (event) => {
     const card = event.target instanceof Element ? event.target.closest("[data-vote-option]") : null;
@@ -98,7 +108,19 @@ function cardHtml(row, escapeHtml) {
     : "";
   return `<button type="button" class="live-vote-card is-kept" data-vote-option="${escapeHtml(
     id
-  )}" aria-pressed="true">${thumb}${text}${tally}${who}</button>`;
+  )}" aria-pressed="true"><span class="live-vote-card-check" aria-hidden="true"></span>${thumb}${text}${tally}${who}</button>`;
+}
+
+function syncPickerCards() {
+  const grid = $("live-vote-picker-grid");
+  if (!(grid instanceof HTMLElement)) return;
+  grid.querySelectorAll("[data-vote-option]").forEach((node) => {
+    if (!(node instanceof HTMLElement)) return;
+    const id = node.getAttribute("data-vote-option") || "";
+    const on = kept.has(id);
+    node.classList.toggle("is-kept", on);
+    node.setAttribute("aria-pressed", on ? "true" : "false");
+  });
 }
 
 function paintFooter() {
@@ -108,9 +130,8 @@ function paintFooter() {
   const build = $("live-vote-picker-build");
   if (count instanceof HTMLElement) count.textContent = `${n} picked`;
   let message = "";
-  let ok = n >= VOTE_MIN && n <= VOTE_MAX;
+  const ok = n >= VOTE_MIN;
   if (n < VOTE_MIN) message = "Keep at least 2 answers.";
-  else if (n > VOTE_MAX) message = "Pick 6 answers or fewer.";
   if (limit instanceof HTMLElement) {
     limit.hidden = !message;
     limit.textContent = message;
@@ -169,7 +190,7 @@ function copyBoardThumbs(grid) {
 async function buildVote() {
   if (!hooks || !listing) return;
   const n = kept.size;
-  if (n < VOTE_MIN || n > VOTE_MAX) return;
+  if (n < VOTE_MIN) return;
   const classId = Number(hooks.classId()) || 0;
   const liveItemId = Number(listing.live_item_id) || 0;
   const order = (listing.options || [])

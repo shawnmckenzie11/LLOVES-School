@@ -385,20 +385,31 @@ export function liveQuestionHeadHtml(content, fallbackKind, formatQuestionHtml) 
  * }} opts
  * @returns {string}
  */
+function voteTileLetter(index, voteLetters) {
+  const listed = Array.isArray(voteLetters) ? voteLetters : [];
+  if (listed[index]) return String(listed[index]);
+  if (index < 26) return String.fromCharCode(65 + index);
+  return String(index + 1);
+}
+
 export function voteOptionTilesHtml(opts) {
   const images = Array.isArray(opts?.images) ? opts.images : [];
   const labels = Array.isArray(opts?.labels) ? opts.labels : [];
+  const voteLetters = Array.isArray(opts?.voteLetters) ? opts.voteLetters : [];
   const current = String(opts?.current || "—");
   const thumbnail = Boolean(opts?.thumbnail);
   const interactive = opts?.interactive !== false;
-  const count = Math.max(images.length, labels.length);
-  const letters = "ABCDEF";
+  const count = Math.max(images.length, labels.length, voteLetters.length);
   const parts = [];
-  for (let index = 0; index < count && index < 6; index += 1) {
-    const letter = letters.charAt(index) || String(index + 1);
-    const label = String(labels[index] || letter);
+  for (let index = 0; index < count; index += 1) {
+    const letter = voteTileLetter(index, voteLetters);
+    const label = String(labels[index] || "").trim();
+    const choiceValue = voteLetters.length ? letter : label || letter;
     const image = String(images[index] || "").trim();
-    const selected = label === current ? " is-selected" : "";
+    const selected =
+      current === choiceValue || current === letter || (!voteLetters.length && label && current === label)
+        ? " is-selected"
+        : "";
     const img = image
       ? `<img src="${escapeText(image)}" alt="">`
       : `<span class="vote-option-tile-empty"></span>`;
@@ -406,7 +417,7 @@ export function voteOptionTilesHtml(opts) {
     if (interactive) {
       parts.push(
         `<button type="button" class="prompt-choice vote-option-tile${selected}" data-live-choice="${escapeText(
-          label
+          choiceValue
         )}">${letterHtml}${img}</button>`
       );
     } else {
@@ -429,17 +440,36 @@ export function liveAnswerControlsHtml(kind, content, action, current, submitLab
     const hasHtml = optionsHtml.some((row) => String(row || "").trim());
     const hasImages = optionImages.some((row) => String(row || "").trim());
     if (hasImages && !hasHtml) {
+      const voteLetters = Array.isArray(body.vote_option_letters)
+        ? body.vote_option_letters
+        : [];
       return `<div class="student-live-answer-controls" data-live-action="${action}">
-      ${voteOptionTilesHtml({ images: optionImages, labels: choices, current, thumbnail: false, interactive: true })}
+      ${voteOptionTilesHtml({
+        images: optionImages,
+        labels: choices,
+        voteLetters,
+        current,
+        thumbnail: false,
+        interactive: true,
+      })}
       <button type="button" class="prompt-submit" data-live-submit="${action}">${submitLabel}</button>
     </div>`;
     }
+    const voteLetters = Array.isArray(body.vote_option_letters)
+      ? body.vote_option_letters
+      : [];
     return `<div class="student-live-answer-controls" data-live-action="${action}">
       ${choices
         .map(
           (choice, index) => {
             const html = String(optionsHtml[index] || "").trim();
             const image = String(optionImages[index] || "").trim();
+            const letter = voteTileLetter(index, voteLetters);
+            const choiceValue = voteLetters.length ? letter : String(choice);
+            const selected =
+              current === choiceValue ||
+              current === letter ||
+              (!voteLetters.length && String(choice) === current);
             const optionBody = html
               ? `<span class="live-question-html">${optionsHtml[index]}</span>`
               : image
@@ -448,8 +478,8 @@ export function liveAnswerControlsHtml(kind, content, action, current, submitLab
                   )}" alt=""></span>`
                 : escapeText(choice);
             return `<button type="button" class="prompt-choice${
-              String(choice) === current ? " is-selected" : ""
-            }" data-live-choice="${escapeText(choice)}">${optionBody}</button>`;
+              selected ? " is-selected" : ""
+            }" data-live-choice="${escapeText(choiceValue)}">${optionBody}</button>`;
           }
         )
         .join("")}

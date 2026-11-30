@@ -12,11 +12,13 @@ import io
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from PIL import Image, ImageDraw, ImageFont
 
 SNAPSHOT_WIDTH = 640
 SNAPSHOT_HEIGHT = 480
+SNAPSHOT_RENDER_VERSION = 2
 SNAPSHOT_DIR = "board-snapshots"
 _HEX = re.compile(r"^[a-f0-9]{32}$")
 _RGB = re.compile(r"^#([0-9a-f]{3}|[0-9a-f]{6})$", re.IGNORECASE)
@@ -29,7 +31,11 @@ def snapshot_id(run_key: str, board_key: str) -> str:
         run_key: Question board run key.
         board_key: ``solo:<id>`` or ``team:<n>``.
     """
-    raw = f"{str(run_key or '').strip()}\0{str(board_key or '').strip()}".encode()
+    raw = (
+        f"v{SNAPSHOT_RENDER_VERSION}\0"
+        f"{str(run_key or '').strip()}\0"
+        f"{str(board_key or '').strip()}"
+    ).encode()
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
@@ -126,14 +132,58 @@ def _points(raw: Any) -> list[tuple[float, float]]:
     return out
 
 
+def _load_snapshot_background(
+    school: Any, class_id: int, image_url: str
+) -> bytes | None:
+    """Load bytes for a stored live-question image used under board ink."""
+    text = str(image_url or "").strip()
+    if not text or text.startswith("data:"):
+        return None
+    parsed = urlparse(text)
+    path = parsed.path if parsed.scheme or parsed.netloc else text
+    marker = "/live-question-images/"
+    if marker not in path:
+        return None
+    tail = path.split(marker, 1)[-1].strip("/")
+    if not tail:
+        return None
+    parts = tail.split("/", 1)
+    folder_id = parts[0] if len(parts) > 1 else str(int(class_id))
+    filename = parts[-1]
+    root = Path(getattr(school, "data_dir", "") or "")
+    if not root:
+        return None
+    candidate = root / "live-question-images" / folder_id / filename
+    if not candidate.is_file():
+        candidate = root / "live-question-images" / str(int(class_id)) / filename
+    if not candidate.is_file():
+        return None
+    try:
+        return candidate.read_bytes()
+    except OSError:
+        return None
+
+
 def render_board_png(
     strokes: list[dict[str, Any]] | None,
     texts: list[dict[str, Any]] | None = None,
     equations: list[dict[str, Any]] | None = None,
+    *,
+    background: bytes | None = None,
 ) -> bytes:
-    """Paint stored ink onto a white PNG. Returns empty bytes when blank."""
+    """Paint stored ink onto a white PNG, optionally compositing a background.
+
+    Returns empty bytes when no visible ink remains after painting.
+    """
     width, height = SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT
     image = Image.new("RGB", (width, height), (255, 255, 255))
+    if background:
+        try:
+            under = Image.open(io.BytesIO(background)).convert("RGB")
+            under = under.resize((width, height), Image.Resampling.LANCZOS)
+            image.paste(under, (0, 0))
+        except Exception:
+            pass
     draw = ImageDraw.Draw(image)
     painted = False
     for stroke in strokes or []:
@@ -226,6 +276,7 @@ def ensure_board_snapshot(
     prompt_id: int,
     run_key: str,
     board_key: str,
+    background_image_url: str = "",
 ) -> str:
     """Write the board's snapshot once if needed, and return its signed-in URL.
 
@@ -252,10 +303,14 @@ def ensure_board_snapshot(
         if snapshot_is_usable(blob):
             return snapshot_url(int(session_id), int(prompt_id), digest)
     view = load_board_view(school, run_key, board_key)
+    background = _load_snapshot_background(
+        school, int(class_id), background_image_url
+    )
     blob = render_board_png(
         list(view.get("strokes") or []),
         list(view.get("texts") or []),
         list(view.get("equations") or []),
+        background=background,
     )
     if not snapshot_is_usable(blob):
         raise ValueError("Show Your Work votes need a picture for each kept board.")
