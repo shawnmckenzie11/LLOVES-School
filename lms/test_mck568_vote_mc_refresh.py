@@ -57,7 +57,31 @@ class Mck568VoteMcTests(VotePickerFixture):
         stored = (result or {}).get("response") or {}
         self.assertEqual(stored.get("choice"), "A")
 
-        first = self.school.student_live_items_payload(self.session_id, self.ids[0])
+        meta = self.school.live_class_metadata_for_session(self.session_id)
+        vote_row = self.school.get_live_session_item(self.session_id, vote_live_id)
+        vote_item_id = str((vote_row.get("item") or {}).get("item_id") or "")
+        stale = dict(meta)
+        keep_rows = []
+        for row in stale.get("questions") or []:
+            if not isinstance(row, dict):
+                continue
+            token = str(row.get("item_id") or row.get("id") or "")
+            if token and token == vote_item_id:
+                continue
+            keep_rows.append(row)
+        if not keep_rows:
+            keep_rows = [
+                {"id": built["source_item_id"], "item_id": built["source_item_id"]}
+            ]
+        stale["questions"] = keep_rows
+        real_meta = self.school.live_class_metadata_for_session
+        self.school.live_class_metadata_for_session = (
+            lambda sid: stale if int(sid) == int(self.session_id) else real_meta(sid)
+        )
+        try:
+            first = self.school.student_live_items_payload(self.session_id, self.ids[0])
+        finally:
+            self.school.live_class_metadata_for_session = real_meta
         card = self._vote_card(first, vote_live_id)
         self.assertEqual(
             ((card.get("my_response") or {}).get("response") or {}).get("choice"),
@@ -65,7 +89,13 @@ class Mck568VoteMcTests(VotePickerFixture):
         )
         self.assertFalse(card.get("can_submit"))
 
-        second = self.school.student_live_items_payload(self.session_id, self.ids[0])
+        self.school.live_class_metadata_for_session = (
+            lambda sid: stale if int(sid) == int(self.session_id) else real_meta(sid)
+        )
+        try:
+            second = self.school.student_live_items_payload(self.session_id, self.ids[0])
+        finally:
+            self.school.live_class_metadata_for_session = real_meta
         card2 = self._vote_card(second, vote_live_id)
         self.assertEqual(
             ((card2.get("my_response") or {}).get("response") or {}).get("choice"),
@@ -171,6 +201,79 @@ class Mck568VoteMcTests(VotePickerFixture):
         self.assertGreater(r, 150)
         self.assertLess(g, 80)
 
+
+
+    def test_v1_snapshot_digest_accepted_and_served(self) -> None:
+        """Legacy v1 digests still authorize and serve board snapshot tiles."""
+        from board_snapshot import (
+            render_board_png,
+            resolve_snapshot_file,
+            snapshot_belongs_to_prompt,
+            snapshot_id_v1,
+            snapshot_path,
+            snapshot_url,
+        )
+        from question_board import question_run_key
+
+        self._add(
+            {
+                "type": "poll",
+                "text": "Board vote",
+                "answer_with": "board",
+                "votable": True,
+            }
+        )
+        prompt_id, _item_id = self._publish("Board vote")
+        sid = self.ids[0]
+        self.school.append_question_board_ops(self.session_id, prompt_id, sid, _stroke("v1"))
+        self.school.submit_question_board(self.session_id, prompt_id, sid, "")
+        with self.school._lock:
+            run = self.school.conn.execute(
+                "SELECT run_key FROM live_class_sessions WHERE id = ?",
+                (self.session_id,),
+            ).fetchone()
+        run_key = question_run_key(str(run["run_key"] or ""), int(prompt_id))
+        board_key = f"solo:{sid}"
+        v1 = snapshot_id_v1(run_key, board_key)
+        blob = render_board_png(
+            [{"color": "#111827", "points": [[0.2, 0.2], [0.8, 0.8]]}]
+        )
+        path = snapshot_path(self.school, self.class_id, v1)
+        self.assertIsNotNone(path)
+        assert path is not None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(blob)
+        self.assertTrue(
+            snapshot_belongs_to_prompt(self.school, self.session_id, prompt_id, v1)
+        )
+        resolved = resolve_snapshot_file(
+            self.school, self.class_id, self.session_id, prompt_id, v1
+        )
+        self.assertIsNotNone(resolved)
+        url = snapshot_url(self.session_id, prompt_id, v1)
+        with self.app.test_client() as client:
+            with self.school._lock:
+                offering_id = self.school.conn.execute(
+                    "SELECT offering_id FROM classes WHERE id = ?",
+                    (self.class_id,),
+                ).fetchone()[0]
+            with client.session_transaction() as sess:
+                sess["student_offering_id"] = int(offering_id)
+                sess["student_class_id"] = self.class_id
+                sess["student_id"] = sid
+                sess["student_live_session_id"] = self.session_id
+            resp = client.get(url)
+            self.assertEqual(resp.status_code, 200, resp.status_code)
+            self.assertTrue(resp.get_data().startswith(b"\x89PNG"))
+
+    def test_load_snapshot_background_static_url(self) -> None:
+        """Static board backgrounds resolve through the URL load path."""
+        from board_snapshot import _load_snapshot_background
+
+        static_url = "/static/bank-graphs/parabola-grid.svg"
+        blob = _load_snapshot_background(self.school, self.class_id, static_url)
+        self.assertTrue(blob)
+        self.assertIn(b"svg", blob[:300].lower())
 
 if __name__ == "__main__":
     unittest.main()

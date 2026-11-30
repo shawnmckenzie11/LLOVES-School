@@ -12,7 +12,7 @@ import io
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -22,6 +22,20 @@ SNAPSHOT_RENDER_VERSION = 2
 SNAPSHOT_DIR = "board-snapshots"
 _HEX = re.compile(r"^[a-f0-9]{32}$")
 _RGB = re.compile(r"^#([0-9a-f]{3}|[0-9a-f]{6})$", re.IGNORECASE)
+_MODULE_FILE_PATH_RE = re.compile(
+    r"/(?:api/classes|staff/class)/(\d+)/module-files/(.+)$", re.IGNORECASE
+)
+
+
+def snapshot_id_v1(run_key: str, board_key: str) -> str:
+    """Digest used before MCK-568 composited backgrounds (render v1).
+
+    Args:
+        run_key: Question board run key.
+        board_key: ``solo:<id>`` or ``team:<n>``.
+    """
+    raw = f"{str(run_key or '').strip()}\0{str(board_key or '').strip()}".encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
 
 
 def snapshot_id(run_key: str, board_key: str) -> str:
@@ -37,6 +51,11 @@ def snapshot_id(run_key: str, board_key: str) -> str:
         f"{str(board_key or '').strip()}"
     ).encode()
     return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def snapshot_digests_for_board(run_key: str, board_key: str) -> tuple[str, str]:
+    """Return current and legacy digests for one board (v2, v1)."""
+    return snapshot_id(run_key, board_key), snapshot_id_v1(run_key, board_key)
 
 
 def snapshot_url(session_id: int, prompt_id: int, digest: str) -> str:
@@ -87,9 +106,55 @@ def snapshot_belongs_to_prompt(
         if not key or key in seen:
             continue
         seen.add(key)
-        if snapshot_id(run_key, key) == token:
+        v2, v1 = snapshot_digests_for_board(run_key, key)
+        if token == v2 or token == v1:
             return True
     return False
+
+
+def resolve_snapshot_file(
+    school: Any,
+    class_id: int,
+    session_id: int,
+    prompt_id: int,
+    digest: str,
+) -> Path | None:
+    """Resolve a snapshot PNG on disk for an authorized digest.
+
+    Catch-up and older vote tiles may still reference a v1 digest while
+    a newer v2 file exists for the same board, or the reverse.
+    """
+    token = str(digest or "").strip().lower()
+    if not snapshot_belongs_to_prompt(school, int(session_id), int(prompt_id), token):
+        return None
+    direct = snapshot_path(school, int(class_id), token)
+    if direct is not None and direct.is_file():
+        return direct
+    try:
+        from question_board import question_run_key
+    except ImportError:
+        from lms.question_board import question_run_key
+
+    session = school.get_live_session(int(session_id))
+    if session is None:
+        return None
+    run_key = question_run_key(str(session.get("run_key") or ""), int(prompt_id))
+    if not run_key:
+        return None
+    seen: set[str] = set()
+    for item in school.boards.load_keys(run_key, None):
+        key = str(item.get("board_key") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        v2, v1 = snapshot_digests_for_board(run_key, key)
+        if token not in {v2, v1}:
+            continue
+        for alt in {v2, v1, token}:
+            candidate = snapshot_path(school, int(class_id), alt)
+            if candidate is not None and candidate.is_file():
+                return candidate
+    return None
 
 
 def snapshot_path(school: Any, class_id: int, digest: str) -> Path | None:
@@ -132,15 +197,20 @@ def _points(raw: Any) -> list[tuple[float, float]]:
     return out
 
 
-def _load_snapshot_background(
-    school: Any, class_id: int, image_url: str
-) -> bytes | None:
-    """Load bytes for a stored live-question image used under board ink."""
-    text = str(image_url or "").strip()
-    if not text or text.startswith("data:"):
+def _read_path_bytes(path: Path) -> bytes | None:
+    """Read one image file from disk when it exists."""
+    if not path.is_file():
         return None
-    parsed = urlparse(text)
-    path = parsed.path if parsed.scheme or parsed.netloc else text
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _load_live_question_image_bytes(
+    school: Any, class_id: int, path: str
+) -> bytes | None:
+    """Load bytes from ``/live-question-images/{folder}/{file}``."""
     marker = "/live-question-images/"
     if marker not in path:
         return None
@@ -153,15 +223,79 @@ def _load_snapshot_background(
     root = Path(getattr(school, "data_dir", "") or "")
     if not root:
         return None
-    candidate = root / "live-question-images" / folder_id / filename
-    if not candidate.is_file():
-        candidate = root / "live-question-images" / str(int(class_id)) / filename
-    if not candidate.is_file():
+    for candidate in (
+        root / "live-question-images" / folder_id / filename,
+        root / "live-question-images" / str(int(class_id)) / filename,
+    ):
+        data = _read_path_bytes(candidate)
+        if data is not None:
+            return data
+    return None
+
+
+def _load_module_file_background_bytes(
+    school: Any, class_id: int, path: str
+) -> bytes | None:
+    """Load one pack module-file image the same way the module-file route does."""
+    match = _MODULE_FILE_PATH_RE.search(path)
+    if match is None:
+        return None
+    cid = int(match.group(1))
+    if cid != int(class_id):
+        cid = int(class_id)
+    rel = unquote(match.group(2).strip("/"))
+    try:
+        from components import library_file_path
+    except ImportError:
+        from lms.components import library_file_path
+    try:
+        from question_math import module_file_lookup_relpaths
+    except ImportError:
+        from lms.question_math import module_file_lookup_relpaths
+    try:
+        cls = school.enrich_class(school.game.get_class(cid))
+    except (KeyError, AttributeError):
         return None
     try:
-        return candidate.read_bytes()
-    except OSError:
+        from app import _ready_library
+    except ImportError:
+        from lms.app import _ready_library
+    library_id, _error = _ready_library(school, cls)
+    if not library_id:
         return None
+    data_dir = Path(getattr(school, "data_dir", "") or "")
+    for candidate in module_file_lookup_relpaths(rel):
+        target = library_file_path(school, data_dir, int(library_id), candidate)
+        if target is not None:
+            data = _read_path_bytes(target)
+            if data is not None:
+                return data
+    return None
+
+
+def _load_snapshot_background(
+    school: Any, class_id: int, image_url: str
+) -> bytes | None:
+    """Load image bytes for ``question_board_image_url`` references under board ink."""
+    text = str(image_url or "").strip()
+    if not text or text.startswith("data:"):
+        return None
+    parsed = urlparse(text)
+    path = parsed.path if parsed.scheme or parsed.netloc else text
+    data = _load_live_question_image_bytes(school, int(class_id), path)
+    if data is not None:
+        return data
+    try:
+        from curriculum_bank_images import _static_file, file_for_curriculum_image_url
+    except ImportError:
+        from lms.curriculum_bank_images import _static_file, file_for_curriculum_image_url
+    static = _static_file(path if path.startswith("/static/") else text)
+    if static is not None:
+        return _read_path_bytes(static[0])
+    curriculum = file_for_curriculum_image_url(path)
+    if curriculum is not None:
+        return _read_path_bytes(curriculum)
+    return _load_module_file_background_bytes(school, int(class_id), path)
 
 
 def render_board_png(
