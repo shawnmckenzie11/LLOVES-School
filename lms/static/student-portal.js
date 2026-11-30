@@ -7020,11 +7020,40 @@ function applyResultsViewToTally(results, reveal, answer) {
 }
 
 /**
- * Apply one class-wide Show answer, order, or Minimize postcard in place.
+ * Move one lifecycle row from active to closed without dropping the card.
+ *
+ * @param {any} payload
+ * @param {string} itemId
+ */
+function promoteStudentItemToClosed(payload, itemId) {
+  if (!payload || !itemId) return;
+  let subject = null;
+  const active = Array.isArray(payload.active_questions)
+    ? payload.active_questions
+    : [];
+  payload.active_questions = active.filter((row) => {
+    if (String(row?.id || "") !== itemId) return true;
+    subject = row;
+    return false;
+  });
+  if (!subject) return;
+  subject.status = "closed";
+  subject.can_submit = false;
+  if (!Array.isArray(payload.closed_results)) payload.closed_results = [];
+  if (
+    !payload.closed_results.some((row) => String(row?.id || "") === itemId)
+  ) {
+    payload.closed_results.push(subject);
+  }
+}
+
+/**
+ * Apply one class-wide Show answer, order, Minimize, or Close postcard in place.
  *
  * The event is the order mode and the reveal flag. The answer is used
  * only when this postcard includes it. ``minimized`` is applied only when
- * this postcard includes it. No ``/state`` refetch and no saved response.
+ * this postcard includes it. ``closed`` locks the card on the same
+ * surface without a ``/state`` refetch.
  * @param {any} event
  */
 function applyResultsView(event) {
@@ -7036,6 +7065,8 @@ function applyResultsView(event) {
   const answer = reveal ? String(event.answer || "") : "";
   const hasMinimized = Object.prototype.hasOwnProperty.call(event, "minimized");
   const minimized = Number(event.minimized) === 1 || event.minimized === true;
+  const isClosed =
+    Number(event.closed) === 1 || event.closed === true;
   if (hasMinimized) studentReopenedMinimized.delete(itemId);
   for (const key of ["active_questions", "closed_results", "live_items"]) {
     const rows = lastStudentPayload[key];
@@ -7045,10 +7076,16 @@ function applyResultsView(event) {
       item.show_answer = reveal;
       item.results_order = order;
       if (hasMinimized) item.students_minimized = minimized;
+      if (isClosed) {
+        item.status = "closed";
+        item.can_submit = false;
+      }
       applyResultsViewToTally(item.results, reveal, answer);
     }
   }
+  if (isClosed) promoteStudentItemToClosed(lastStudentPayload, itemId);
   paintLifecycleQuestionStack(lastStudentPayload);
+  liveTiming.noteResultsView(event);
 }
 
 function applySurfaceShow(event) {
@@ -7298,6 +7335,27 @@ document.addEventListener("lloves-live-link", (event) => {
   setStudentReconnectBanner(!ok);
 });
 
+let liveTimingPortalProbeSent = false;
+
+/**
+ * Once per tab, tell live timing whether Sentry can emit client spans.
+ */
+function maybeNoteLivePortalProbe() {
+  if (liveTimingPortalProbeSent) return;
+  liveTimingPortalProbeSent = true;
+  const dsn = document.querySelector('meta[name="lloves-sentry-dsn"]')?.getAttribute?.("content")?.trim();
+  const rateRaw = document
+    .querySelector('meta[name="lloves-sentry-live-rate"]')
+    ?.getAttribute?.("content")
+    ?.trim();
+  const rate = rateRaw === "" || rateRaw == null ? NaN : Number(rateRaw);
+  liveTiming.notePortalProbe({
+    hasSdk: typeof globalThis.Sentry?.startInactiveSpan === "function",
+    hasDsn: Boolean(dsn),
+    liveRate: rate,
+  });
+}
+
 /**
  * Fetch and paint /api/student/state.
  * One poll is in flight. A fallback tick that overlaps it coalesces.
@@ -7461,6 +7519,7 @@ async function tick() {
     }
     // MCK-522: a full snapshot is painted; finish any publish waiting on it.
     liveTiming.noteSnapshot(data);
+    maybeNoteLivePortalProbe();
     setStudentReconnectBanner(false);
   } catch (_err) {
     if (statePainting) window.llovesSentryReport?.(_err, "student-state-paint");

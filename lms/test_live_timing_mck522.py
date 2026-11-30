@@ -27,7 +27,16 @@ from sentry_sdk.transport import Transport  # noqa: E402
 import sentry_wire  # noqa: E402
 from app import create_app  # noqa: E402
 from test_live_deck_helpers import add_waiting_room_minds_on  # noqa: E402
-from live_news_wire import _public_card, prompt_event  # noqa: E402
+from live_news_wire import (  # noqa: E402
+    LiveNewsLog,
+    _clean_event,
+    _public_card,
+    log_for,
+    news_db_path,
+    prompt_event,
+    close_item_postcards,
+    results_view_event,
+)
 from minds_on import MINDS_ON_CHOICES  # noqa: E402
 from sentry_wire import (  # noqa: E402
     LIVE_TRACE_RATE_ENV,
@@ -354,6 +363,125 @@ class LiveTimingServerTests(unittest.TestCase):
         self.assertNotIn("published_ms", _public_card({**card, "published_ms": 10**15}))
         self.assertEqual(prompt_event(1, 2, None)["type"], "prompt")
 
+    def test_closed_ms_and_minimize_event_ms(self) -> None:
+        """MCK-571: student state and minimize postcards carry epoch stamps."""
+        item_id, _prompt_id = self._publish_minds_on()
+        state = self.student.get("/api/student/state").get_json()
+        row = next(r for r in state["active_questions"] if int(r["id"]) == item_id)
+        self.assertIsInstance(row.get("published_ms"), int)
+        self.assertIsInstance(row.get("settings_ms"), int)
+        self.school.close_live_session_item(self.session_id, item_id)
+        state = self.student.get("/api/student/state").get_json()
+        closed = next(
+            (r for r in state.get("closed_results") or [] if int(r["id"]) == item_id),
+            None,
+        )
+        self.assertIsNotNone(closed)
+        self.assertIsInstance(closed.get("closed_ms"), int)
+        self.assertGreaterEqual(closed["closed_ms"], row["published_ms"])
+        self.assertGreater(closed["closed_ms"], 0)
+        ev = results_view_event({"id": item_id}, minimized=True, event_ms=1795000000999)
+        self.assertEqual(ev["event_ms"], 1795000000999)
+
+    def test_results_view_event_ms_survives_wire(self) -> None:
+        """MCK-571: event_ms and closed survive _clean_event and the news tape."""
+        stamp = 1_795_000_000_500
+        raw = results_view_event(
+            {"id": 42},
+            minimized=True,
+            closed=True,
+            event_ms=stamp,
+        )
+        cleaned = _clean_event(raw)
+        self.assertIsNotNone(cleaned)
+        self.assertEqual(cleaned.get("event_ms"), stamp)
+        self.assertEqual(cleaned.get("closed"), 1)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log = LiveNewsLog(news_db_path(tmp.name))
+        self.addCleanup(log.close)
+        stored_rows = log.append(9, [cleaned])
+        self.assertEqual(len(stored_rows), 1)
+        stored = stored_rows[0]
+        self.assertEqual(stored.get("event_ms"), stamp)
+        self.assertEqual(stored.get("minimized"), 1)
+        self.assertEqual(stored.get("closed"), 1)
+
+
+    def test_close_item_postcard_carries_event_ms(self) -> None:
+        """MCK-571: close_item_postcards stamps event_ms for push close timing."""
+        item = {"id": 7, "kind": "mc"}
+
+        class _School:
+            def results_view_answer(self, _body: object) -> str:
+                return "a"
+
+        with mock.patch("live_news_wire.epoch_ms", return_value=1_795_000_000_123):
+            cards = close_item_postcards(_School(), item)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0].get("closed"), 1)
+        self.assertEqual(cards[0].get("event_ms"), 1_795_000_000_123)
+        cleaned = _clean_event(cards[0])
+        self.assertIsNotNone(cleaned)
+        self.assertEqual(cleaned.get("event_ms"), 1_795_000_000_123)
+
+    def test_minimize_postcard_carries_event_ms(self) -> None:
+        """MCK-571: settings minimize writes event_ms students can time on push."""
+        item_id, _prompt_id = self._publish_minds_on()
+        cursor = log_for(self.school.data_dir).since(self.session_id, 0)
+        tip = int(cursor[-1]["id"]) if cursor else 0
+        res = self.staff.patch(
+            f"/api/live-sessions/{self.session_id}/items/{int(item_id)}/settings",
+            json={"students_minimized": True},
+        )
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True)[:180])
+        fresh = [
+            row
+            for row in log_for(self.school.data_dir).since(self.session_id, tip)
+            if row.get("type") == "results_view"
+        ]
+        self.assertEqual(len(fresh), 1)
+        event = fresh[0]
+        self.assertEqual(event.get("minimized"), 1)
+        stamp = event.get("event_ms")
+        self.assertIsInstance(stamp, int)
+        self.assertGreater(stamp, 1_700_000_000_000)
+        if not NODE:
+            self.skipTest("node is not installed")
+        script = f"""
+import {{ createLiveTiming }} from "./live_timing.js";
+const state = {{ t: {stamp + 50}, frames: [], spans: [] }};
+const timing = createLiveTiming({{
+  now: () => state.t,
+  sentry: () => ({{ startInactiveSpan(o) {{ const s = {{ options: o, end() {{}} }}; state.spans.push(s); return s; }} }}),
+  findImages: () => [],
+  nextFrame: (fn) => state.frames.push(fn),
+  setTimer: () => null,
+  clearTimer: () => {{}},
+  isHidden: () => false,
+}});
+timing.noteClock(state.t - 40, state.t, {stamp + 20});
+timing.noteResultsView({json.dumps(event)});
+state.frames.forEach((fn) => fn());
+const span = state.spans.find((s) => s.options.name === "live.client.minimize_to_paint");
+if (!span || span.options.attributes.via !== "push") process.exit(1);
+console.log("ok");
+"""
+        path = Path(LMS_DIR / "static" / "_mck571_postcard_probe.mjs")
+        try:
+            path.write_text(script, encoding="utf-8")
+            done = subprocess.run(
+                [NODE, str(path)],
+                cwd=str(LMS_DIR / "static"),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
+            self.assertIn("ok", done.stdout)
+        finally:
+            path.unlink(missing_ok=True)
+
     def test_submit_spans(self) -> None:
         """The individual submit traces facing, write, tally, and emit."""
         _item_id, prompt_id = self._publish_minds_on()
@@ -428,6 +556,18 @@ class LiveTimingBrowserTests(unittest.TestCase):
         """Clock offset, push/state arrival, images, timeout, tally, privacy."""
         done = subprocess.run(
             [NODE, str(LMS_DIR / "static" / "live_timing.test.mjs")],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
+        self.assertIn("ok", done.stdout)
+
+    def test_live_span_attrs_mapper(self) -> None:
+        """MCK-571: Sentry-facing attribute keys stay stable and ingest-shaped."""
+        done = subprocess.run(
+            [NODE, str(LMS_DIR / "static" / "live_span_attrs.test.mjs")],
             check=False,
             capture_output=True,
             text=True,
