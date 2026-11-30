@@ -5938,6 +5938,39 @@ def register_live(app, school, shared):
         return jsonify(reply)
 
     @bp.route(
+        "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/board-snapshots/<snapshot_id>.png"
+    )
+    def serve_board_snapshot(session_id: int, prompt_id: int, snapshot_id: str):
+        """Serve one board snapshot to a signed-in teacher or class student.
+
+        The file is the board's own snapshot, not a copy made for a vote.
+        The digest must belong to this prompt's run and boards; a snapshot
+        from another question, or a digest that is not one of those boards,
+        is 404. Access matches other live class assets. The image itself
+        has no name.
+        """
+        session_row = school.get_live_session(int(session_id))
+        if session_row is None:
+            abort(404)
+        class_id = int(session_row["class_id"])
+        if not _can_access_class_live_asset(class_id):
+            abort(403)
+        try:
+            from board_snapshot import snapshot_belongs_to_prompt, snapshot_path
+        except ImportError:
+            from lms.board_snapshot import snapshot_belongs_to_prompt, snapshot_path
+        if not snapshot_belongs_to_prompt(
+            school, int(session_id), int(prompt_id), snapshot_id
+        ):
+            abort(404)
+        path = snapshot_path(school, class_id, snapshot_id)
+        if path is None or not path.is_file():
+            abort(404)
+        response = send_from_directory(path.parent, path.name, mimetype="image/png")
+        response.headers["Cache-Control"] = "private, max-age=300"
+        return response
+
+    @bp.route(
         "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/boards/<path:board_key>",
         methods=["GET"],
     )

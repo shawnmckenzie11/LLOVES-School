@@ -154,7 +154,9 @@ function copyBoardThumbs(grid) {
     if (!(canvas instanceof HTMLCanvasElement)) return;
     const key = canvas.getAttribute("data-vote-board") || "";
     if (!key) return;
-    const source = document.querySelector(`[data-qboard-key="${CSS.escape(key)}"] canvas, canvas[data-board-key="${CSS.escape(key)}"]`);
+    const source = document.querySelector(
+      `button.wb-live-tile[data-board-key="${CSS.escape(key)}"] canvas, [data-qboard-key="${CSS.escape(key)}"] canvas, canvas[data-board-key="${CSS.escape(key)}"]`
+    );
     if (source instanceof HTMLCanvasElement && source.width && source.height) {
       canvas.width = source.width;
       canvas.height = source.height;
@@ -162,35 +164,6 @@ function copyBoardThumbs(grid) {
       ctx?.drawImage(source, 0, 0);
     }
   });
-}
-
-/**
- * Snapshot a picker board card to a PNG data URL when we can.
- * @param {string} optionId
- * @returns {string}
- */
-function snapshotFor(optionId) {
-  const card = document.querySelector(`[data-vote-option="${CSS.escape(optionId)}"]`);
-  if (!card) return "";
-  const image = card.querySelector("img");
-  if (image instanceof HTMLImageElement && image.src && !image.src.startsWith("blob:")) {
-    // Already a stored URL; send that path if it is same-origin.
-    try {
-      const url = new URL(image.src, window.location.origin);
-      if (url.origin === window.location.origin) return url.pathname;
-    } catch {
-      return "";
-    }
-  }
-  const canvas = card.querySelector("canvas");
-  if (canvas instanceof HTMLCanvasElement) {
-    try {
-      return canvas.toDataURL("image/png");
-    } catch {
-      return "";
-    }
-  }
-  return "";
 }
 
 async function buildVote() {
@@ -202,14 +175,9 @@ async function buildVote() {
   const order = (listing.options || [])
     .map((row) => String(row.id))
     .filter((id) => kept.has(id));
-  const images = {};
-  for (const id of order) {
-    const shot = snapshotFor(id);
-    if (shot) images[id] = shot;
-  }
   const payload = await hooks.api(
     `/api/staff/class/${classId}/live-items/${liveItemId}/make-vote-question`,
-    { method: "POST", body: JSON.stringify({ kept: order, images }) }
+    { method: "POST", body: JSON.stringify({ kept: order }) }
   );
   closeVotePicker();
   hooks.onBuilt(payload);
