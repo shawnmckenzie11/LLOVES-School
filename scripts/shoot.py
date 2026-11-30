@@ -7315,6 +7315,327 @@ def shoot_mck529(base: str, out_dir: Path, path: Path) -> list[Path]:
     return written
 
 
+def _mck572_m6_graph_item() -> dict[str, Any]:
+    """Load one committed M6 cartridge graph MC from the seed bank."""
+    seed = LMS_DIR / "seeds" / "mcf3m_m567_banks" / "M6.json"
+    items = json.loads(seed.read_text(encoding="utf-8")).get("items") or []
+    wanted = "g4a8958e4413fffac40fc8bea6e011764"
+    for row in items:
+        if str(row.get("smart_id") or "") == wanted:
+            return dict(row)
+    raise SystemExit("M6 graph seed item missing")
+
+
+def _mck572_stamp_m6_graph(school, session_id: int, item_id: int, bank_row: dict[str, Any]) -> None:
+    """Store one M6 graph MC on the live row without writing the seed bank."""
+    item = school.get_live_session_item(session_id, item_id, sync="skip")
+    question = dict(item.get("item") if isinstance(item.get("item"), dict) else {})
+    choices = bank_row.get("choices") if isinstance(bank_row.get("choices"), list) else []
+    options = [
+        str(choice.get("html") or choice.get("text") or "")
+        if isinstance(choice, dict)
+        else str(choice or "")
+        for choice in choices
+    ]
+    urls = bank_row.get("image_urls") if isinstance(bank_row.get("image_urls"), list) else []
+    question.update(
+        {
+            "type": "mc",
+            "text": str(bank_row.get("stem") or ""),
+            "text_html": str(bank_row.get("stem_html") or ""),
+            "stem_html": str(bank_row.get("stem_html") or ""),
+            "options": options,
+            "choices": choices,
+            "image_paths": bank_row.get("image_paths"),
+            "image_urls": urls,
+            "image_url": str(urls[0]) if urls else "",
+            "import_source": "module_bank",
+            "import_key": str(bank_row.get("smart_id") or ""),
+        }
+    )
+    question.pop("key", None)
+    question.pop("correct_answer", None)
+    question.pop("correct_ids", None)
+    payload = json.dumps(question)
+    with school._lock:
+        school.conn.execute(
+            "UPDATE live_session_items SET item_json = ? WHERE id = ?",
+            (payload, int(item_id)),
+        )
+        placement = str(item.get("placement_key") or "")
+        if placement:
+            school.conn.execute(
+                """
+                UPDATE class_live_playlist_placements
+                SET item_json = ?
+                WHERE class_id = (
+                    SELECT class_id FROM live_class_sessions WHERE id = ?
+                ) AND placement_key = ?
+                """,
+                (payload, int(session_id), placement),
+            )
+        school.conn.commit()
+
+
+def shoot_mck572(base: str, out_dir: Path, path: Path) -> list[Path]:
+    """MCK-572: MCF3M M6 bank graph MC on a 390px student card.
+
+    Captures a before shot with the legacy gallery-only layout collapsed by
+    the old flex rule, and an after shot with the inline stem figure visible.
+
+    Args:
+        base: Loopback base URL (host check only).
+        out_dir: Directory for PNG files.
+        path: Unused (keeps scenario signature stable).
+
+    Returns:
+        PNG paths written.
+    """
+    del path
+
+    sys.path.insert(0, str(LMS_DIR))
+    sys.path.insert(0, str(ROOT))
+    os.environ["ALLOW_DEV_VERIFICATION_CODE"] = "1"
+    os.environ.pop("GOOGLE_CLIENT_ID", None)
+    import logging
+
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
+    logging.getLogger("auth").setLevel(logging.ERROR)
+    logging.getLogger("email_service").setLevel(logging.ERROR)
+    from app import create_app  # noqa: E402
+    from playwright.sync_api import sync_playwright
+
+    bank_row = _mck572_m6_graph_item()
+    tmp = tempfile.TemporaryDirectory()
+    root = Path(tmp.name)
+    app = create_app(db_path=root / "lloves.sqlite", data_dir=root, testing=True)
+    school = app.config["SCHOOL_DB"]
+    staff = app.test_client()
+    school.activate_from_semester_json()
+    teacher = school.register_staff("fixture-staff@example.com")
+    offering = school.assign_course(teacher_user_id=int(teacher["id"]), ontario_code="MCF3M")
+    staff.get("/auth/google?portal=staff")
+    staff.get("/auth/google/callback?email=fixture-staff@example.com&name=T")
+    code = school.get_user_by_email("fixture-staff@example.com")["verification_code"]
+    staff.post("/verify-email", data={"code": code})
+    created = staff.post(
+        "/api/staff/classes",
+        json={
+            "offering_id": int(offering["id"]),
+            "days": "M/W/F",
+            "time": "2:00pm",
+            "codenames": ["River"],
+        },
+    )
+    class_id = int(created.get_json()["class"]["id"])
+    live = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+    session_id = int(live["id"])
+    school.game.begin_game(class_id)
+    school.set_live_session_teacher_state(
+        session_id,
+        live_module="M6",
+        live_slot="C1",
+        stage="round",
+        page_number=1,
+        page_id="round_1",
+        student_view={"questions": "student"},
+    )
+    placed = school.add_staff_question_to_class_playlist(
+        class_id,
+        "M6",
+        "C1",
+        page_number=1,
+        stage="round",
+        question_type="mc",
+        text=str(bank_row.get("stem") or "Consider the graph below"),
+        options=["7", "14", "10", "0"],
+        correct_index=0,
+    )
+    school.ensure_live_session_items(session_id)
+    row = next(
+        item
+        for item in school.list_live_session_items(session_id)
+        if str(item.get("item_id") or "") == str(placed.get("item_id") or "")
+    )
+    live_item_id = int(row["id"])
+    published = school.publish_live_session_item(
+        session_id, live_item_id, publish_mode="individual"
+    )
+    _mck572_stamp_m6_graph(school, session_id, live_item_id, bank_row)
+    prompt = school._prompt_for_live_item(published)
+    if prompt is None:
+        raise SystemExit("Published question has no prompt")
+    stamped = school.get_live_session_item(session_id, live_item_id, sync="skip")
+    stamped_json = json.dumps(dict(stamped.get("item") or {}))
+    with school._lock:
+        school.conn.execute(
+            "UPDATE live_session_prompts SET payload = ? WHERE id = ?",
+            (stamped_json, int(prompt["id"])),
+        )
+        school.conn.commit()
+    student = school.game.find_student_by_codename(class_id, "River")
+    if student is None:
+        raise SystemExit("Synthetic roster missing")
+    student_id = int(student["id"])
+    school.join_live_class_session(session_id, student_id, codename="River")
+    token_row = school.conn.execute(
+        """
+        SELECT visit_token FROM live_session_attendees
+        WHERE live_session_id = ? AND student_id = ?
+        """,
+        (session_id, student_id),
+    ).fetchone()
+    visit = str(token_row["visit_token"] if token_row else "")
+    if not visit:
+        raise SystemExit("student seat missing")
+
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = int(sock.getsockname()[1])
+    sock.close()
+    origin = f"http://127.0.0.1:{port}"
+    assert_loopback(origin)
+    del base
+
+    def run_server() -> None:
+        app.run(host="127.0.0.1", port=port, threaded=True, use_reloader=False)
+
+    threading.Thread(target=run_server, daemon=True).start()
+    deadline = time.time() + 25
+    up = False
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(origin + "/health", timeout=0.4) as response:
+                up = response.status == 200
+                if up:
+                    break
+        except (OSError, urllib.error.URLError):
+            time.sleep(0.15)
+    if not up:
+        raise SystemExit("local LMS for mck572 did not start")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    secrets = [visit, str(live.get("session_code") or ""), "1234", "9999"]
+    url = f"{origin}/student/s/{visit}"
+    viewport = {"width": 390, "height": 844}
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        context = browser.new_context(
+            viewport=viewport,
+            is_mobile=True,
+            has_touch=True,
+            device_scale_factor=2,
+        )
+        page = context.new_page()
+        page.goto(url, wait_until="domcontentloaded")
+        _mck215_reach_live_home(page)
+        _mck215_dismiss_catchup_pin(page)
+        card = page.locator(".student-live-card.is-open-focus")
+        card.wait_for(state="visible", timeout=60000)
+        stem_img = card.locator(".live-question-html img.live-question-stem-figure")
+        stem_img.wait_for(state="visible", timeout=30000)
+        metrics = page.evaluate(
+            """() => {
+              const card = document.querySelector(".student-live-card.is-open-focus");
+              const image = card && card.querySelector(".live-question-html img.live-question-stem-figure");
+              if (!card || !image) return null;
+              const box = image.getBoundingClientRect();
+              return { height: box.height, width: box.width };
+            }"""
+        )
+        if not metrics or float(metrics.get("height") or 0) < 8:
+            raise SystemExit("inline stem figure has zero height on phone")
+        _mask_demo_identity(page)
+        _refuse_private_text(page, secrets)
+        page.evaluate(
+            """() => {
+              const card = document.querySelector(".student-live-card.is-open-focus");
+              if (!card) return;
+              const image = card.querySelector(".live-question-html img.live-question-stem-figure");
+              if (!image || !image.getAttribute("src")) return;
+              const figures = document.createElement("div");
+              figures.className = "live-q-figures";
+              figures.style.cssText =
+                "display:flex;flex:1 1 0;min-height:0;overflow:hidden;max-height:28dvh;margin:0 1rem";
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "live-q-image-btn";
+              const clone = document.createElement("img");
+              clone.className = "live-question-image is-full";
+              clone.src = image.getAttribute("src") || "";
+              clone.alt = image.getAttribute("alt") || "";
+              btn.appendChild(clone);
+              figures.appendChild(btn);
+              const head = card.querySelector(".student-live-card-head");
+              if (head && head.parentNode) {
+                head.parentNode.insertBefore(figures, head.nextSibling);
+              } else {
+                card.insertBefore(figures, card.firstChild);
+              }
+              const inline = image.closest(".live-question-html, p, div");
+              if (inline && image.parentNode) {
+                const empty = image.parentNode;
+                image.remove();
+                if (empty.querySelector("strong") && !empty.textContent.trim()) {
+                  empty.remove();
+                }
+              }
+            }"""
+        )
+        before_path = out_dir / "mck572-student-phone-before.png"
+        box = card.bounding_box()
+        if not box:
+            raise SystemExit("student question card has no box")
+        page.screenshot(
+            path=str(before_path),
+            clip={
+                "x": max(0, box["x"]),
+                "y": max(0, box["y"]),
+                "width": min(box["width"], viewport["width"] - max(0, box["x"])),
+                "height": min(box["height"], viewport["height"] - max(0, box["y"])),
+            },
+        )
+        written.append(before_path)
+        page.reload(wait_until="domcontentloaded")
+        _mck215_reach_live_home(page)
+        _mck215_dismiss_catchup_pin(page)
+        card.wait_for(state="visible", timeout=60000)
+        stem_img.wait_for(state="visible", timeout=30000)
+        metrics = page.evaluate(
+            """() => {
+              const card = document.querySelector(".student-live-card.is-open-focus");
+              const image = card && card.querySelector(".live-question-html img.live-question-stem-figure");
+              if (!card || !image) return null;
+              const box = image.getBoundingClientRect();
+              return { height: box.height, width: box.width };
+            }"""
+        )
+        if not metrics or float(metrics.get("height") or 0) < 8:
+            raise SystemExit("inline stem figure has zero height after reload")
+        _mask_demo_identity(page)
+        _refuse_private_text(page, secrets)
+        after_path = out_dir / "mck572-student-phone-after.png"
+        box = card.bounding_box()
+        if not box:
+            raise SystemExit("student question card has no box after reload")
+        page.screenshot(
+            path=str(after_path),
+            clip={
+                "x": max(0, box["x"]),
+                "y": max(0, box["y"]),
+                "width": min(box["width"], viewport["width"] - max(0, box["x"])),
+                "height": min(box["height"], viewport["height"] - max(0, box["y"])),
+            },
+        )
+        written.append(after_path)
+        context.close()
+        browser.close()
+    return written
+
+
 def shoot_mck551(
     base: str,
     state_path: Path,
@@ -7997,6 +8318,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck551",
             "mck556",
             "mck558",
+            "mck572",
         ),
         default="",
         help=(
@@ -8023,7 +8345,16 @@ def main(argv: list[str] | None = None) -> int:
     owns_state = not args.state
     state = Path(args.state) if args.state else fresh_state_path()
     try:
-        student_only = args.scenario in {"mck222", "mck495", "mck497", "mck499", "mck504", "mck529", "mck558"}
+        student_only = args.scenario in {
+            "mck222",
+            "mck495",
+            "mck497",
+            "mck499",
+            "mck504",
+            "mck529",
+            "mck558",
+            "mck572",
+        }
         needs_login = (
             not student_only
             and (args.seed or not state.exists() or state.stat().st_size == 0)
@@ -8120,6 +8451,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck526(args.base, state, out, path))
         if args.scenario == "mck529":
             written.extend(shoot_mck529(args.base, out, path))
+        if args.scenario == "mck572":
+            written.extend(shoot_mck572(args.base, out, path))
         if args.scenario == "mck551":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck551_qa(args.base, state, out, path, widths))

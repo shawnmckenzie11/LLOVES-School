@@ -87,6 +87,9 @@ def _m5_item() -> dict:
     }
 
 
+
+
+
 class Mcf3mBankImageTests(unittest.TestCase):
     """Figure paths for modules 5–7 are served; other modules stay plain."""
 
