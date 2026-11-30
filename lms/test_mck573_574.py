@@ -116,7 +116,7 @@ class BoardStudentImageTests(unittest.TestCase):
         self.assertFalse(board_image_url_allowed(wrong_class, 7, "rk", "solo:1"))
 
     def test_safe_board_image_url_rejects_loose_paths(self) -> None:
-        """Front-end keeps only board-images, /static, and https links."""
+        """Front-end keeps only confined board-images paths."""
         script = LMS_DIR / "static" / "board_student_image_url.test.mjs"
         proc = subprocess.run(
             ["node", str(script)],
@@ -342,8 +342,25 @@ class BoardImageHttpE2ETests(QuestionBoardTests):
 
 
 if __name__ == "__main__":
+from test_mck573_storage_blockers import (  # noqa: E402
+    AllowlistTests,
+    GenericOpsAllowlistTests,
+    PixelCapTests,
+    ReopenImageRetentionTests,
+    RetentionTests,
+    SnapshotCrossBoardTests,
+    StaffBoardImageGetTests,
+)
+
     suite = unittest.TestSuite()
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(BoardStudentImageTests))
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(EditAfterSubmitTests))
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(BoardImageHttpE2ETests))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(AllowlistTests))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(GenericOpsAllowlistTests))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(PixelCapTests))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(SnapshotCrossBoardTests))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(RetentionTests))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(StaffBoardImageGetTests))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(ReopenImageRetentionTests))
     unittest.TextTestRunner().run(suite)

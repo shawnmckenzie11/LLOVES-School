@@ -2194,44 +2194,20 @@ def append_question_board_ops(
             school, int(session_id), int(student_id), item
         )
     run_key = question_run_key(base, int(prompt_id))
-    cleaned = []
+    scrubbed: list[dict[str, Any]] = []
     for op in ops:
         if not isinstance(op, dict):
             continue
         item_op = scrub_op(op)
         item_op.pop("layer", None)
-        kind = str(item_op.get("type") or item_op.get("op") or "").strip()
-        if kind == "board_image_set":
-            try:
-                from board_student_images import (
-                    board_image_url_allowed,
-                    normalize_board_image_rect,
-                )
-            except ImportError:
-                from lms.board_student_images import (
-                    board_image_url_allowed,
-                    normalize_board_image_rect,
-                )
-            url = str(item_op.get("url") or "").strip()
-            rect = normalize_board_image_rect(item_op)
-            if not url or rect is None:
-                continue
-            if not board_image_url_allowed(
-                url, int(_session["class_id"]), run_key, board_key
-            ):
-                continue
-            item_op = {
-                "type": "board_image_set",
-                "id": str(item_op.get("id") or "board-image")[:80],
-                "url": url,
-                **rect,
-            }
-        elif kind == "board_image_remove":
-            item_op = {
-                "type": "board_image_remove",
-                "id": str(item_op.get("id") or "board-image")[:80],
-            }
-        cleaned.append(item_op)
+        scrubbed.append(item_op)
+    try:
+        from board_student_images import sanitize_board_image_ops
+    except ImportError:
+        from lms.board_student_images import sanitize_board_image_ops
+    cleaned = sanitize_board_image_ops(
+        scrubbed, int(_session["class_id"]), str(run_key), str(board_key)
+    )
     who = "teacher" if owner == "teacher" else str(int(student_id))
     saved = school.append_live_board_ops(
         int(session_id),
@@ -2823,6 +2799,24 @@ def purge_run_copies(school: Any, session_id: int, *, keep_submitted: bool) -> N
         sql += " AND submitted_at IS NULL AND TRIM(COALESCE(feedback_text, '')) = ''"
     with school._lock:
         school.conn.execute(sql, values)
+    if not keep_submitted:
+        try:
+            from board_student_images import purge_board_images_for_run
+        except ImportError:
+            from lms.board_student_images import purge_board_images_for_run
+        purge_board_images_for_run(
+            school, int(session["class_id"]), str(base)
+        )
+        with school._lock:
+            prompt_rows = school.conn.execute(
+                "SELECT id FROM live_session_prompts WHERE live_session_id = ?",
+                (int(session_id),),
+            ).fetchall()
+        for prow in prompt_rows or []:
+            qrun = question_run_key(
+                base, int(prow[0] if not hasattr(prow, "keys") else prow["id"])
+            )
+            purge_board_images_for_run(school, int(session["class_id"]), qrun)
 
 
 def count_run_copies(school: Any, class_id: int, base: str) -> int:

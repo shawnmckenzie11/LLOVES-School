@@ -6161,9 +6161,10 @@ def register_live(app, school, shared):
         student_id = None
         teacher_user_id = None
         if user is not None:
-            if user.get("role") == "teacher":
+            role = str(user.get("role") or "")
+            if role in {"teacher", "staff"}:
                 teacher_user_id = int(user["id"])
-            elif user.get("role") == "student":
+            elif role == "student":
                 try:
                     student_id = int(user.get("student_id") or 0) or None
                 except (TypeError, ValueError):

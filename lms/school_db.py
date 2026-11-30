@@ -40961,6 +40961,18 @@ class SchoolDB(LovesDB):
             BoardSessionClosed: The session is ended or the claim is stale.
         """
         run_key = self._require_live_board_open(session_id, claimed_run_key)
+        session = self.get_live_session(int(session_id))
+        if session is not None:
+            try:
+                from board_student_images import sanitize_board_image_ops
+            except ImportError:
+                from lms.board_student_images import sanitize_board_image_ops
+            ops = sanitize_board_image_ops(
+                list(ops),
+                int(session["class_id"]),
+                str(run_key),
+                str(board_key),
+            )
         return self.boards.append_ops(
             run_key,
             board_key,
@@ -54787,6 +54799,11 @@ class SchoolDB(LovesDB):
                 raise
             if self.conn.in_transaction:
                 self.conn.execute("COMMIT")
+        try:
+            from board_student_images import purge_board_images_for_class
+        except ImportError:
+            from lms.board_student_images import purge_board_images_for_class
+        purge_board_images_for_class(self, int(class_id))
         return {"ok": True, "deleted_session_id": sid}
 
     def _tracker_session_shared(

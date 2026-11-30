@@ -31,8 +31,6 @@ export function safeBoardImageUrl(raw) {
   }
   if (url.startsWith("//")) return "";
   if (BOARD_STUDENT_IMAGE_PATH.test(url)) return url;
-  if (url.startsWith("/static/")) return url;
-  if (lower.startsWith("https://")) return url;
   return "";
 }
 

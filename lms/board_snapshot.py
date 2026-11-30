@@ -214,6 +214,23 @@ def _background_layer_image(
     return None
 
 
+def snapshot_id_v2(run_key: str, board_key: str, board_seq: int = 0) -> str:
+    """Digest for render v2 (composited, seq-keyed).
+
+    Args:
+        run_key: Question board run key.
+        board_key: Board key.
+        board_seq: Sequence baked into the file id.
+    """
+    raw = (
+        f"v2\0"
+        f"{str(run_key or '').strip()}\0"
+        f"{str(board_key or '').strip()}\0"
+        f"{int(board_seq)}"
+    ).encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
 def snapshot_id_v1(run_key: str, board_key: str) -> str:
     """Digest used before MCK-568 composited backgrounds (render v1).
 
@@ -244,9 +261,20 @@ def snapshot_id(
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
-def snapshot_digests_for_board(run_key: str, board_key: str) -> tuple[str, str]:
-    """Return current and legacy digests for one board (v2, v1)."""
-    return snapshot_id(run_key, board_key), snapshot_id_v1(run_key, board_key)
+def snapshot_digests_for_board(
+    school: Any, run_key: str, board_key: str
+) -> tuple[str, str, str]:
+    """Return v3 head-seq, v2 seq-0, and v1 legacy digests for one board."""
+    head = 0
+    try:
+        rows = school.boards.load_keys(str(run_key), [str(board_key)])
+        head = max((int(r.get("board_seq") or 0) for r in rows), default=0)
+    except Exception:
+        head = 0
+    v3 = snapshot_id(run_key, board_key, head)
+    v2 = snapshot_id_v2(run_key, board_key, 0)
+    v1 = snapshot_id_v1(run_key, board_key)
+    return v3, v2, v1
 
 
 def snapshot_url(session_id: int, prompt_id: int, digest: str) -> str:
@@ -297,8 +325,8 @@ def snapshot_belongs_to_prompt(
         if not key or key in seen:
             continue
         seen.add(key)
-        v2, v1 = snapshot_digests_for_board(run_key, key)
-        if token == v2 or token == v1:
+        v3, v2, v1 = snapshot_digests_for_board(school, run_key, key)
+        if token in {v3, v2, v1}:
             return True
     return False
 
@@ -339,10 +367,10 @@ def resolve_snapshot_file(
         if not key or key in seen:
             continue
         seen.add(key)
-        v2, v1 = snapshot_digests_for_board(run_key, key)
-        if token not in {v2, v1}:
+        v3, v2, v1 = snapshot_digests_for_board(school, run_key, key)
+        if token not in {v3, v2, v1}:
             continue
-        for alt in {v2, v1, token}:
+        for alt in {v3, v2, v1, token}:
             candidate = snapshot_path(school, int(class_id), alt)
             confined = _confined_snapshot_path(school, int(class_id), candidate)
             if confined is not None:
@@ -749,9 +777,15 @@ def ensure_board_snapshot(
     board_image = view.get("board_image") if isinstance(view.get("board_image"), dict) else None
     student_bytes = None
     if board_image:
-        student_bytes = _load_snapshot_background(
-            school, int(class_id), str(board_image.get("url") or "")
-        )
+        try:
+            from board_student_images import board_image_url_matches_board
+        except ImportError:
+            from lms.board_student_images import board_image_url_matches_board
+        img_url = str(board_image.get("url") or "")
+        if board_image_url_matches_board(img_url, int(class_id), run_key, board_key):
+            student_bytes = _load_snapshot_background(school, int(class_id), img_url)
+        else:
+            board_image = None
     blob = render_board_png(
         list(view.get("strokes") or []),
         list(view.get("texts") or []),

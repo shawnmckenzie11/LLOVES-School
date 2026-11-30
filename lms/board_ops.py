@@ -2241,6 +2241,15 @@ class _BoardStore:
         Raises:
             BoardOpRejected: A remove or append targets someone else's stroke.
         """
+        try:
+            from board_student_images import class_id_for_board_run, sanitize_board_image_ops
+        except ImportError:
+            from lms.board_student_images import class_id_for_board_run, sanitize_board_image_ops
+        class_id = class_id_for_board_run(exec_, str(run_key))
+        if class_id is not None:
+            ops = sanitize_board_image_ops(
+                list(ops), int(class_id), str(run_key), str(board_key)
+            )
         prepared: list[dict[str, Any]] = []
         for raw in ops:
             if not isinstance(raw, dict):

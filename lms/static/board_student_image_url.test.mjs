@@ -22,11 +22,11 @@ for (const bad of [
   if (safeBoardImageUrl(bad) !== "") fail(`unsafe url was kept: ${bad}`);
 }
 
-if (safeBoardImageUrl("/static/bank-graphs/grid.svg") !== "/static/bank-graphs/grid.svg") {
-  fail("static curriculum path was dropped");
-}
-if (safeBoardImageUrl("https://alc.example/img.png") !== "https://alc.example/img.png") {
-  fail("https curriculum link was dropped");
+for (const off of [
+  "/static/bank-graphs/grid.svg",
+  "https://evil.example/api/classes/3/board-images/rk/solo~1/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.jpg",
+]) {
+  if (safeBoardImageUrl(off) !== "") fail(`off-site url was kept: ${off}`);
 }
 
 console.log("ok");
