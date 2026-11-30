@@ -44340,7 +44340,8 @@ class SchoolDB(LovesDB):
                   AND COALESCE(
                     json_type(
                       CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
-                           THEN json_extract(pr.payload, '$.vote_source')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.vote_source')
                            WHEN json_valid(i.item_json)
                            THEN json_extract(i.item_json, '$.vote_source')
                       END
@@ -44349,6 +44350,7 @@ class SchoolDB(LovesDB):
                   ) != 'object'
                   AND COALESCE(
                     CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
                          THEN json_extract(pr.payload, '$.participation_grade')
                          WHEN json_valid(i.item_json)
                          THEN json_extract(i.item_json, '$.participation_grade')
@@ -44392,7 +44394,8 @@ class SchoolDB(LovesDB):
                   AND COALESCE(
                     json_type(
                       CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
-                           THEN json_extract(pr.payload, '$.vote_source')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.vote_source')
                            WHEN json_valid(i.item_json)
                            THEN json_extract(i.item_json, '$.vote_source')
                       END
@@ -44401,6 +44404,7 @@ class SchoolDB(LovesDB):
                   ) != 'object'
                   AND COALESCE(
                     CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                         AND json_valid(pr.payload)
                          THEN json_extract(pr.payload, '$.participation_grade')
                          WHEN json_valid(i.item_json)
                          THEN json_extract(i.item_json, '$.participation_grade')
@@ -44449,7 +44453,8 @@ class SchoolDB(LovesDB):
               AND COALESCE(
                 json_type(
                   CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
-                       THEN json_extract(pr.payload, '$.vote_source')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.vote_source')
                        WHEN json_valid(i.item_json)
                        THEN json_extract(i.item_json, '$.vote_source')
                   END
@@ -44458,7 +44463,8 @@ class SchoolDB(LovesDB):
               ) != 'object'
               AND COALESCE(
                 CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
-                     THEN json_extract(pr.payload, '$.participation_grade')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.participation_grade')
                      WHEN json_valid(i.item_json)
                      THEN json_extract(i.item_json, '$.participation_grade')
                 END,
@@ -44498,7 +44504,8 @@ class SchoolDB(LovesDB):
               AND COALESCE(
                 json_type(
                   CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
-                       THEN json_extract(pr.payload, '$.vote_source')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.vote_source')
                        WHEN json_valid(i.item_json)
                        THEN json_extract(i.item_json, '$.vote_source')
                   END
@@ -44507,7 +44514,8 @@ class SchoolDB(LovesDB):
               ) != 'object'
               AND COALESCE(
                 CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
-                     THEN json_extract(pr.payload, '$.participation_grade')
+                         AND json_valid(pr.payload)
+                         THEN json_extract(pr.payload, '$.participation_grade')
                      WHEN json_valid(i.item_json)
                      THEN json_extract(i.item_json, '$.participation_grade')
                 END,
@@ -51995,6 +52003,14 @@ class SchoolDB(LovesDB):
                 f"""
                 DELETE FROM lesson_slides_latest
                 WHERE class_id = ? AND run_key IN ({key_ph})
+                """,
+                key_params,
+            )
+            self.conn.execute(
+                f"""
+                DELETE FROM participation_answers
+                WHERE class_id = ? AND run_key IN ({key_ph})
+                  AND source IN ('vote_bonus', 'win_bonus')
                 """,
                 key_params,
             )

@@ -15,6 +15,24 @@ from vote_build import _choice_letter, normalize_vote_mc_response, vote_bonus_ad
 class Mck568VoteMcTests(VotePickerFixture):
     """Vote persistence, letter choices, submit-time bonuses, and refresh."""
 
+
+    def _student_post_response(self, student_id: int, prompt_id: int, response: dict):
+        """POST a live response as one roster student through the HTTP API."""
+        with self.school._lock:
+            offering_id = self.school.conn.execute(
+                "SELECT offering_id FROM classes WHERE id = ?",
+                (self.class_id,),
+            ).fetchone()[0]
+        with self.client.session_transaction() as sess:
+            sess["student_offering_id"] = int(offering_id)
+            sess["student_class_id"] = self.class_id
+            sess["student_id"] = int(student_id)
+            sess["student_live_session_id"] = self.session_id
+        return self.client.post(
+            "/api/student/live-prompt/response",
+            json={"prompt_id": int(prompt_id), "response": response},
+        )
+
     def _vote_card(self, payload: dict, vote_live_id: int) -> dict:
         """Find the vote lifecycle row in a student payload."""
         for pool in ("active_questions", "closed_results", "saved_cards"):
@@ -339,6 +357,143 @@ class Mck568VoteMcTests(VotePickerFixture):
             self.assertEqual(img.getpixel((0, 0)), _NEUTRAL_BACKGROUND_RGB, url)
         ok_url = f"/live-question-images/{self.class_id}/ok.png"
         self.assertIsNotNone(_load_snapshot_background(self.school, self.class_id, ok_url))
+
+
+    def test_quit_clears_submit_time_vote_bonus_rows(self) -> None:
+        """Quit saves nothing: submit-time vote bonuses are dropped with the run."""
+        self._use_real_session()
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": "A"}
+        )
+        self.assertEqual(len(self._bonus_rows("vote_bonus")), 1)
+        self.assertAlmostEqual(
+            vote_bonus_adjustment(
+                self.school, self.class_id, "M1", self.ids[0], counted_runs_only=False
+            ),
+            0.25,
+            places=2,
+        )
+        self.school.wipe_live_sessions_for_class(
+            self.class_id, session_ids=[self.session_id], purge_kept=True
+        )
+        self.assertEqual(self._bonus_rows(), [])
+        self.assertEqual(
+            vote_bonus_adjustment(
+                self.school, self.class_id, "M1", self.ids[0], counted_runs_only=False
+            ),
+            0.0,
+        )
+
+    def test_http_409_after_vote_close_lock(self) -> None:
+        """A closed vote MC rejects a second HTTP submit with 409."""
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": "A"}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        late = self._student_post_response(
+            self.ids[1], built["vote_prompt"], {"choice": "B"}
+        )
+        self.assertEqual(late.status_code, 409, late.get_json())
+
+    def test_end_without_close_keeps_submit_vote_bonus_only(self) -> None:
+        """Submit writes 0.25 even when the vote never closes before End Class."""
+        self._use_real_session()
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": "A"}
+        )
+        self.assertEqual(len(self._bonus_rows("vote_bonus")), 1)
+        self.assertEqual(len(self._bonus_rows("win_bonus")), 0)
+        self.assertAlmostEqual(
+            vote_bonus_adjustment(
+                self.school, self.class_id, "M1", self.ids[0], counted_runs_only=False
+            ),
+            0.25,
+            places=2,
+        )
+        self.school.end_live_class_session(self.session_id, record_participation=False)
+        self.assertAlmostEqual(
+            vote_bonus_adjustment(self.school, self.class_id, "M1", self.ids[0], counted_runs_only=False),
+            0.25,
+            places=2,
+        )
+
+    def test_reopen_reclose_swaps_win_bonus_winner(self) -> None:
+        """A reopened vote can crown a new winner without stacking bonuses."""
+        built = self._build_colour_vote(
+            texts=["blue", "red", "green"], keep=["blue", "red", "green"]
+        )
+        letters = {
+            row["text"].casefold(): "ABC"[index] for index, row in enumerate(built["options"])
+        }
+        blue = letters["blue"]
+        red = letters["red"]
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": blue}
+        )
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[1], {"choice": blue}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        winners = {row["student_id"] for row in self._bonus_rows("win_bonus")}
+        self.assertEqual(winners, {self.ids[0]})
+
+        self._reopen_item(built["vote_live_id"])
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": red}
+        )
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[1], {"choice": red}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        winners = {row["student_id"] for row in self._bonus_rows("win_bonus")}
+        self.assertEqual(winners, {self.ids[1]})
+        self.assertEqual(len(self._bonus_rows("vote_bonus")), 2)
+        self.assertEqual(len(self._bonus_rows("win_bonus")), 1)
+
+    def test_late_joiner_and_second_tab_see_answered_state(self) -> None:
+        """Submitters stay answered across reads; peers who have not voted may still submit."""
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": "A"}
+        )
+        first = self.school.student_live_items_payload(self.session_id, self.ids[0])
+        second = self.school.student_live_items_payload(self.session_id, self.ids[0])
+        for payload in (first, second):
+            card = self._vote_card(payload, built["vote_live_id"])
+            self.assertEqual(
+                ((card.get("my_response") or {}).get("response") or {}).get("choice"),
+                "A",
+            )
+            self.assertFalse(card.get("can_submit"))
+        peer = self.school.student_live_items_payload(self.session_id, self.ids[1])
+        peer_card = self._vote_card(peer, built["vote_live_id"])
+        self.assertIsNone((peer_card.get("my_response") or {}).get("response"))
+        self.assertTrue(peer_card.get("can_submit"))
+
+    def test_tied_top_answers_each_get_win_bonus_once(self) -> None:
+        """Every tied top answer author earns one winning bonus row."""
+        built = self._build_colour_vote(
+            texts=["blue", "red", "green"], keep=["blue", "red", "green"]
+        )
+        letters = {
+            row["text"].casefold(): "ABC"[index] for index, row in enumerate(built["options"])
+        }
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[1], {"choice": letters["red"]}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        voting = self._bonus_rows("vote_bonus")
+        winning = self._bonus_rows("win_bonus")
+        self.assertEqual({row["student_id"] for row in voting}, set(self.ids[:2]))
+        self.assertEqual({row["student_id"] for row in winning}, set(self.ids[:2]))
+        self.assertEqual(len(voting), 2)
+        self.assertEqual(len(winning), 2)
 
     def test_parabola_grid_svg_is_safe_and_composites(self) -> None:
         """Real static parabola SVG keeps xmlns and composites under ink."""
