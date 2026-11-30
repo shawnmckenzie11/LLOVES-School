@@ -559,7 +559,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   /**
    * Resize a picked file to JPEG near 1600px on the long side.
    * @param {File} file
-   * @returns {Promise<Blob>}
+   * @returns {Promise<{blob: Blob, width: number, height: number}>}
    */
   async function encodeBoardUpload(file) {
     const bitmap = await createImageBitmap(file);
@@ -576,7 +576,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     const blob = await new Promise((resolve, reject) => {
       scratch.toBlob((b) => (b ? resolve(b) : reject(new Error("encode"))), "image/jpeg", 0.88);
     });
-    return blob;
+    return { blob, width: w, height: h };
   }
 
   const board = bindWhiteboard(canvas, {
@@ -671,9 +671,9 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       if (!ok) return;
     }
     try {
-      const blob = await encodeBoardUpload(file);
+      const encoded = await encodeBoardUpload(file);
       const body = new FormData();
-      body.append("image", blob, "board.jpg");
+      body.append("image", encoded.blob, "board.jpg");
       const upload = await fetch(
         `${urls.read}/image`,
         studentInit({ method: "POST", body })
@@ -683,7 +683,12 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         showLine(root, String(data.error || "Image upload failed."), "error");
         return;
       }
-      const rect = fittedImageRect(canvas.width, canvas.height, canvas.width, canvas.height);
+      const rect = fittedImageRect(
+        canvas.width,
+        canvas.height,
+        encoded.width,
+        encoded.height
+      );
       if (!rect) return;
       const norm = {
         url: safeBoardImageUrl(data.image_url),

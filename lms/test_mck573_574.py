@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,19 @@ def _tiny_jpeg() -> bytes:
 
 class BoardStudentImageTests(unittest.TestCase):
     """Storage validation for student uploads."""
+
+    def test_portrait_image_contain_fit_letterboxes_width(self) -> None:
+        """Portrait uploads use encoded dimensions, not the canvas size (MCK-573)."""
+        script = LMS_DIR / "static" / "board_student_image_fit.test.mjs"
+        proc = subprocess.run(
+            ["node", str(script)],
+            cwd=str(LMS_DIR / "static"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
     def test_phone_toolbar_puts_picture_in_more_slot(self) -> None:
         """Insert image is wired for the phone overflow menu (MCK-573)."""
