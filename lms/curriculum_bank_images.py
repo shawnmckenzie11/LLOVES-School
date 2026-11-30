@@ -35,6 +35,10 @@ _IMG_SRC_RE = re.compile(
     r"""<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""",
     re.IGNORECASE,
 )
+_EMPTY_STRONG_PLACEHOLDER_RE = re.compile(
+    r"<strong\b[^>]*>\s*</strong>",
+    re.IGNORECASE,
+)
 _EMBEDDED_PATH_RE = re.compile(
     r"""(?:nelson_assets|web_resources)/[^\s"'<>]+?\.(?:png|jpe?g|gif|webp|svg)""",
     re.IGNORECASE,
@@ -539,6 +543,167 @@ def _resolve_display_ref(
     return "", ""
 
 
+def _safe_stem_img_tag(url: str, *, alt: str = "") -> str:
+    """Return one escaped ``<img>`` tag for inline stem HTML.
+
+    Only public curriculum or static URLs are accepted. A refused or empty
+  URL yields an empty string.
+
+    Args:
+        url: Resolved display URL from :func:`_resolve_display_ref`.
+        alt: Optional alt text for the figure.
+    """
+    raw_url = str(url or "").strip()
+    if not raw_url:
+        return ""
+    lowered = raw_url.lower()
+    if lowered.startswith(("http://", "https://", "//")):
+        return ""
+    if not (
+        lowered.startswith(_PUBLIC_PREFIX.lower())
+        or lowered.startswith("/static/")
+    ):
+        return ""
+    token = html.escape(raw_url, quote=True)
+    alt_text = html.escape(str(alt or "").strip(), quote=True)
+    return (
+        f'<img class="live-question-stem-figure" src="{token}" '
+        f'alt="{alt_text}" loading="eager" decoding="async">'
+    )
+
+
+def _inject_stem_figure_html(fragment: str, img_html: str) -> str:
+    """Insert stem figure HTML at the empty placeholder or after the stem.
+
+    Args:
+        fragment: Stem HTML before injection.
+        img_html: One or more inline ``<img>`` tags already escaped.
+    """
+    if not img_html:
+        return str(fragment or "")
+    text = str(fragment or "")
+    if _refs_from_html(text):
+        return text
+    match = _EMPTY_STRONG_PLACEHOLDER_RE.search(text)
+    if match:
+        return text[: match.start()] + img_html + text[match.end() :]
+    if text.rstrip().endswith("</div>"):
+        return text.rstrip()[:- len("</div>")] + f"<p>{img_html}</p></div>"
+    return f"{text}<p>{img_html}</p>"
+
+
+def _prune_stem_duplicate_image_fields(
+    view: dict[str, Any],
+    stem_idents: set[str],
+) -> None:
+    """Drop ``image_url`` fields that duplicate figures already in stem HTML.
+
+    Args:
+        view: Display copy from :func:`describe_question_images`.
+        stem_idents: Image identities already shown in the stem.
+    """
+    urls = view.get("image_urls")
+    if isinstance(urls, list):
+        kept = [
+            url
+            for url in urls
+            if _image_identity(str(url or "")) not in stem_idents
+        ]
+        if kept:
+            view["image_urls"] = kept
+            view["image_url"] = kept[0]
+        else:
+            view.pop("image_urls", None)
+            view.pop("image_url", None)
+    elif view.get("image_url") and _image_identity(str(view.get("image_url") or "")) in stem_idents:
+        view.pop("image_url", None)
+    for key in ("image_src", "image_paths"):
+        if not view.get(key):
+            continue
+        refs = _iter_field_refs(view.get(key))
+        if refs and all(_image_identity(ref) in stem_idents for ref in refs):
+            view.pop(key, None)
+
+
+def _embed_orphan_stem_figures(
+    view: dict[str, Any],
+    course_code: str,
+    *,
+    cache_root: Path | None,
+    missing: list[dict[str, str]],
+    question_id: str,
+    stem_idents: set[str],
+    choice_idents: set[str],
+) -> set[str]:
+    """Inject resolved stem figures into stem HTML and return updated idents.
+
+    Args:
+        view: Display copy being built.
+        course_code: Ontario course code or a section label.
+        cache_root: Optional curriculum root.
+        missing: Missing-image rows for refs that cannot be shown.
+        question_id: Stable question id for missing rows.
+        stem_idents: Identities already present in stem HTML.
+        choice_idents: Identities used only on choices when stem is empty.
+
+    Returns:
+        Stem image identities after any injection.
+    """
+    figures: list[tuple[str, str]] = []
+    seen_figure: set[str] = set()
+    single_alt = str(view.get("image_alt") or view.get("alt") or "").strip()
+
+    def append_figure(ref: str) -> None:
+        """Resolve one stem ref and queue it for inline HTML when eligible."""
+        ident = _image_identity(ref)
+        if ident in stem_idents or ident in seen_figure:
+            return
+        if ident in choice_idents and ident not in stem_idents:
+            return
+        url, reason = _resolve_display_ref(course_code, ref, cache_root=cache_root)
+        if reason:
+            missing.append(
+                {
+                    "question_id": question_id,
+                    "ref": ref,
+                    "place": "stem",
+                    "reason": reason,
+                }
+            )
+            return
+        shown = url or (
+            ref if str(ref or "").strip().lower().startswith(("/")) else ""
+        )
+        if not shown:
+            return
+        shown_ident = _image_identity(shown)
+        if shown_ident in stem_idents or shown_ident in seen_figure:
+            return
+        seen_figure.add(shown_ident)
+        figures.append((shown, single_alt or f"Question image {len(figures) + 1}"))
+
+    for key in _STEM_URL_KEYS:
+        for ref in _iter_field_refs(view.get(key)):
+            append_figure(ref)
+    if not figures:
+        return stem_idents
+    img_html = "".join(_safe_stem_img_tag(url, alt=alt) for url, alt in figures)
+    if not img_html:
+        return stem_idents
+    updated_idents = set(stem_idents)
+    for key in _STEM_HTML_KEYS:
+        raw = str(view.get(key) or "")
+        if not raw.strip():
+            continue
+        injected = _inject_stem_figure_html(raw, img_html)
+        if injected == raw:
+            continue
+        view[key] = injected
+        for src in _refs_from_html(injected):
+            updated_idents.add(_image_identity(src))
+    return updated_idents
+
+
 def _rewrite_html_images(
     fragment: str,
     course_code: str,
@@ -746,6 +911,15 @@ def describe_question_images(
         )
         for src in _refs_from_html(str(view.get(key) or "")):
             stem_html_idents.add(_image_identity(src))
+    stem_html_idents = _embed_orphan_stem_figures(
+        view,
+        course_code,
+        cache_root=cache_root,
+        missing=missing,
+        question_id=question_id,
+        stem_idents=stem_html_idents,
+        choice_idents=choice_idents,
+    )
     gallery: list[str] = []
     seen_gallery: set[str] = set()
 
@@ -792,6 +966,7 @@ def describe_question_images(
         view.pop("image_src", None)
     if any(option_urls):
         view["options_image_urls"] = option_urls
+    _prune_stem_duplicate_image_fields(view, stem_html_idents)
     return view, _unique_missing(missing)
 
 
