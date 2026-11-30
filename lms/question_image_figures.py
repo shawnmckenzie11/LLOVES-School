@@ -114,13 +114,6 @@ def _resolve_image_path(
     return None
 
 
-def _dimension_cache_key(url: str) -> str:
-    """Stable memo key; live images use the SHA-256 digest only."""
-    live = _SHA256_FILE.match(str(url or "").strip())
-    if live:
-        return f"live:{live.group(2)}"
-    return f"url:{url}"
-
 
 def _probe_image_header(path: Path) -> tuple[int, int] | None:
     """Read only a prefix of ``path`` and return image dimensions when known."""

@@ -459,5 +459,33 @@ class Mck569PrefetchTests(unittest.TestCase):
         )
         self.assertLessEqual(size, 5090, msg=f"per-seat state {size} B exceeds main budget")
 
+
+    def test_live_image_allowlist_cross_worker_stamp(self) -> None:
+        """A publish visible in sqlite invalidates allowlists on other workers."""
+        from live_prefetch import (
+            _ALLOWLIST_CACHE,
+            build_live_student_image_allowlist,
+            reset_live_image_allowlist_cache_for_tests,
+        )
+
+        reset_live_image_allowlist_cache_for_tests()
+        digest = hashlib.sha256(_PNG).hexdigest()
+        name = f"{digest}.png"
+        folder = Path(self.school.data_dir) / "live-question-images" / str(self.class_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(_PNG)
+        url = f"/api/classes/{self.class_id}/live-question-images/{name}"
+        stamp_before = self.school.live_session_image_allowlist_stamp(self.session_id)
+        key_before = (self.session_id, self.class_id, *stamp_before)
+        _ALLOWLIST_CACHE[key_before] = frozenset()
+        build_live_student_image_allowlist(self.school, self.session_id, self.class_id)
+        self._publish_image_on_item(url)
+        reset_live_image_allowlist_cache_for_tests()
+        allowed = build_live_student_image_allowlist(
+            self.school, self.session_id, self.class_id
+        )
+        self.assertIn(name.lower(), allowed)
+        self.assertEqual(self.student.get(url).status_code, 200)
+
 if __name__ == "__main__":
     unittest.main()

@@ -12999,10 +12999,48 @@ class SchoolDB(LovesDB):
         """Monotonic revision for readonly live image allowlists on this worker."""
         return int(self._live_image_allowlist_revision.get(int(session_id), 0))
 
-    def bump_live_image_allowlist_revision(self, session_id: int) -> None:
-        """Invalidate cached live image allowlists after publish lifecycle changes."""
+    def live_session_image_allowlist_stamp(self, session_id: int) -> tuple[int, str, int]:
+        """Cheap DB marker for readonly live image allowlists (multi-worker safe).
+
+        Returns publish count, latest item touch time, and this worker's extra revision.
+        """
         sid = int(session_id)
-        self._live_image_allowlist_revision[sid] = self.live_image_allowlist_revision(sid) + 1
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS published_count,
+                    MAX(COALESCE(updated_at, published_at, closed_at, '')) AS last_touch
+                FROM live_session_items
+                WHERE live_session_id = ?
+                  AND (
+                    published_at IS NOT NULL
+                    OR LOWER(COALESCE(status, '')) IN ('active', 'closed')
+                  )
+                """,
+                (sid,),
+            ).fetchone()
+        count = int(row["published_count"] or 0) if row is not None else 0
+        touch = str(row["last_touch"] or "") if row is not None else ""
+        return count, touch, self.live_image_allowlist_revision(sid)
+
+    def catchup_link_set_stamp(self, class_id: int) -> tuple[int, str]:
+        """Revision for catch-up link rows on one class (count + latest updated_at)."""
+        cid = int(class_id)
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT COUNT(*) AS link_count,
+                       MAX(COALESCE(updated_at, created_at, '')) AS last_touch
+                FROM catchup_links
+                WHERE class_id = ?
+                """,
+                (cid,),
+            ).fetchone()
+        count = int(row["link_count"] or 0) if row is not None else 0
+        touch = str(row["last_touch"] or "") if row is not None else ""
+        return count, touch
+
 
     def close(self) -> None:
         """Close both sqlite connections."""

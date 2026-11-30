@@ -260,12 +260,15 @@ _LIVE_HASH_IN_JSON = re.compile(
 )
 
 # Process-wide allowlist entries keyed by (session, class, revision).
-_ALLOWLIST_CACHE: dict[tuple[int, int, int], frozenset[str]] = {}
+_ALLOWLIST_CACHE: dict[tuple[Any, ...], frozenset[str]] = {}
+
+_CATCHUP_IMAGE_CACHE: dict[tuple[Any, ...], frozenset[str]] = {}
 
 
 def reset_live_image_allowlist_cache_for_tests() -> None:
     """Clear the in-process live image allowlist cache (unit tests only)."""
     _ALLOWLIST_CACHE.clear()
+    _CATCHUP_IMAGE_CACHE.clear()
 
 
 def _live_image_hashes_in_blob(blob: str, class_id: int) -> set[str]:
@@ -396,17 +399,17 @@ def build_live_student_image_allowlist(
     """Published plus prefetch image hashes for one active live session."""
     sid = int(session_id)
     cid = int(class_id)
-    rev = school.live_image_allowlist_revision(sid)
-    key = (sid, cid, rev)
+    stamp = school.live_session_image_allowlist_stamp(sid)
+    key = (sid, cid, *stamp)
     cached = _ALLOWLIST_CACHE.get(key)
     if cached is not None:
         return cached
     allowed = published_live_image_filenames_readonly(school, sid, cid)
     allowed |= prefetch_live_image_filenames_readonly(school, sid, cid)
     frozen = frozenset(allowed)
-    stale = [entry for entry in _ALLOWLIST_CACHE if entry[0] == sid and entry[2] != rev]
+    stale = [k for k in _ALLOWLIST_CACHE if k[0] == sid and k[1] == cid and k[2:] != stamp]
     for entry in stale:
-        _ALLOWLIST_CACHE.pop(entry, None)
+        _ALLOWLIST_CACHE.pop(k, None)
     _ALLOWLIST_CACHE[key] = frozen
     return frozen
 
@@ -427,16 +430,28 @@ def catchup_student_live_image_filenames(
     student_id: int,
 ) -> frozenset[str]:
     """Image hashes on this student's open catch-up links (read-only)."""
+    cid = int(class_id)
+    sid = int(student_id)
+    link_stamp = school.catchup_link_set_stamp(cid)
+    key = (cid, sid, *link_stamp)
+    cached = _CATCHUP_IMAGE_CACHE.get(key)
+    if cached is not None:
+        return cached
     names: set[str] = set()
-    for link in school.list_catchup_links(int(class_id)):
+    for link in school.list_catchup_links(cid):
         token = str(link.get("token") or "").strip()
         if not token:
             continue
-        for question in school.catchup_questions(token, int(student_id)):
+        for question in school.catchup_questions(token, sid):
             content = question.get("content")
             if isinstance(content, dict):
                 names |= filenames_from_student_question_content(content)
-    return frozenset(names)
+    frozen = frozenset(names)
+    stale = [k for k in _CATCHUP_IMAGE_CACHE if k[0] == cid and k[2:] != link_stamp]
+    for entry in stale:
+        _CATCHUP_IMAGE_CACHE.pop(k, None)
+    _CATCHUP_IMAGE_CACHE[key] = frozen
+    return frozen
 
 
 def published_live_image_filenames(
