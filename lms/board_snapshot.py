@@ -503,15 +503,21 @@ def _load_student_board_image_bytes(
         marker = f"/{BOARD_IMAGES_DIR}/"
         if marker not in path:
             return None
-        tail = path.split(marker, 1)[-1].strip("/")
-        parts = [p for p in tail.split("/") if p]
-        if len(parts) != 3 or int(parts[0]) != int(class_id):
+        head, tail = path.split(marker, 1)
+        prefix = head.rstrip("/")
+        class_match = re.search(r"/classes/(\d+)$", prefix)
+        if class_match is None or int(class_match.group(1)) != int(class_id):
             return None
-        parsed = (int(class_id), parts[1], parts[2])
-    cid, run_segment, filename = parsed
+        parts = [p for p in tail.strip("/").split("/") if p]
+        if len(parts) != 3:
+            return None
+        parsed = (int(class_id), parts[0], parts[1], parts[2])
+    cid, run_segment, board_segment, filename = parsed
     if int(cid) != int(class_id):
         return None
-    target = board_image_file(school, int(class_id), str(run_segment), str(filename))
+    target = board_image_file(
+        school, int(class_id), str(run_segment), str(board_segment), str(filename)
+    )
     if target is None or not target.is_file():
         return None
     return _read_path_bytes(target)

@@ -8,6 +8,10 @@ const loaded = new Map();
 /** Longest image reference kept on a board. Matches the server cap. */
 const MAX_BOARD_IMAGE_URL = 500;
 
+/** Confined student upload path served from ``board-images/``. */
+const BOARD_STUDENT_IMAGE_PATH =
+  /^\/api\/classes\/\d+\/board-images\/[A-Za-z0-9._~-]+\/[A-Za-z0-9._~-]+\/[a-f0-9]{64}\.jpg$/i;
+
 /**
  * A background image reference safe to paint under ink.
  *
@@ -26,7 +30,9 @@ export function safeBoardImageUrl(raw) {
     return "";
   }
   if (url.startsWith("//")) return "";
-  if (url.startsWith("/") || lower.startsWith("https://")) return url;
+  if (BOARD_STUDENT_IMAGE_PATH.test(url)) return url;
+  if (url.startsWith("/static/")) return url;
+  if (lower.startsWith("https://")) return url;
   return "";
 }
 

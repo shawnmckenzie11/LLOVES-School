@@ -58,6 +58,8 @@ _OP_TYPES = frozenset(
         "board_wipe",
         "board_unwipe",
         "feedback_release",
+        "board_image_set",
+        "board_image_remove",
     }
 )
 
@@ -2245,6 +2247,29 @@ class _BoardStore:
                 continue
             kind = str(raw.get("type") or "").strip()
             if kind not in _OP_TYPES:
+                continue
+            if kind == "board_image_set":
+                url = str(raw.get("url") or "").strip()
+                if not url:
+                    continue
+                image_id = str(raw.get("id") or "board-image").strip()[:80] or "board-image"
+                image_op = {
+                    "type": "board_image_set",
+                    "id": image_id,
+                    "owner": owner,
+                    "url": url,
+                    "x": raw.get("x"),
+                    "y": raw.get("y"),
+                    "w": raw.get("w"),
+                    "h": raw.get("h"),
+                }
+                prepared.append(image_op)
+                continue
+            if kind == "board_image_remove":
+                image_id = str(raw.get("id") or "board-image").strip()[:80] or "board-image"
+                prepared.append(
+                    {"type": "board_image_remove", "id": image_id, "owner": owner}
+                )
                 continue
             sid = str(raw.get("id") or raw.get("stroke_id") or "").strip()[:80]
             if not sid:

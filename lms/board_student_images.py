@@ -1,6 +1,6 @@
 """Confined student board image uploads (MCK-573).
 
-Files live under ``board-images/{class_id}/{run_key}/``, not
+Files live under ``board-images/{class_id}/{run_key}/{board_key}/``, not
 ``live-question-images``. Each object is keyed by content hash. The
 board stores only the public URL and a normalized contain-fit rect.
 """
@@ -11,6 +11,7 @@ import hashlib
 import io
 import os
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,39 @@ MAX_UPLOAD_BYTES = 1_048_576
 MAX_PIXEL_DIMENSION = 4096
 LONG_SIDE_PX = 1600
 _SAFE_RUN = re.compile(r"[^A-Za-z0-9._~-]+")
+_STORED_IMAGE = re.compile(r"^[a-f0-9]{64}\.jpg$")
+
+
+def _safe_board_segment(board_key: str) -> str:
+    """One path segment for a board key such as ``solo:12`` or ``team:1``.
+
+    Args:
+        board_key: Destination board key.
+
+    Returns:
+        Non-empty slug safe for a directory name.
+    """
+    text = str(board_key or "").strip()
+    if not text:
+        return "_"
+    out = text.replace(":", "~")
+    out = re.sub(r"[^A-Za-z0-9._~-]+", "_", out)
+    return out[:120] or "_"
+
+
+def _board_key_from_segment(segment: str) -> str:
+    """Reverse ``_safe_board_segment`` for one stored upload path.
+
+    Args:
+        segment: URL folder segment for a board key.
+
+    Returns:
+        Canonical board key text.
+    """
+    text = str(segment or "").strip()
+    if "~" in text:
+        return text.replace("~", ":", 1)
+    return text
 
 
 def _safe_run_segment(run_key: str) -> str:
@@ -45,16 +79,50 @@ def _safe_run_segment(run_key: str) -> str:
     return out[:200] or "_"
 
 
-def board_image_root(school: Any, class_id: int, run_key: str) -> Path:
-    """Resolved directory for one class and run.
+def _board_images_anchor(school: Any) -> Path | None:
+    """Resolved ``board-images`` root under the school data directory.
+
+    Args:
+        school: Open school database.
+    """
+    data = Path(getattr(school, "data_dir", "") or "")
+    if not data:
+        return None
+    return (data / BOARD_IMAGES_DIR).resolve()
+
+
+def board_run_root(school: Any, class_id: int, run_key: str) -> Path:
+    """Resolved directory for one class and run, without a board segment.
 
     Args:
         school: Open school database.
         class_id: ``classes.id``.
         run_key: Question or catch-up run key.
+
+    Raises:
+        ValueError: The path would escape ``board-images/``.
     """
-    data = Path(getattr(school, "data_dir", "") or "")
-    return (data / BOARD_IMAGES_DIR / str(int(class_id)) / _safe_run_segment(run_key)).resolve()
+    anchor = _board_images_anchor(school)
+    if anchor is None:
+        raise ValueError("board image storage is not configured")
+    resolved = (anchor / str(int(class_id)) / _safe_run_segment(run_key)).resolve()
+    try:
+        resolved.relative_to(anchor)
+    except ValueError as exc:
+        raise ValueError("invalid board image path") from exc
+    return resolved
+
+
+def board_image_root(school: Any, class_id: int, run_key: str, board_key: str) -> Path:
+    """Resolved directory for one student board within a run.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Question or catch-up run key.
+        board_key: ``solo:`` or ``team:`` key tied to the upload.
+    """
+    return board_run_root(school, int(class_id), run_key) / _safe_board_segment(board_key)
 
 
 def _detect_format(raw: bytes) -> str | None:
@@ -73,6 +141,38 @@ def _detect_format(raw: bytes) -> str | None:
     return None
 
 
+def _png_declared_size(raw: bytes) -> tuple[int, int] | None:
+    """Read width and height from a PNG header without inflating pixels.
+
+    Args:
+        raw: Uploaded bytes.
+
+    Returns:
+        Pair when a PNG IHDR chunk is present, else ``None``.
+    """
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n") or len(raw) < 33:
+        return None
+    offset = 8
+    while offset + 12 <= len(raw):
+        length = struct.unpack(">I", raw[offset : offset + 4])[0]
+        chunk_type = raw[offset + 4 : offset + 8]
+        data_start = offset + 8
+        data_end = data_start + length
+        if data_end + 4 > len(raw):
+            return None
+        if chunk_type == b"IHDR" and length >= 8:
+            width, height = struct.unpack(">II", raw[data_start : data_start + 8])
+            try:
+                from team_draw import _reject_oversized_png
+            except ImportError:
+                from lms.team_draw import _reject_oversized_png
+
+            _reject_oversized_png(int(width), int(height))
+            return int(width), int(height)
+        offset = data_end + 4
+    return None
+
+
 def _reencode_image(raw: bytes) -> tuple[bytes, str]:
     """Decode, strip metadata, cap pixels, and encode as JPEG.
 
@@ -85,12 +185,16 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
     Raises:
         ValueError: Unreadable or over dimension limits.
     """
+    declared = _png_declared_size(raw)
+    Image.MAX_IMAGE_PIXELS = MAX_PIXEL_DIMENSION * MAX_PIXEL_DIMENSION
     try:
         image = Image.open(io.BytesIO(raw))
         image.load()
     except Exception as exc:
         raise ValueError("image could not be read") from exc
     w, h = image.size
+    if declared is not None and (int(w), int(h)) != declared:
+        raise ValueError("image could not be read")
     if w <= 0 or h <= 0:
         raise ValueError("image has no pixels")
     if max(w, h) > MAX_PIXEL_DIMENSION:
@@ -111,10 +215,31 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
     return out, ".jpg"
 
 
+def _delete_stale_board_images(folder: Path, keep_name: str) -> None:
+    """Remove every stored JPEG in a board folder except ``keep_name``.
+
+    Args:
+        folder: Confined board directory.
+        keep_name: Basename to retain.
+    """
+    if not folder.is_dir():
+        return
+    for child in folder.iterdir():
+        if not child.is_file():
+            continue
+        if child.name == keep_name:
+            continue
+        try:
+            child.unlink()
+        except OSError:
+            pass
+
+
 def store_student_board_image(
     school: Any,
     class_id: int,
     run_key: str,
+    board_key: str,
     uploaded: Any,
 ) -> dict[str, str]:
     """Validate, re-encode, and store one student board image atomically.
@@ -123,6 +248,7 @@ def store_student_board_image(
         school: Open school database.
         class_id: ``classes.id``.
         run_key: Run key for retention paths.
+        board_key: Destination board.
         uploaded: Flask file storage or raw bytes.
 
     Returns:
@@ -145,22 +271,24 @@ def store_student_board_image(
     encoded, ext = _reencode_image(raw)
     digest = hashlib.sha256(encoded).hexdigest()
     stored_name = f"{digest}{ext}"
-    folder = board_image_root(school, int(class_id), run_key)
+    folder = board_image_root(school, int(class_id), run_key, board_key)
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / stored_name
     if not target.is_file():
         tmp = folder / f".{stored_name}.tmp"
         tmp.write_bytes(encoded)
         os.replace(tmp, target)
+    _delete_stale_board_images(folder, stored_name)
     url = (
         f"/api/classes/{int(class_id)}/{BOARD_IMAGES_DIR}/"
-        f"{_safe_run_segment(run_key)}/{stored_name}"
+        f"{_safe_run_segment(run_key)}/"
+        f"{_safe_board_segment(board_key)}/{stored_name}"
     )
     return {"filename": stored_name, "image_url": url}
 
 
-def parse_board_image_api_path(path: str) -> tuple[int, str, str] | None:
-    """Parse a board-images API path into class id, run segment, and filename.
+def parse_board_image_api_path(path: str) -> tuple[int, str, str, str] | None:
+    """Parse a board-images API path into class, run, board, and filename.
 
     Args:
         path: URL path (with or without ``/api``).
@@ -171,27 +299,33 @@ def parse_board_image_api_path(path: str) -> tuple[int, str, str] | None:
     text = str(path or "").strip()
     if MARKER not in text:
         return None
-    tail = text.split(MARKER, 1)[-1].strip("/")
-    parts = [p for p in tail.split("/") if p]
-    if len(parts) != 3:
+    head, tail = text.split(MARKER, 1)
+    prefix = head.rstrip("/")
+    class_match = re.search(r"/classes/(\d+)$", prefix)
+    if class_match is None:
         return None
     try:
-        class_id = int(parts[0])
+        class_id = int(class_match.group(1))
     except ValueError:
         return None
-    run_segment, filename = parts[1], parts[2]
-    if ".." in run_segment or ".." in filename:
+    parts = [p for p in tail.strip("/").split("/") if p]
+    if len(parts) != 3:
         return None
+    run_segment, board_segment, filename = parts[0], parts[1], parts[2]
+    for segment in (run_segment, board_segment, filename):
+        if ".." in segment or not segment:
+            return None
     safe = Path(filename).name
-    if safe != filename or not safe:
+    if safe != filename or not _STORED_IMAGE.fullmatch(filename):
         return None
-    return class_id, run_segment, safe
+    return class_id, run_segment, board_segment, safe
 
 
 def board_image_file(
     school: Any,
     class_id: int,
     run_segment: str,
+    board_segment: str,
     filename: str,
 ) -> Path | None:
     """Confined path to one stored board image file.
@@ -200,12 +334,17 @@ def board_image_file(
         school: Open school database.
         class_id: ``classes.id``.
         run_segment: URL path segment for the run (not the raw run key).
+        board_segment: URL path segment for the board key.
         filename: Stored basename.
     """
-    root = Path(getattr(school, "data_dir", "") or "")
-    if not root:
+    anchor = _board_images_anchor(school)
+    if anchor is None:
         return None
-    base = (root / BOARD_IMAGES_DIR / str(int(class_id)) / str(run_segment)).resolve()
+    base = (anchor / str(int(class_id)) / str(run_segment) / str(board_segment)).resolve()
+    try:
+        base.relative_to(anchor)
+    except ValueError:
+        return None
     candidate = base / Path(str(filename)).name
     return _confined_file(candidate, base)
 
@@ -244,13 +383,16 @@ def normalize_board_image_rect(raw: dict[str, Any] | None) -> dict[str, float] |
     }
 
 
-def board_image_url_allowed(url: str, class_id: int, run_key: str) -> bool:
-    """True when a stored board image URL points at this class and run.
+def board_image_url_allowed(
+    url: str, class_id: int, run_key: str, board_key: str
+) -> bool:
+    """True when a stored board image URL points at this class, run, and board.
 
     Args:
         url: Public URL from a ``board_image_set`` op.
         class_id: ``classes.id``.
         run_key: Question run key.
+        board_key: Destination board key.
     """
     text = str(url or "").strip()
     if not text or ".." in text or text.lower().startswith("data:"):
@@ -258,10 +400,12 @@ def board_image_url_allowed(url: str, class_id: int, run_key: str) -> bool:
     parsed = parse_board_image_api_path(text if text.startswith("/") else f"/{text.lstrip('/')}")
     if parsed is None:
         return False
-    cid, run_segment, _name = parsed
+    cid, run_segment, board_segment, _name = parsed
     if int(cid) != int(class_id):
         return False
-    return _safe_run_segment(run_key) == str(run_segment)
+    if _safe_run_segment(run_key) != str(run_segment):
+        return False
+    return _safe_board_segment(board_key) == str(board_segment)
 
 
 def run_keys_for_segment(school: Any, class_id: int, run_segment: str) -> list[str]:
@@ -301,6 +445,7 @@ def can_read_board_image_path(
     class_id: int,
     student_id: int | None,
     run_segment: str,
+    board_segment: str,
     *,
     teacher_user_id: int | None = None,
 ) -> bool:
@@ -311,6 +456,7 @@ def can_read_board_image_path(
         class_id: ``classes.id``.
         student_id: Authenticated roster id or None.
         run_segment: URL folder segment for the run.
+        board_segment: URL folder segment for the board key.
         teacher_user_id: Staff user id when a teacher is logged in.
     """
     if teacher_user_id is not None:
@@ -319,28 +465,16 @@ def can_read_board_image_path(
                 return True
         except (AttributeError, TypeError, ValueError):
             pass
+    board_key = _board_key_from_segment(board_segment)
     for run_key in run_keys_for_segment(school, int(class_id), run_segment):
-        with getattr(school, "_lock", None) or _NullLock():
-            try:
-                rows = school.conn.execute(
-                    """
-                    SELECT board_key FROM board_answer_copies
-                    WHERE class_id = ? AND run_key = ?
-                    """,
-                    (int(class_id), str(run_key)),
-                ).fetchall()
-            except Exception:
-                rows = []
-        for row in rows or []:
-            board_key = str(row[0] if not hasattr(row, "keys") else row["board_key"])
-            if can_read_board_image(
-                school,
-                int(class_id),
-                student_id,
-                run_key=str(run_key),
-                board_key=board_key,
-            ):
-                return True
+        if can_read_board_image(
+            school,
+            int(class_id),
+            student_id,
+            run_key=str(run_key),
+            board_key=board_key,
+        ):
+            return True
     return False
 
 
@@ -467,6 +601,35 @@ class _NullLock:
         return None
 
 
+def purge_board_images_for_board(
+    school: Any, class_id: int, run_key: str, board_key: str
+) -> None:
+    """Delete every stored image for one board.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Question or catch-up run key.
+        board_key: Destination board.
+    """
+    try:
+        folder = board_image_root(school, int(class_id), run_key, board_key)
+    except ValueError:
+        return
+    if not folder.is_dir():
+        return
+    for child in folder.iterdir():
+        if child.is_file():
+            try:
+                child.unlink()
+            except OSError:
+                pass
+    try:
+        folder.rmdir()
+    except OSError:
+        pass
+
+
 def purge_board_images_for_run(school: Any, class_id: int, run_key: str) -> None:
     """Delete every file under one run's board-images folder.
 
@@ -475,13 +638,27 @@ def purge_board_images_for_run(school: Any, class_id: int, run_key: str) -> None
         class_id: ``classes.id``.
         run_key: Question or catch-up run key.
     """
-    folder = board_image_root(school, int(class_id), run_key)
+    try:
+        folder = board_run_root(school, int(class_id), run_key)
+    except ValueError:
+        return
     if not folder.is_dir():
         return
-    for child in folder.iterdir():
-        if child.is_file():
+    for board_dir in sorted(folder.iterdir(), reverse=True):
+        if board_dir.is_dir():
+            for child in board_dir.iterdir():
+                if child.is_file():
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
             try:
-                child.unlink()
+                board_dir.rmdir()
+            except OSError:
+                pass
+        elif board_dir.is_file():
+            try:
+                board_dir.unlink()
             except OSError:
                 pass
     try:

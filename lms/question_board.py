@@ -2217,7 +2217,7 @@ def append_question_board_ops(
             if not url or rect is None:
                 continue
             if not board_image_url_allowed(
-                url, int(_session["class_id"]), run_key
+                url, int(_session["class_id"]), run_key, board_key
             ):
                 continue
             item_op = {
@@ -2241,6 +2241,15 @@ def append_question_board_ops(
         client_batch_id=client_batch_id,
         claimed_run_key=run_key,
     )
+    if any(str(op.get("type") or "") == "board_image_remove" for op in cleaned):
+        try:
+            from board_student_images import purge_board_images_for_board
+        except ImportError:
+            from lms.board_student_images import purge_board_images_for_board
+
+        purge_board_images_for_board(
+            school, int(_session["class_id"]), run_key, board_key
+        )
     if owner != "teacher" and _ops_award_participation(cleaned):
         from board_poll_score import note_contribution
 
@@ -2672,6 +2681,55 @@ def _purge_prefix_sql(exec_: Any, base: str) -> None:
     exec_("DELETE FROM board_sessions WHERE run_key LIKE ?", (pattern,))
 
 
+def lock_question_board_edits_for_prompt(
+    school: Any, session_id: int, prompt_id: int
+) -> None:
+    """Clear reopen flags for one question while the item is closing.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+        prompt_id: ``live_session_prompts.id``.
+    """
+    try:
+        session, base = _session_base(school, int(session_id))
+    except QuestionBoardError:
+        return
+    run_key = question_run_key(base, int(prompt_id))
+    with school._lock:
+        school.conn.execute(
+            """
+            UPDATE board_answer_copies
+            SET student_edit_unlocked = 0
+            WHERE class_id = ? AND run_key = ?
+            """,
+            (int(session["class_id"]), str(run_key)),
+        )
+
+
+def lock_question_board_edits_for_session(school: Any, session_id: int) -> None:
+    """Clear every reopen flag for boards on this live session.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+    """
+    try:
+        session, base = _session_base(school, int(session_id))
+    except QuestionBoardError:
+        return
+    clause = run_key_match_sql("run_key")
+    with school._lock:
+        school.conn.execute(
+            f"""
+            UPDATE board_answer_copies
+            SET student_edit_unlocked = 0
+            WHERE class_id = ? AND {clause}
+            """,
+            [int(session["class_id"]), *purge_like_params(base)],
+        )
+
+
 def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
     """Delete one question's ink on both stores. Copies are separate.
 
@@ -2695,30 +2753,31 @@ def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
         exec_("DELETE FROM board_batches WHERE run_key = ?", (run_key,))
         exec_("DELETE FROM board_sessions WHERE run_key = ?", (run_key,))
 
-    try:
-        _board_write(school, work)
-    except QuestionBoardError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise QuestionBoardError(
-            "Couldn't remove that question's board. Try again.", 503
-        ) from exc
-    try:
-        from board_student_images import purge_board_images_for_run
-    except ImportError:
-        from lms.board_student_images import purge_board_images_for_run
-    session = school.conn.execute(
-        """
-        SELECT class_id FROM live_session_prompts AS p
-        JOIN live_class_sessions AS s ON s.id = p.live_session_id
-        WHERE p.id = ?
-        """,
-        (int(prompt_id),),
-    ).fetchone()
-    if session is not None:
-        purge_board_images_for_run(
-            school, int(session["class_id"]), run_key
-        )
+    with school._lock:
+        try:
+            _board_write(school, work)
+        except QuestionBoardError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise QuestionBoardError(
+                "Couldn't remove that question's board. Try again.", 503
+            ) from exc
+        try:
+            from board_student_images import purge_board_images_for_run
+        except ImportError:
+            from lms.board_student_images import purge_board_images_for_run
+        session = school.conn.execute(
+            """
+            SELECT class_id FROM live_session_prompts AS p
+            JOIN live_class_sessions AS s ON s.id = p.live_session_id
+            WHERE p.id = ?
+            """,
+            (int(prompt_id),),
+        ).fetchone()
+        if session is not None:
+            purge_board_images_for_run(
+                school, int(session["class_id"]), run_key
+            )
 
 
 def delete_question_copies(school: Any, class_id: int, run_key: str) -> None:

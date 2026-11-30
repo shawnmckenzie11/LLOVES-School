@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 LMS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LMS_DIR))
@@ -16,10 +18,14 @@ sys.path.insert(0, str(LMS_DIR))
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from board_student_images import (  # noqa: E402
+    board_image_url_allowed,
     can_read_board_image,
+    parse_board_image_api_path,
     purge_board_images_for_run,
     store_student_board_image,
 )
+from board_ops import fold_one_board  # noqa: E402
+from test_team_draw_mck242 import _png_shell, _zero_idat  # noqa: E402
 from board_snapshot import snapshot_id  # noqa: E402
 from question_board import QuestionBoardError, reopen_student_question_board, submitted_copy_covers  # noqa: E402
 from test_question_board_mck31 import QuestionBoardTests, _stroke  # noqa: E402
@@ -65,11 +71,16 @@ class BoardStudentImageTests(unittest.TestCase):
             data_dir = tmp.name
 
         school = Stub()
+        board_key = "solo:1"
         with self.assertRaises(ValueError):
-            store_student_board_image(school, 1, "rk", b"<svg></svg>")
-        out = store_student_board_image(school, 1, "rk", _tiny_jpeg())
+            store_student_board_image(school, 1, "rk", board_key, b"<svg></svg>")
+        out = store_student_board_image(school, 1, "rk", board_key, _tiny_jpeg())
         self.assertIn("board-images", out["image_url"])
+        self.assertIn("/solo~1/", out["image_url"])
         self.assertTrue(out["filename"].endswith(".jpg"))
+        parsed = parse_board_image_api_path(out["image_url"])
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[3], out["filename"])
 
     def test_purge_run_deletes_folder(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -78,11 +89,44 @@ class BoardStudentImageTests(unittest.TestCase):
             data_dir = tmp.name
 
         school = Stub()
-        store_student_board_image(school, 3, "abc", _tiny_jpeg())
+        store_student_board_image(school, 3, "abc", "solo:2", _tiny_jpeg())
         root = Path(tmp.name) / "board-images" / "3"
         self.assertTrue(any(root.rglob("*.jpg")))
         purge_board_images_for_run(school, 3, "abc")
-        self.assertFalse(any(root.glob("*")))
+        self.assertFalse(any(root.rglob("*.jpg")))
+
+    def test_oversized_png_rejects_before_decode(self) -> None:
+        """A compressed 13000×13000 PNG is refused from the header (MCK-573)."""
+        tmp = tempfile.TemporaryDirectory()
+
+        class Stub:
+            data_dir = tmp.name
+
+        school = Stub()
+        bomb = _png_shell(13000, 13000, _zero_idat(13000, 13000))
+        with self.assertRaises(ValueError):
+            store_student_board_image(school, 1, "rk", "solo:1", bomb)
+
+    def test_board_image_url_allowed_requires_board_segment(self) -> None:
+        digest = "a" * 64
+        good = f"/api/classes/7/board-images/rk/solo~1/{digest}.jpg"
+        self.assertFalse(board_image_url_allowed(good, 7, "rk", "solo:2"))
+        self.assertTrue(board_image_url_allowed(good, 7, "rk", "solo:1"))
+        wrong_class = f"/api/classes/9/board-images/rk/solo~1/{digest}.jpg"
+        self.assertFalse(board_image_url_allowed(wrong_class, 7, "rk", "solo:1"))
+
+    def test_safe_board_image_url_rejects_loose_paths(self) -> None:
+        """Front-end keeps only board-images, /static, and https links."""
+        script = LMS_DIR / "static" / "board_student_image_url.test.mjs"
+        proc = subprocess.run(
+            ["node", str(script)],
+            cwd=str(LMS_DIR / "static"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 class EditAfterSubmitTests(QuestionBoardTests):
@@ -156,6 +200,31 @@ class EditAfterSubmitTests(QuestionBoardTests):
     def test_snapshot_digest_tracks_board_seq(self) -> None:
         self.assertNotEqual(snapshot_id("rk", "solo:1", 1), snapshot_id("rk", "solo:1", 2))
 
+    def test_close_resets_student_edit_unlocked(self) -> None:
+        prompt_id = self._prompt_id()
+        sid = self.ids[0]
+        self.school.append_question_board_ops(self.session_id, prompt_id, sid, _stroke("a"))
+        self.school.submit_question_board(self.session_id, prompt_id, sid, "")
+        reopen_student_question_board(self.school, self.session_id, prompt_id, sid)
+        item = self.school.conn.execute(
+            "SELECT id FROM live_session_items WHERE prompt_id = ?",
+            (prompt_id,),
+        ).fetchone()
+        self.school.close_live_session_item(self.session_id, int(item["id"]))
+        from question_board import question_run_key
+
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
+        with self.school._lock:
+            row = self.school.conn.execute(
+                """
+                SELECT student_edit_unlocked FROM board_answer_copies
+                WHERE class_id = ? AND run_key = ? AND board_key = ?
+                """,
+                (self.class_id, run_key, f"solo:{sid}"),
+            ).fetchone()
+        self.assertEqual(int(row["student_edit_unlocked"]), 0)
+
     def test_board_image_read_access_membership(self) -> None:
         """Uploader and teammate may read; another student may not."""
         prompt_id = self._prompt_id()
@@ -177,8 +246,66 @@ class EditAfterSubmitTests(QuestionBoardTests):
         self.assertFalse(can_read_board_image(self.school, self.class_id, None, run_key=run_key, board_key=board_key))
 
 
+class BoardImageHttpE2ETests(QuestionBoardTests):
+    """Flask upload, stored op, GET image/jpeg, and folded snapshot."""
+
+    def _phone(self) -> Any:
+        attendee = self.school.get_live_session_attendee(self.session_id, self.ids[0])
+        self.assertIsNotNone(attendee)
+        client = self.app.test_client()
+        client.environ_base["HTTP_X_STUDENT_VISIT_TOKEN"] = str(attendee["visit_token"])
+        return client
+
+    def test_upload_op_get_and_snapshot(self) -> None:
+        prompt_id = self._add("Upload test", answer_with="board")
+        phone = self._phone()
+        rv = phone.post(
+            f"/api/student/question-board/{prompt_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(rv.status_code, 200, rv.get_json())
+        body = rv.get_json() or {}
+        url = str(body.get("image_url") or "")
+        self.assertIn("/board-images/", url)
+        image_rv = phone.get(url)
+        self.assertEqual(image_rv.status_code, 200)
+        self.assertIn("image/jpeg", image_rv.content_type or "")
+        op_rv = phone.post(
+            f"/api/student/question-board/{prompt_id}/ops",
+            json={
+                "client_batch_id": "img1",
+                "ops": [
+                    {
+                        "type": "board_image_set",
+                        "id": "board-image",
+                        "url": url,
+                        "x": 0.1,
+                        "y": 0.2,
+                        "w": 0.4,
+                        "h": 0.3,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(op_rv.status_code, 200, op_rv.get_json())
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        from question_board import question_run_key
+
+        run_key = question_run_key(base, prompt_id)
+        rows = self.school.boards.load_keys(run_key, [f"solo:{self.ids[0]}"])
+        stored = [json.loads(r["op"]) for r in rows if r.get("op")]
+        types = {str(op.get("type") or "") for op in stored}
+        self.assertIn("board_image_set", types)
+        view = fold_one_board(rows, include_feedback=True)
+        image = view.get("board_image")
+        self.assertIsInstance(image, dict)
+        self.assertEqual(str(image.get("url") or ""), url)
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite()
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(BoardStudentImageTests))
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(EditAfterSubmitTests))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(BoardImageHttpE2ETests))
     unittest.TextTestRunner().run(suite)

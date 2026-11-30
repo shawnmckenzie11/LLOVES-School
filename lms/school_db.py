@@ -25304,6 +25304,16 @@ class SchoolDB(LovesDB):
             self.clear_active_live_prompt(session_id)
         if str(closed.get("kind") or "") == "whiteboard":
             self._sync_whiteboard_collab(session_id, "closed")
+        prompt_id = closed.get("prompt_id")
+        if prompt_id not in (None, ""):
+            try:
+                from question_board import lock_question_board_edits_for_prompt
+            except ImportError:
+                from lms.question_board import lock_question_board_edits_for_prompt
+
+            lock_question_board_edits_for_prompt(
+                self, int(session_id), int(prompt_id)
+            )
         return closed
 
     def reopen_live_whiteboard(
@@ -42649,16 +42659,49 @@ class SchoolDB(LovesDB):
             student_id: Roster id.
             uploaded: Flask upload or raw bytes.
         """
-        from question_board import question_run_key, _session_base
+        from question_board import (
+            LOCKED_LINE,
+            QuestionBoardError,
+            _require_open_item,
+            _resolve_board_key,
+            _session_base,
+            _question_item,
+            question_run_key,
+        )
 
         session, base = _session_base(self, int(session_id))
+        _prompt, item = _question_item(self, int(session_id), int(prompt_id))
+        _require_open_item(item)
+        board_key, _group = _resolve_board_key(
+            self, int(session_id), int(student_id), item
+        )
         run_key = question_run_key(base, int(prompt_id))
+        with self._lock:
+            copy = self.conn.execute(
+                """
+                SELECT submitted_at, student_edit_unlocked
+                FROM board_answer_copies
+                WHERE class_id = ? AND run_key = ? AND board_key = ?
+                """,
+                (int(session["class_id"]), str(run_key), str(board_key)),
+            ).fetchone()
+        if copy is not None and str(copy["submitted_at"] or "").strip():
+            try:
+                unlocked = int(copy["student_edit_unlocked"] or 0)
+            except (TypeError, ValueError):
+                unlocked = 0
+            if not unlocked:
+                raise QuestionBoardError(LOCKED_LINE, 409)
         try:
             from board_student_images import store_student_board_image
         except ImportError:
             from lms.board_student_images import store_student_board_image
         return store_student_board_image(
-            self, int(session["class_id"]), run_key, uploaded
+            self,
+            int(session["class_id"]),
+            run_key,
+            str(board_key),
+            uploaded,
         )
 
     def submit_question_board(
@@ -51177,6 +51220,12 @@ class SchoolDB(LovesDB):
                 close on an already-ended session must leave this False.
         """
 
+        try:
+            from question_board import lock_question_board_edits_for_session
+        except ImportError:
+            from lms.question_board import lock_question_board_edits_for_session
+
+        lock_question_board_edits_for_session(self, int(session_id))
         self.purge_board_ops(int(session_id))
         try:
             from question_board import purge_run_copies

@@ -6154,7 +6154,7 @@ def register_live(app, school, shared):
         parsed = parse_board_image_api_path(path)
         if parsed is None:
             abort(404)
-        cid, run_segment, filename = parsed
+        cid, run_segment, board_segment, filename = parsed
         if int(cid) != int(class_id):
             abort(404)
         user = current_user()
@@ -6183,10 +6183,13 @@ def register_live(app, school, shared):
             int(class_id),
             student_id,
             run_segment,
+            board_segment,
             teacher_user_id=teacher_user_id,
         ):
             abort(403)
-        target = board_image_file(school, int(class_id), run_segment, filename)
+        target = board_image_file(
+            school, int(class_id), run_segment, board_segment, filename
+        )
         if target is None or not target.is_file():
             abort(404)
         resp = send_file(
