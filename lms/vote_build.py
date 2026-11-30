@@ -348,6 +348,14 @@ def list_vote_options(
         if prompt_id is not None:
             roster = school.live_prompt_response_roster(session_id, prompt_id)
             options = merge_poll_answers(roster)
+    if kind == "board" and prompt_id is not None:
+        options = _attach_board_snapshot_urls(
+            school,
+            class_id=int(class_id),
+            session_id=session_id,
+            prompt_id=int(prompt_id),
+            options=options,
+        )
     bonuses = stored_bonuses(payload)
     return {
         "ok": True,
@@ -361,7 +369,75 @@ def list_vote_options(
     }
 
 
+def _attach_board_snapshot_urls(
+    school: Any,
+    *,
+    class_id: int,
+    session_id: int,
+    prompt_id: int,
+    options: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Point each board card at the board's own snapshot, when one exists."""
+    try:
+        from board_snapshot import ensure_board_snapshot
+    except ImportError:
+        from lms.board_snapshot import ensure_board_snapshot
+
+    for row in options:
+        if str(row.get("kind") or "") != "board":
+            continue
+        try:
+            row["image_url"] = ensure_board_snapshot(
+                school,
+                class_id=int(class_id),
+                session_id=int(session_id),
+                prompt_id=int(prompt_id),
+                run_key=str(row.get("run_key") or ""),
+                board_key=str(row.get("board_key") or ""),
+            )
+        except ValueError:
+            row["image_url"] = ""
+    return options
+
+
+def _board_option_image_urls(
+    school: Any,
+    *,
+    class_id: int,
+    session_id: int,
+    prompt_id: Any,
+    options: list[dict[str, Any]],
+) -> list[str]:
+    """Resolve each kept board's snapshot URL, or refuse a blank set."""
+    try:
+        from board_snapshot import ensure_board_snapshot
+    except ImportError:
+        from lms.board_snapshot import ensure_board_snapshot
+
+    if prompt_id in (None, ""):
+        raise ValueError("Show Your Work votes need a picture for each kept board.")
+    urls: list[str] = []
+    for row in options:
+        url = str(row.get("image_url") or "").strip()
+        if not url:
+            url = ensure_board_snapshot(
+                school,
+                class_id=int(class_id),
+                session_id=int(session_id),
+                prompt_id=int(prompt_id),
+                run_key=str(row.get("run_key") or ""),
+                board_key=str(row.get("board_key") or ""),
+            )
+        if not url or url.startswith("data:"):
+            raise ValueError("Show Your Work votes need a picture for each kept board.")
+        urls.append(url)
+    if not urls or not all(urls):
+        raise ValueError("Show Your Work votes need a picture for each kept board.")
+    return urls
+
+
 def kept_options(
+
     options: list[dict[str, Any]], kept_ids: list[Any]
 ) -> list[dict[str, Any]]:
     """Return the kept cards in picker order, or raise if the set is invalid.
@@ -639,7 +715,8 @@ def build_vote_question(
         class_id: Game-show class id.
         live_item_id: Source lifecycle id.
         kept_ids: Option ids the teacher kept, in display order.
-        images: Optional snapshots or stored URLs, keyed by option id.
+        images: Ignored. Board votes reference the stored board snapshot
+            and never keep posted image data.
 
     Returns:
         Playlist placement for the new MC.
@@ -650,13 +727,22 @@ def build_vote_question(
     """
     listing = list_vote_options(school, int(class_id), int(live_item_id))
     kept = kept_options(listing["options"], kept_ids)
-    stored = store_option_images(school, int(class_id), images)
-    image_urls = [stored.get(str(row["id"]), "") for row in kept]
-    if listing["kind"] == "board" and not any(image_urls):
-        # A board vote still needs pictures. Tests can pass images; a
-        # missing set is refused so students never get a blank choice.
-        raise ValueError("Show Your Work votes need a picture for each kept board.")
     session = _session_for_class(school, int(class_id))
+    # Board votes reference the existing board snapshot. Posted data URLs
+    # and bytes are ignored so the vote never stores image data.
+    if listing["kind"] == "board":
+        image_urls = _board_option_image_urls(
+            school,
+            class_id=int(class_id),
+            session_id=int(session["id"]),
+            prompt_id=listing.get("prompt_id"),
+            options=kept,
+        )
+    else:
+        image_urls = [""] * len(kept)
+    if images:
+        # Posted snapshots stay off the vote on purpose.
+        pass
     item = _live_item(school, int(session["id"]), int(live_item_id))
     source_stem = listing.get("stem") or "the answers"
     stem = f"Vote: {source_stem}"
@@ -674,8 +760,6 @@ def build_vote_question(
         bonuses=bonuses,
         source_live_item_id=int(live_item_id),
     )
-
-
 
 
 def participation_item_key(item: dict[str, Any]) -> str:
@@ -893,6 +977,29 @@ def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> No
             raise
         if own:
             school.conn.execute("COMMIT")
+    recipients: list[int] = []
+    if bonuses["vote_bonus"] > 0:
+        recipients.extend(student_id for student_id, _letter, _when in voters)
+    if bonuses["win_bonus"] > 0:
+        recipients.extend(winners)
+    _emit_vote_engagement(school, int(session_id), recipients)
+
+
+def _emit_vote_engagement(school: Any, session_id: int, student_ids: list[int]) -> None:
+    """Push an updated engagement card after bonus rows are written."""
+    seen: set[int] = set()
+    try:
+        from board_poll_score import _emit_engagement_self
+    except ImportError:
+        from lms.board_poll_score import _emit_engagement_self
+    for student_id in student_ids:
+        if student_id in seen:
+            continue
+        seen.add(student_id)
+        try:
+            _emit_engagement_self(school, int(session_id), int(student_id))
+        except Exception:
+            continue
 
 
 def award_session_vote_bonuses(school: Any, session_id: int) -> None:
@@ -905,42 +1012,66 @@ def award_session_vote_bonuses(school: Any, session_id: int) -> None:
 
 
 def vote_bonus_adjustment(
-    school: Any, class_id: int, live_module: str, student_id: int
+    school: Any,
+    class_id: int,
+    live_module: str,
+    student_id: int,
+    run_key: str | None = None,
+    *,
+    counted_runs_only: bool = True,
 ) -> float:
-    """Sum voting and winning bonus points for one student in one module.
+    """Sum voting and winning bonus points from the bonus rows.
 
     These add to the participation numerator only. The vote itself is
-    ungraded and is not an offered question.
+    ungraded and is not an offered question. The total is read from
+    the rows each time, so a later End that awards again does not
+    double-count.
 
     Args:
         school: Open school database.
         class_id: Game-show ``classes.id``.
-        live_module: Module label.
+        live_module: Module label. Empty is allowed when ``run_key`` is set.
         student_id: Roster id.
+        run_key: When set, only this live run is included.
+        counted_runs_only: When True (module totals), skip test and
+            discarded runs. The live card passes False so a bonus
+            shows as soon as the row is written, before End records
+            the run.
     """
     from participation_exclusion import sql_exclude_non_counted_participation_run
 
     mod = str(live_module or "").strip().upper()
-    if not mod:
+    run = str(run_key or "").strip()
+    if not mod and not run:
         return 0.0
-    real = sql_exclude_non_counted_participation_run("a.class_id", "a.run_key")
+    if counted_runs_only:
+        real = sql_exclude_non_counted_participation_run("a.class_id", "a.run_key")
+    else:
+        real = ""
+    clauses = ["a.class_id = ?", "a.student_id = ?", "a.source IN (?, ?)"]
+    params: list[Any] = [
+        int(class_id),
+        int(student_id),
+        VOTE_BONUS_SOURCE,
+        WIN_BONUS_SOURCE,
+    ]
+    if mod:
+        clauses.append("a.live_module = ?")
+        params.append(mod)
+    if run:
+        clauses.append("a.run_key = ?")
+        params.append(run)
+    where = " AND ".join(clauses)
     with school._lock:
         row = school.conn.execute(
             f"""
             SELECT COALESCE(SUM(CASE WHEN json_valid(a.answer_json)
                                      THEN json_extract(a.answer_json, '$.points') END), 0) AS n
             FROM participation_answers a
-            WHERE a.class_id = ? AND a.live_module = ? AND a.student_id = ?
-              AND a.source IN (?, ?)
+            WHERE {where}
               {real}
             """,
-            (
-                int(class_id),
-                mod,
-                int(student_id),
-                VOTE_BONUS_SOURCE,
-                WIN_BONUS_SOURCE,
-            ),
+            tuple(params),
         ).fetchone()
     try:
         return float(row["n"] or 0) if row else 0.0

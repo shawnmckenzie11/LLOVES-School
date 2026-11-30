@@ -7826,6 +7826,115 @@ def _seed_local_poll_answers(db: Path, session_id: int, stem: str) -> None:
         con.close()
 
 
+
+def shoot_mck558(out_dir: Path) -> list[Path]:
+    """MCK-558 / MCK-559: student vote tiles and the engagement bonus chip.
+
+    Uses demo board ink rendered by the same snapshot helper the vote
+    stores a reference to. No roster names, join codes, or emails appear.
+    """
+    sys.path.insert(0, str(LMS_DIR))
+    from board_snapshot import render_board_png
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
+    strokes = [
+        [{"color": "#0f766e", "points": [[0.15, 0.7], [0.35, 0.3], [0.55, 0.7], [0.75, 0.3]]}],
+        [{"color": "#1d4ed8", "points": [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8], [0.2, 0.2]]}],
+        [{"color": "#b45309", "points": [[0.2, 0.8], [0.5, 0.2], [0.8, 0.8]]}],
+        [{"color": "#7c3aed", "points": [[0.25, 0.25], [0.75, 0.75], [0.25, 0.75], [0.75, 0.25]]}],
+    ]
+    import base64
+
+    imgs = []
+    for row in strokes:
+        blob = render_board_png(row)
+        imgs.append("data:image/png;base64," + base64.b64encode(blob).decode("ascii"))
+
+    def tiles_html() -> str:
+        letters = "ABCD"
+        parts = []
+        for index, src in enumerate(imgs):
+            selected = " is-selected" if index == 1 else ""
+            parts.append(
+                f'<button type="button" class="prompt-choice vote-option-tile{selected}">'
+                f'<span class="vote-option-tile-letter" aria-hidden="true">{letters[index]}</span>'
+                f'<img src="{src}" alt="">'
+                f"</button>"
+            )
+        return f'<div class="vote-option-tiles">{"".join(parts)}</div>'
+
+    def page_html(*, flash: bool, card_width: str = "") -> str:
+        flash_html = (
+            '<span id="me-engagement-flash" class="me-engagement-flash">+0.25</span>'
+            if flash
+            else '<span id="me-engagement-flash" class="me-engagement-flash" hidden></span>'
+        )
+        total = "3.25/3" if flash else "3/3"
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>{css}
+  body.student-portal.student-home {{ max-width: none; padding: 1.5rem; }}
+  body.student-portal.student-home .student-live-card {{ max-width: 56rem; }}
+  </style>
+</head>
+<body class="student-portal student-home">
+  <div class="student-me">
+    <div class="me-stats" id="me-stats">
+      <p class="me-stat"><span class="me-stat-label">Engagement</span>
+        <span class="me-stat-value"><strong id="me-engagement">{total}</strong>{flash_html}</span>
+      </p>
+      <p class="me-stat"><span class="me-stat-label">Group engagement</span>
+        <strong id="me-group-engagement">0/0</strong>
+      </p>
+    </div>
+  </div>
+  <article class="student-live-card is-open-focus" style="{card_width}">
+    <div class="student-live-card-head">
+      <span class="student-live-card-kicker">MC</span>
+    </div>
+    <h2>Vote: Show the graph</h2>
+    <div class="student-live-answer-controls">
+      {tiles_html()}
+      <button type="button" class="prompt-submit">Submit Answer</button>
+    </div>
+  </article>
+</body>
+</html>"""
+
+    from playwright.sync_api import sync_playwright
+
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for name, width, height, flash, full in (
+            ("mck558-student-tiles-phone", 390, 844, False, False),
+            ("mck558-student-tiles-desktop", 1280, 900, False, False),
+            ("mck558-engagement-chip", 390, 844, True, False),
+        ):
+            context = browser.new_context(viewport={"width": width, "height": height})
+            page = context.new_page()
+            card_width = "width: 48rem; max-width: 48rem;" if width >= 800 else "width: 100%;"
+            page.set_content(page_html(flash=flash, card_width=card_width), wait_until="load")
+            dest = out_dir / f"{name}.png"
+            if flash:
+                page.locator(".me-stats").screenshot(path=str(dest))
+            elif width <= 500:
+                page.locator(".student-live-card").screenshot(path=str(dest))
+            else:
+                page.locator(".student-live-card").screenshot(path=str(dest))
+            body = page.inner_text("body")
+            if "@" in body:
+                raise SystemExit("screenshot includes an email")
+            written.append(dest)
+            context.close()
+        browser.close()
+    return written
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry: seed, log in once, then shoot URLs or the catch-up scenario."""
     parser = argparse.ArgumentParser(description="Headless local LMS screenshots.")
@@ -7887,6 +7996,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck554",
             "mck551",
             "mck556",
+            "mck558",
         ),
         default="",
         help=(
@@ -7913,7 +8023,7 @@ def main(argv: list[str] | None = None) -> int:
     owns_state = not args.state
     state = Path(args.state) if args.state else fresh_state_path()
     try:
-        student_only = args.scenario in {"mck222", "mck495", "mck497", "mck499", "mck504", "mck529"}
+        student_only = args.scenario in {"mck222", "mck495", "mck497", "mck499", "mck504", "mck529", "mck558"}
         needs_login = (
             not student_only
             and (args.seed or not state.exists() or state.stat().st_size == 0)
@@ -8016,6 +8126,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.scenario == "mck556":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck556(args.base, state, out, path, widths))
+        if args.scenario == "mck558":
+            written.extend(shoot_mck558(out))
         if args.scenario == "mck497":
             written.extend(shoot_mck497(out))
         if args.scenario == "mck494":
