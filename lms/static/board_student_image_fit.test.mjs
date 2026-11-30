@@ -31,4 +31,17 @@ if (!close(rect.h, boardH) || !close(rect.y, 0)) {
   fail(`portrait should fit by height on a 2:1 board: ${JSON.stringify(rect)}`);
 }
 
+for (const [label, phoneW, phoneH, imgW2, imgH2] of [
+  ["portrait-phone", 390, 844, 600, 900],
+  ["landscape-phone", 844, 390, 900, 600],
+]) {
+  const phoneRect = fittedImageRect(phoneW, phoneH, imgW2, imgH2);
+  if (!phoneRect) fail(`${label}: no rect`);
+  const scaleW = phoneRect.w / imgW2;
+  const scaleH = phoneRect.h / imgH2;
+  if (Math.abs(scaleW - scaleH) > 0.001) {
+    fail(`${label}: unstretched scales must match (${scaleW} vs ${scaleH})`);
+  }
+}
+
 console.log("ok");

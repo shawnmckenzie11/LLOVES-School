@@ -408,6 +408,38 @@ def board_image_url_allowed(
     return _safe_board_segment(board_key) == str(board_segment)
 
 
+
+
+def _live_session_id_for_run_key(school: Any, run_key: str) -> int | None:
+    """Resolve ``live_class_sessions.id`` for a question board run key.
+
+    Args:
+        school: Open school database.
+        run_key: Stored board run key (``<base>~q<prompt id>``).
+    """
+    try:
+        from question_board import parse_board_run_key
+    except ImportError:
+        from lms.question_board import parse_board_run_key
+    try:
+        parsed = parse_board_run_key(str(run_key or ""))
+    except ValueError:
+        return None
+    if str(parsed.kind or "") != "question" or parsed.n is None:
+        return None
+    with getattr(school, "_lock", None) or _NullLock():
+        row = school.conn.execute(
+            "SELECT live_session_id FROM live_session_prompts WHERE id = ?",
+            (int(parsed.n),),
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        return int(row["live_session_id"])
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 def run_keys_for_segment(school: Any, class_id: int, run_segment: str) -> list[str]:
     """Run keys whose safe folder segment matches one stored upload path.
 
@@ -570,21 +602,11 @@ def _members_for_board_key(
             order = int(key.split(":", 1)[1])
         except (TypeError, ValueError, IndexError):
             return out
-        session_row = school.conn.execute(
-            """
-            SELECT live_session_id FROM live_class_sessions
-            WHERE class_id = ? AND status IN ('active', 'ended')
-            ORDER BY id DESC LIMIT 1
-            """,
-            (int(class_id),),
-        ).fetchone()
-        if session_row is None:
+        sid = _live_session_id_for_run_key(school, str(run_key))
+        if sid is None:
             return out
-        sid = int(session_row["live_session_id"])
-        for member in school.list_live_session_team_members(sid, None):
+        for member in school.list_live_session_team_members(sid, order):
             try:
-                if int(member.get("team_sort_order") or -1) != order:
-                    continue
                 out.add(int(member["student_id"]))
             except (TypeError, ValueError, KeyError):
                 continue

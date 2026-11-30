@@ -302,6 +302,44 @@ class BoardImageHttpE2ETests(QuestionBoardTests):
         self.assertIsInstance(image, dict)
         self.assertEqual(str(image.get("url") or ""), url)
 
+    def test_rejected_upload_returns_400_no_file(self) -> None:
+        """Invalid uploads return 400 via _json_error(ValueError), not 500."""
+        prompt_id = self._add("Reject upload", answer_with="board")
+        phone = self._phone()
+        before = list(Path(self.school.data_dir).glob("board-images/**/*.jpg"))
+        rv = phone.post(
+            f"/api/student/question-board/{prompt_id}/image",
+            data={"image": (io.BytesIO(b"<svg></svg>"), "bad.svg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(rv.status_code, 400, rv.get_data(as_text=True))
+        after = list(Path(self.school.data_dir).glob("board-images/**/*.jpg"))
+        self.assertEqual(len(after), len(before))
+
+    def _phone_for(self, student_index: int) -> Any:
+        sid = self.ids[student_index]
+        attendee = self.school.get_live_session_attendee(self.session_id, sid)
+        self.assertIsNotNone(attendee)
+        client = self.app.test_client()
+        client.environ_base["HTTP_X_STUDENT_VISIT_TOKEN"] = str(attendee["visit_token"])
+        return client
+
+    def test_teammate_get_team_board_image_returns_200(self) -> None:
+        """Team board images are readable by teammates (live_session_prompts lookup)."""
+        prompt_id = self._add("Team image", answer_with="board", group=True)
+        lead = self._phone_for(0)
+        rv = lead.post(
+            f"/api/student/question-board/{prompt_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(rv.status_code, 200, rv.get_json())
+        url = str((rv.get_json() or {}).get("image_url") or "")
+        mate = self._phone_for(1)
+        image_rv = mate.get(url)
+        self.assertEqual(image_rv.status_code, 200, image_rv.status_code)
+        self.assertIn("image/jpeg", image_rv.content_type or "")
+
 
 if __name__ == "__main__":
     suite = unittest.TestSuite()

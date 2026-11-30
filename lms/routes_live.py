@@ -6220,7 +6220,7 @@ def register_live(app, school, shared):
                 file,
             )
         except ValueError as exc:
-            return _json_error(exc, 400)
+            return _json_error(exc)
         except QuestionBoardError as exc:
             return _question_board_error(exc)
         return jsonify(reply)
