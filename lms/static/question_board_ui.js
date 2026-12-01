@@ -439,6 +439,11 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       });
     }
     if (typeof data.board_seq === "number") since = data.board_seq;
+    if (typeof data.image_url === "string") {
+      applyCanvasBoardBackground(canvas, data.image_url);
+      place.slot.setAttribute("data-qboard-image", data.image_url);
+      board.setQuestionBackground?.(data.image_url);
+    }
     board.applyDelta?.(data);
     if (data.status_line) showLine(root, String(data.status_line), "status");
     if (data.text && !text.value) text.value = String(data.text);
@@ -456,11 +461,6 @@ async function ensurePhoneBoard(slot, key, urls, options) {
           })
         );
       }
-    }
-    if (typeof data.image_url === "string") {
-      applyCanvasBoardBackground(canvas, data.image_url);
-      place.slot.setAttribute("data-qboard-image", data.image_url);
-      board.setQuestionBackground?.(data.image_url);
     }
     if (data.editing_locked) freezePhone(Boolean(data.read_only));
     const locked = Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";
@@ -1305,12 +1305,28 @@ function wireBoardNote(root, noteUrl) {
   });
   return {
     /**
+     * Poll refresh while the teacher is typing.
+     *
+     * @param {any} tile
+     */
+    sync(tile) {
+      if (!tile) return;
+      openTile = tile;
+      if (document.activeElement === field) return;
+      const text = String(tile?.feedback || "");
+      if (field.value !== text) field.value = text;
+      paintWaits(root, tile);
+    },
+    /**
      * @param {any} tile
      */
     open(tile) {
-      if (openTile && document.activeElement === field) field.blur();
+      const editing = document.activeElement === field;
+      if (openTile && editing && openTile === tile) return;
+      if (openTile && editing) field.blur();
       openTile = tile;
-      field.value = String(tile?.feedback || "");
+      const text = String(tile?.feedback || "");
+      if (!editing || field.value === text) field.value = text;
       paintWaits(root, tile);
     },
   };
@@ -1373,6 +1389,7 @@ function paintTeacherDash(slot, sessionId) {
      * @param {any} tile
      */
     onTileSync(tile) {
+      notes.sync(tile);
       scores.open(tile);
     },
     /**

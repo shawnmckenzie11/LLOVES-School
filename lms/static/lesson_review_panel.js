@@ -451,13 +451,26 @@ export function openReviewPanel(options) {
     slot.className = "ls-feedback";
     right.appendChild(slot);
     function paintFeedback(board) {
+      const serverText = String(board?.feedback || "");
+      const existing = slot.querySelector("textarea");
+      if (existing instanceof HTMLTextAreaElement && document.activeElement === existing) {
+        if (existing.value === serverText) return;
+        return;
+      }
+      if (
+        existing instanceof HTMLTextAreaElement &&
+        existing.value !== serverText &&
+        existing.value.trim()
+      ) {
+        return;
+      }
       slot.replaceChildren();
       const label = document.createElement("label");
       label.textContent = "Feedback";
       const field = document.createElement("textarea");
       field.rows = 4;
       field.maxLength = 1000;
-      field.value = String(board?.feedback || "");
+      field.value = serverText;
       label.appendChild(field);
       const send = document.createElement("button");
       send.type = "button";
