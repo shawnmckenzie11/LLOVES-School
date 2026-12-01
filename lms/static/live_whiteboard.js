@@ -1700,6 +1700,9 @@ export function bindWhiteboard(canvas, opts = {}) {
    */
   const paintBoardImageLayer = () => {
     const size = logicalBoardSize(canvas);
+    const studentSpec = boardImage
+      ? { x: boardImage.x, y: boardImage.y, w: boardImage.w, h: boardImage.h }
+      : null;
     paintBoardLayers(
       ctx,
       canvas.width,
@@ -1707,9 +1710,10 @@ export function bindWhiteboard(canvas, opts = {}) {
       size.w,
       size.h,
       questionBackgroundBitmap,
-      boardImage,
+      studentSpec,
       boardImageBitmap
     );
+    applyTransform(ctx);
   };
 
   /**

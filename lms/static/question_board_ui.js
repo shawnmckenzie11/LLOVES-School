@@ -831,6 +831,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         encoded.height
       );
       if (!normRect) {
+        root._boardUploadInFlight = false;
         setBoardUploadBusy(false, "");
         return;
       }
@@ -844,8 +845,9 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       board.setBoardImage?.(norm, true);
       board.rememberBoardImageUndo?.(norm);
       queue.push({ type: "board_image_set", id: "board-image", ...norm });
-      setSubmitEnabled(true);
+      root._boardUploadInFlight = false;
       setBoardUploadBusy(false, "");
+      setSubmitEnabled(true);
     } catch {
       showLine(root, "Image upload failed.", "error");
       setBoardUploadBusy(true, "error");

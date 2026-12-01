@@ -100,6 +100,14 @@ class UploadClientTests(unittest.TestCase):
         proc = subprocess.run(["node", str(script)], cwd=LMS_DIR / "static", check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
 
+    def test_student_stroke_replay_uses_full_board_coords(self) -> None:
+        """Reload replay maps stored strokes on the logical board, not the photo box."""
+        live = (LMS_DIR / "static" / "live_whiteboard.js").read_text(encoding="utf-8")
+        self.assertIn("applyTransform(ctx)", live)
+        script = LMS_DIR / "static" / "board_student_stroke_replay.test.mjs"
+        proc = subprocess.run(["node", str(script)], cwd=LMS_DIR / "static", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
+
     def test_question_image_on_four_surfaces(self) -> None:
         """A served question PNG paints on student, teacher, grid, and review canvases."""
         script = LMS_DIR / "static" / "board_paint_surfaces.test.mjs"

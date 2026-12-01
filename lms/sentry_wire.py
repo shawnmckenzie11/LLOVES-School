@@ -709,9 +709,9 @@ def _is_wire_field(path: tuple[Any, ...], key: Any) -> bool:
         return key in _WIRE_ROOT_KEYS or key in _WIRE_TRACE_ID_KEYS
     if len(path) == 2 and path[0] == "spans" and isinstance(path[1], int):
         return key in _WIRE_SPAN_KEYS
-    if path == ("user",) and key == "email_hash":
-        return True
     return False
+
+_EMAIL_HASH_WIRE_RE = re.compile(r"^[0-9a-f]{12}$")
 
 _EMAIL_TEXT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # "PIN 4321" / "pin=4321". A bare 4-digit year or status is left alone.
@@ -1325,6 +1325,12 @@ def _scrub_identity(value: Any) -> Any:
             stack.pop()
             continue
         if isinstance(child, str):
+            if path == ("user",) and key == "email_hash":
+                if _EMAIL_HASH_WIRE_RE.fullmatch(child or ""):
+                    put(clones[id(node)], key, child)
+                else:
+                    put(clones[id(node)], key, _scrub_text(child))
+                continue
             if isinstance(node, dict) and _is_wire_field(path, key):
                 put(clones[id(node)], key, child)
                 continue
