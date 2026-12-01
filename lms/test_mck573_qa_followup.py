@@ -426,6 +426,7 @@ class ImageRetentionTests(QuestionBoardTests):
         prompt_id = self._add("Cap uploads", answer_with="board")
         phone = self._phone(0)
         statuses = []
+        message = ""
         for index in range(30):
             rv = phone.post(
                 f"/api/student/question-board/{prompt_id}/image",
@@ -433,11 +434,14 @@ class ImageRetentionTests(QuestionBoardTests):
                 content_type="multipart/form-data",
             )
             statuses.append(rv.status_code)
+            if rv.status_code == 400 and not message:
+                message = str((rv.get_json() or {}).get("error") or "")
         root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
         files = list(root.rglob("*.jpg"))
         self.assertLessEqual(len(files), self._jpeg_cap(), statuses)
         self.assertIn(400, statuses)
         self.assertTrue(all(code in (200, 400) for code in statuses), statuses)
+        self.assertEqual(message, "You just added a few pictures. Try again in a minute.")
 
     def test_end_class_without_quit_leaves_at_most_the_cap(self) -> None:
         """Close and End Class leave the capped uploads. Quit is not required."""
@@ -566,6 +570,35 @@ class ImageRetentionTests(QuestionBoardTests):
             data={"image": (io.BytesIO(_marked_jpeg(index)), "pic.jpg")},
             content_type="multipart/form-data",
         )
+
+    def test_reupload_of_replaced_picture_stays_pending(self) -> None:
+        """A content-named re-upload is pending again until it is attached.
+
+        A attaches X, then Y, which deletes X. A stores X again. B's upload
+        runs retention and must leave that new X in place so A can attach it.
+        """
+        prompt_id = self._add("Reuse picture", answer_with="board", group=True)
+        phone_a = self._phone(0)
+        phone_b = self._phone(1)
+        first = self._post_marked(phone_a, prompt_id, 7)
+        self.assertEqual(first.status_code, 200, first.get_data(as_text=True)[:300])
+        url_x = str((first.get_json() or {}).get("image_url") or "")
+        self._set_image(phone_a, prompt_id, url_x)
+        second = self._post_marked(phone_a, prompt_id, 8)
+        self.assertEqual(second.status_code, 200, second.get_data(as_text=True)[:300])
+        url_y = str((second.get_json() or {}).get("image_url") or "")
+        self._set_image(phone_a, prompt_id, url_y)
+        self.assertEqual(phone_a.get(url_x).status_code, 404)
+        again = self._post_marked(phone_a, prompt_id, 7)
+        self.assertEqual(again.status_code, 200, again.get_data(as_text=True)[:300])
+        url_again = str((again.get_json() or {}).get("image_url") or "")
+        self.assertEqual(url_again, url_x)
+        self.assertEqual(phone_a.get(url_x).status_code, 200)
+        other = self._post_marked(phone_b, prompt_id, 9)
+        self.assertEqual(other.status_code, 200, other.get_data(as_text=True)[:300])
+        self.assertEqual(phone_a.get(url_x).status_code, 200, "re-upload was pruned")
+        self._set_image(phone_a, prompt_id, url_x)
+        self.assertEqual(phone_a.get(url_x).status_code, 200)
 
     def test_eight_swaps_leave_only_the_current_image(self) -> None:
         """Eight upload-and-set swaps in 30s keep the current JPEG only."""
@@ -1038,7 +1071,12 @@ class QuestionBackgroundJsTests(unittest.TestCase):
             "Your team just added a few pictures. Try again in a minute.",
             ui,
         )
+        self.assertIn(
+            "You just added a few pictures. Try again in a minute.",
+            ui,
+        )
         self.assertIn('tone === "notice"', ui)
+        self.assertIn("normalizedFittedBoardImage", ui)
         self.assertIn("padding-left: 56px", css)
         self.assertIn("padding-bottom: 56px", css)
 
@@ -1073,6 +1111,19 @@ class QuestionBackgroundJsTests(unittest.TestCase):
             chunk = body(routes, name)
             for needle in needles:
                 self.assertNotIn(needle, chunk, f"{name} mentions {needle}")
+
+    def test_drawn_board_image_keeps_source_aspect(self) -> None:
+        """Phone, desktop, and projector draws keep the source aspect."""
+        script = LMS_DIR / "static" / "board_image_aspect.test.mjs"
+        proc = subprocess.run(
+            ["node", str(script)],
+            cwd=str(LMS_DIR / "static"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
     def test_question_image_background_url_still_renders(self) -> None:
         """safeBoardImageUrl keeps /static and https question art."""
@@ -1117,6 +1168,7 @@ _OWN = {
         "test_teammate_attach_keeps_the_other_upload",
         "test_attach_missing_file_is_not_200",
         "test_parallel_upload_and_attach_final_image_resolves",
+        "test_reupload_of_replaced_picture_stays_pending",
         "test_eight_swaps_leave_only_the_current_image",
         "test_team_pending_cap_is_ten",
         "test_seven_swaps_and_parallel_attaches_are_not_refused",

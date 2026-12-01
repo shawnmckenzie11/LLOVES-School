@@ -1692,10 +1692,13 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
    that column, so they stay tappable without a wider overlay. */
 @media (max-width: 719.98px) {
   .qboard-phone .student-canvas {
-    min-height: 12rem;
+    aspect-ratio: 2 / 1;
+    height: auto;
+    min-height: 0;
   }
 
-  /* MCK-573: the toolbar sits in this padding so it does not cover the image. */
+  /* MCK-573: the toolbar sits in this padding so it does not cover the image.
+     The canvas stays 2:1. A min-height here would shrink the width and stretch the picture. */
   .qboard-phone .live-canvas-stage {
     box-sizing: border-box;
     padding-left: 56px;

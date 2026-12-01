@@ -15,6 +15,7 @@ import {
 import {
   applyCanvasBoardBackground,
   drawFittedBoardBackground,
+  drawnBoardImageRect,
   loadBoardBackgroundImage,
 } from "./board_background.js";
 import { featureOn } from "./teacher_features.js";
@@ -752,12 +753,15 @@ export function syncWhiteboardGrid(grid, tiles, hooks) {
  */
 function paintBoardImageRect(ctx, w, h, spec, bitmap) {
   if (!spec || !bitmap) return;
-  const bx = Number(spec.x) * w;
-  const by = Number(spec.y) * h;
-  const bw = Number(spec.w) * w;
-  const bh = Number(spec.h) * h;
-  if (!(bw > 0 && bh > 0)) return;
-  ctx.drawImage(bitmap, bx, by, bw, bh);
+  const placed = drawnBoardImageRect(
+    w,
+    h,
+    BOARD_LOGICAL.width,
+    BOARD_LOGICAL.height,
+    spec
+  );
+  if (!placed) return;
+  ctx.drawImage(bitmap, placed.x, placed.y, placed.w, placed.h);
 }
 
 function paintTile(

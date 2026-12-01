@@ -48,9 +48,14 @@ BOARD_IMAGE_GRACE_SECONDS = 120
 # Solo boards. Team boards use MAX_NEVER_ATTACHED_TEAM_BOARD_IMAGES.
 MAX_UNREFERENCED_BOARD_IMAGES = 5
 MAX_NEVER_ATTACHED_TEAM_BOARD_IMAGES = 10
-BOARD_IMAGE_PENDING_MESSAGE = (
+BOARD_IMAGE_PENDING_TEAM_MESSAGE = (
     "Your team just added a few pictures. Try again in a minute."
 )
+BOARD_IMAGE_PENDING_SOLO_MESSAGE = (
+    "You just added a few pictures. Try again in a minute."
+)
+# Kept for callers that still import the team sentence.
+BOARD_IMAGE_PENDING_MESSAGE = BOARD_IMAGE_PENDING_TEAM_MESSAGE
 BOARD_IMAGE_LOCKS_DIR = "board-image-locks"
 
 
@@ -110,6 +115,19 @@ def pending_board_image_cap(board_key: str) -> int:
     if str(board_key or "").startswith("team:"):
         return MAX_NEVER_ATTACHED_TEAM_BOARD_IMAGES
     return MAX_UNREFERENCED_BOARD_IMAGES
+
+
+def pending_board_image_message(board_key: str) -> str:
+    """The calm refusal when this board is full of never-attached pictures.
+
+    A solo board does not say "your team".
+
+    Args:
+        board_key: ``team:<n>`` or ``solo:<id>``.
+    """
+    if str(board_key or "").startswith("team:"):
+        return BOARD_IMAGE_PENDING_TEAM_MESSAGE
+    return BOARD_IMAGE_PENDING_SOLO_MESSAGE
 
 
 @contextlib.contextmanager
@@ -438,6 +456,136 @@ def _referenced_board_image_filenames(
     )
     return referenced
 
+_PENDING_MARKER_SUFFIX = ".pending"
+
+
+def _pending_marker_path(folder: Path, filename: str) -> Path:
+    """Sidecar that marks a fresh store of one content-named JPEG.
+
+    Args:
+        folder: Confined board directory.
+        filename: Stored basename, such as ``<sha256>.jpg``.
+    """
+    return folder / f".{filename}{_PENDING_MARKER_SUFFIX}"
+
+
+def _mark_image_pending(folder: Path, filename: str) -> None:
+    """Record that this hash was stored again and is waiting to be attached.
+
+    The op log still lists every earlier ``board_image_set`` of this hash.
+    Without this marker, retention treats the new bytes as a replaced
+    picture and deletes them on the next upload.
+
+    Args:
+        folder: Confined board directory.
+        filename: Stored basename.
+    """
+    _pending_marker_path(folder, filename).write_bytes(b"")
+
+
+def _clear_image_pending(folder: Path, filename: str) -> None:
+    """Drop the fresh-store marker once the picture is attached or deleted.
+
+    Args:
+        folder: Confined board directory.
+        filename: Stored basename.
+    """
+    try:
+        _pending_marker_path(folder, filename).unlink()
+    except OSError:
+        pass
+
+
+def _restored_pending_names(folder: Path) -> set[str]:
+    """Filenames stored again after they were attached.
+
+    A marker whose JPEG is gone is removed. Those names are pending, so
+    they use the grace window instead of the replaced-file delete.
+
+    Args:
+        folder: Confined board directory.
+    """
+    found: set[str] = set()
+    if not folder.is_dir():
+        return found
+    suffix = _PENDING_MARKER_SUFFIX
+    for child in folder.iterdir():
+        name = child.name
+        if not (name.startswith(".") and name.endswith(suffix) and child.is_file()):
+            continue
+        filename = name[1 : -len(suffix)]
+        if not _STORED_IMAGE.match(filename):
+            continue
+        if not (folder / filename).is_file():
+            try:
+                child.unlink()
+            except OSError:
+                pass
+            continue
+        found.add(filename)
+    return found
+
+
+def _live_image_name_sets(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    board_key: str,
+    folder: Path,
+) -> tuple[set[str], set[str]]:
+    """Current filenames, and replaced filenames that are still deletable.
+
+    A fresh store drops its hash from the replaced set until the next
+    attach. The caller holds ``board_image_lock``.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Run key for this board.
+        board_key: Destination board.
+        folder: Confined board directory.
+
+    Returns:
+        ``(referenced, replaced)`` basename sets.
+    """
+    referenced, attached = _board_image_filename_sets(
+        school, int(class_id), str(run_key), str(board_key)
+    )
+    return referenced, attached - _restored_pending_names(folder)
+
+
+def _clear_pending_for_attached_ops(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    board_key: str,
+    ops: list[dict[str, Any]],
+) -> None:
+    """A ``board_image_set`` ends the fresh-store grace for that hash.
+
+    The caller holds ``board_image_lock``. The file stays because it is
+    now the current image. The next replacement can delete it at once.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Run key the op is for.
+        board_key: Board the op is for.
+        ops: Ops just stored.
+    """
+    try:
+        folder = board_image_root(school, int(class_id), run_key, board_key)
+    except ValueError:
+        return
+    for op in ops:
+        if not isinstance(op, dict) or str(op.get("type") or "") != "board_image_set":
+            continue
+        parsed = parse_board_image_api_path(str(op.get("url") or ""))
+        if parsed is None:
+            continue
+        _clear_image_pending(folder, str(parsed[3]))
+
+
 def _delete_stale_board_images(
     folder: Path,
     keep_names: set[str],
@@ -476,6 +624,7 @@ def _delete_stale_board_images(
             ):
                 continue
             child.unlink()
+            _clear_image_pending(folder, name)
         except OSError:
             pass
 
@@ -562,8 +711,8 @@ def prune_unreferenced_board_images(
         folder = board_image_root(school, int(class_id), run_key, board_key)
     except ValueError:
         return
-    referenced, attached = _board_image_filename_sets(
-        school, int(class_id), run_key, board_key
+    referenced, attached = _live_image_name_sets(
+        school, int(class_id), run_key, board_key, folder
     )
     _delete_stale_board_images(
         folder,
@@ -679,6 +828,9 @@ def finish_board_image_ops(
             school, int(class_id), str(run_key), str(board_key), ops
         )
         saved = append()
+        _clear_pending_for_attached_ops(
+            school, int(class_id), str(run_key), str(board_key), ops
+        )
         prune_unreferenced_board_images(
             school,
             int(class_id),
@@ -743,8 +895,8 @@ def store_student_board_image(
             written_at=written_at,
         )
         target = folder / stored_name
-        referenced, attached = _board_image_filename_sets(
-            school, int(class_id), run_key, board_key
+        referenced, attached = _live_image_name_sets(
+            school, int(class_id), run_key, board_key, folder
         )
         waiting = [
             path
@@ -752,11 +904,16 @@ def store_student_board_image(
             if path.name not in attached
         ]
         if not target.is_file() and len(waiting) >= pending_board_image_cap(board_key):
-            raise ValueError(BOARD_IMAGE_PENDING_MESSAGE)
+            raise ValueError(pending_board_image_message(board_key))
         if not target.is_file():
             tmp = folder / f".{stored_name}.tmp"
             tmp.write_bytes(encoded)
             os.replace(tmp, target)
+        # A fresh store is pending even when the hash was attached before.
+        # Touch the mtime so the grace window starts now, and drop the
+        # hash from the replaced set until the next attach.
+        os.utime(target, None)
+        _mark_image_pending(folder, stored_name)
     url = (
         f"/api/classes/{int(class_id)}/{BOARD_IMAGES_DIR}/"
         f"{_safe_run_segment(run_key)}/"

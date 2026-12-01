@@ -136,6 +136,66 @@ export function fittedImageRect(width, height, imageW, imageH) {
 }
 
 /**
+ * Fitted picture as fractions of the logical board.
+ *
+ * Upload stores these fractions. Paint uses the same fractions, so the
+ * fit box and the draw box are the logical board, not the CSS box.
+ *
+ * @param {number} boardW Logical board width.
+ * @param {number} boardH Logical board height.
+ * @param {number} imageW Image width.
+ * @param {number} imageH Image height.
+ * @returns {{x: number, y: number, w: number, h: number} | null}
+ */
+export function normalizedFittedBoardImage(boardW, boardH, imageW, imageH) {
+  const bw = Number(boardW);
+  const bh = Number(boardH);
+  const rect = fittedImageRect(bw, bh, imageW, imageH);
+  if (!rect || !(bw > 0 && bh > 0)) return null;
+  return {
+    x: rect.x / bw,
+    y: rect.y / bh,
+    w: rect.w / bw,
+    h: rect.h / bh,
+  };
+}
+
+/**
+ * Where a stored picture is drawn on a destination bitmap.
+ *
+ * The logical board is contain-fitted into the destination with one
+ * scale on both axes, then the stored fractions are applied. A phone
+ * canvas that is not 2:1 still draws the source aspect.
+ *
+ * @param {number} destW Destination bitmap width.
+ * @param {number} destH Destination bitmap height.
+ * @param {number} boardW Logical board width.
+ * @param {number} boardH Logical board height.
+ * @param {{x?: number, y?: number, w?: number, h?: number} | null} spec Stored fractions.
+ * @returns {{x: number, y: number, w: number, h: number} | null}
+ */
+export function drawnBoardImageRect(destW, destH, boardW, boardH, spec) {
+  const dw = Number(destW);
+  const dh = Number(destH);
+  const bw = Number(boardW);
+  const bh = Number(boardH);
+  const sx = Number(spec && spec.x);
+  const sy = Number(spec && spec.y);
+  const sw = Number(spec && spec.w);
+  const sh = Number(spec && spec.h);
+  if (!(dw > 0 && dh > 0 && bw > 0 && bh > 0 && sw > 0 && sh > 0)) return null;
+  const scale = Math.min(dw / bw, dh / bh);
+  const ox = (dw - bw * scale) / 2;
+  const oy = (dh - bh * scale) / 2;
+  return {
+    x: ox + sx * bw * scale,
+    y: oy + sy * bh * scale,
+    w: sw * bw * scale,
+    h: sh * bh * scale,
+  };
+}
+
+/**
  * True when a question payload uses its image only as the board background.
  *
  * @param {any} content Student- or staff-facing question payload.

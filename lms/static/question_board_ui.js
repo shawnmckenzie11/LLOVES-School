@@ -18,7 +18,7 @@ import {
 } from "./live_whiteboard.js";
 import {
   applyCanvasBoardBackground,
-  fittedImageRect,
+  normalizedFittedBoardImage,
   safeStudentBoardImageUrl,
 } from "./board_background.js";
 import { mountTeacherGrid } from "./formative_live_board.js";
@@ -683,23 +683,26 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       if (!upload.ok || !data.image_url) {
         const message = String(data.error || "Image upload failed.");
         const calm =
-          message === "Your team just added a few pictures. Try again in a minute.";
+          message === "Your team just added a few pictures. Try again in a minute." ||
+          message === "You just added a few pictures. Try again in a minute.";
         showLine(root, message, calm ? "notice" : "error");
         return;
       }
-      const rect = fittedImageRect(
-        canvas.width,
-        canvas.height,
+      const boardW = Number(canvas.dataset.logicalWidth) || 720;
+      const boardH = Number(canvas.dataset.logicalHeight) || 360;
+      const normRect = normalizedFittedBoardImage(
+        boardW,
+        boardH,
         encoded.width,
         encoded.height
       );
-      if (!rect) return;
+      if (!normRect) return;
       const norm = {
         url: safeStudentBoardImageUrl(data.image_url),
-        x: rect.x / canvas.width,
-        y: rect.y / canvas.height,
-        w: rect.w / canvas.width,
-        h: rect.h / canvas.height,
+        x: normRect.x,
+        y: normRect.y,
+        w: normRect.w,
+        h: normRect.h,
       };
       board.setBoardImage?.(norm, true);
       board.rememberBoardImageUndo?.(norm);

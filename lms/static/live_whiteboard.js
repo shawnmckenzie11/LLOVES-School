@@ -1,5 +1,5 @@
 import { wireFormativeWhiteboard, colorForOwner, cursorChipInkStyle } from "./whiteboard_formative.js";
-import { fittedImageRect, loadBoardBackgroundImage, safeStudentBoardImageUrl } from "./board_background.js";
+import { drawnBoardImageRect, loadBoardBackgroundImage, safeStudentBoardImageUrl } from "./board_background.js";
 
 const KATEX_LOCAL = "/static/vendor/katex";
 const KATEX_CDN = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist";
@@ -1695,12 +1695,15 @@ export function bindWhiteboard(canvas, opts = {}) {
     ctx.fillStyle = "#f5f5f5";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     if (!boardImage || !boardImageBitmap) return;
-    const bx = Number(boardImage.x) * logicalW;
-    const by = Number(boardImage.y) * logicalH;
-    const bw = Number(boardImage.w) * logicalW;
-    const bh = Number(boardImage.h) * logicalH;
-    if (!(bw > 0 && bh > 0)) return;
-    ctx.drawImage(boardImageBitmap, bx, by, bw, bh);
+    const placed = drawnBoardImageRect(
+      canvas.width,
+      canvas.height,
+      logicalW,
+      logicalH,
+      boardImage
+    );
+    if (!placed) return;
+    ctx.drawImage(boardImageBitmap, placed.x, placed.y, placed.w, placed.h);
   };
 
   const setBoardImage = (raw, mine = false) => {
