@@ -536,11 +536,18 @@ async function paintBoard(classId, boardKey, canvas, backgroundUrl, done) {
     board = null;
   }
   const { paintBoardView } = await import("./formative_live_board.js");
+  const view = board?.canvas_view || {};
   let image = null;
+  let studentBitmap = null;
+  const bg = await import("./board_background.js");
   if (backgroundUrl) {
-    const { loadBoardBackgroundImage } = await import("./board_background.js");
-    image = await loadBoardBackgroundImage(backgroundUrl).catch(() => null);
+    image = await bg.loadBoardBackgroundImage(backgroundUrl).catch(() => null);
   }
-  paintBoardView(canvas, board?.canvas_view || {}, image);
+  const spec = view && typeof view.board_image === "object" ? view.board_image : null;
+  const studentUrl = bg.safeStudentBoardImageUrl(spec?.url);
+  if (studentUrl) {
+    studentBitmap = await bg.loadBoardBackgroundImage(studentUrl).catch(() => null);
+  }
+  paintBoardView(canvas, view, image, studentBitmap);
   done(board || {});
 }

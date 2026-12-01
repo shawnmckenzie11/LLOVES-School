@@ -14,9 +14,9 @@ import {
 } from "./live_whiteboard.js";
 import {
   applyCanvasBoardBackground,
-  drawFittedBoardBackground,
-  drawnBoardImageRect,
   loadBoardBackgroundImage,
+  paintBoardLayers,
+  safeStudentBoardImageUrl,
 } from "./board_background.js";
 import { featureOn } from "./teacher_features.js";
 
@@ -356,9 +356,9 @@ export function tileBitmapSize(width = 320) {
  * @param {any} view ``{strokes, texts, equations}`` from a stored copy.
  * @param {HTMLImageElement | null} [background]
  */
-export function paintBoardView(canvas, view, background = null) {
+export function paintBoardView(canvas, view, background = null, studentBitmap = null) {
   const bag = foldGalleryInk(null, { snapshot: true, canvas_view: view || {} }, STUDENT_INK);
-  const studentImage =
+  const studentSpec =
     view && typeof view.board_image === "object" ? view.board_image : null;
   paintTile(
     canvas,
@@ -367,7 +367,8 @@ export function paintBoardView(canvas, view, background = null) {
     STUDENT_INK,
     background,
     bag.equations,
-    studentImage
+    studentSpec,
+    studentBitmap
   );
 }
 
@@ -641,7 +642,7 @@ export function inkContentStamp(strokes, texts, equations) {
  *   equations?: Record<string, any>,
  * }>} tiles
  * @param {{
- *   paint: (canvas: HTMLCanvasElement, strokes: Record<string, any>, texts: Record<string, any>, equations: Record<string, any>) => void,
+ *   paint: (canvas: HTMLCanvasElement, strokes: Record<string, any>, texts: Record<string, any>, equations: Record<string, any>, boardImage?: any) => void,
  *   onOpen?: (key: string) => void,
  * }} hooks
  * @returns {{painted: string[], kept: string[]}}
@@ -718,7 +719,13 @@ export function syncWhiteboardGrid(grid, tiles, hooks) {
       const stamp = String(tile.stamp || "");
       if (stage.dataset.inkStamp === stamp) kept.push(key);
       else {
-        hooks.paint(stage, tile.strokes || {}, tile.texts || {}, tile.equations || {});
+        hooks.paint(
+          stage,
+          tile.strokes || {},
+          tile.texts || {},
+          tile.equations || {},
+          tile.boardImage || null
+        );
         stage.dataset.inkStamp = stamp;
         painted.push(key);
       }
@@ -751,39 +758,54 @@ export function syncWhiteboardGrid(grid, tiles, hooks) {
  * @param {HTMLImageElement | null} [background]
  * @param {Record<string, any>} [equations]
  */
-function paintBoardImageRect(ctx, w, h, spec, bitmap) {
-  if (!spec || !bitmap) return;
-  const placed = drawnBoardImageRect(
-    w,
-    h,
-    BOARD_LOGICAL.width,
-    BOARD_LOGICAL.height,
-    spec
-  );
-  if (!placed) return;
-  ctx.drawImage(bitmap, placed.x, placed.y, placed.w, placed.h);
+/** @type {Map<string, HTMLImageElement | null>} */
+const tileStudentPhotoCache = new Map();
+
+/**
+ * Load one student's board photo for a tile thumbnail.
+ *
+ * @param {string} boardKey
+ * @param {{url?: string} | null | undefined} spec
+ * @returns {Promise<HTMLImageElement | null>}
+ */
+function loadTileStudentPhoto(boardKey, spec) {
+  const url = safeStudentBoardImageUrl(spec?.url);
+  if (!url) return Promise.resolve(null);
+  const cacheKey = `${boardKey}\n${url}`;
+  if (tileStudentPhotoCache.has(cacheKey)) {
+    return Promise.resolve(tileStudentPhotoCache.get(cacheKey) || null);
+  }
+  const pending = loadBoardBackgroundImage(url).then((image) => {
+    tileStudentPhotoCache.set(cacheKey, image);
+    return image;
+  });
+  return pending;
 }
 
-function paintTile(
+export function paintTile(
   canvas,
   strokes,
   texts,
   fallbackColor,
-  background = null,
+  questionImage = null,
   equations = {},
-  boardImage = null
+  studentSpec = null,
+  studentBitmap = null
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
-  ctx.fillStyle = "#f5f5f5";
-  ctx.fillRect(0, 0, w, h);
-  if (boardImage && background) {
-    paintBoardImageRect(ctx, w, h, boardImage, background);
-  } else {
-    drawFittedBoardBackground(ctx, w, h, background);
-  }
+  paintBoardLayers(
+    ctx,
+    w,
+    h,
+    BOARD_LOGICAL.width,
+    BOARD_LOGICAL.height,
+    questionImage,
+    studentSpec,
+    studentBitmap
+  );
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   ctx.lineWidth = 2;
@@ -1190,7 +1212,8 @@ export function mountTeacherGrid(root, options = {}) {
    */
   function tileInkStamp(key) {
     const bag = ink[key] || emptyInk();
-    return inkContentStamp(bag.strokes, bag.texts, bag.equations);
+    const url = safeStudentBoardImageUrl(bag.board_image?.url) || "";
+    return `${inkContentStamp(bag.strokes, bag.texts, bag.equations)}|${url}`;
   }
 
   /**
@@ -1220,6 +1243,7 @@ export function mountTeacherGrid(root, options = {}) {
           strokes: bag.strokes,
           texts: bag.texts,
           equations: bag.equations,
+          boardImage: bag.board_image || null,
         };
       }),
       {
@@ -1228,9 +1252,29 @@ export function mountTeacherGrid(root, options = {}) {
          * @param {Record<string, any>} strokes
          * @param {Record<string, any>} texts
          * @param {Record<string, any>} equations
+         * @param {any} [studentSpec]
          */
-        paint(stage, strokes, texts, equations) {
-          paintTile(stage, strokes, texts, STUDENT_INK, boardBackgroundImage, equations);
+        paint(stage, strokes, texts, equations, studentSpec = null) {
+          const key = stage.closest(".wb-live-tile")?.dataset?.boardKey || "";
+          const draw = (bitmap) => {
+            paintTile(
+              stage,
+              strokes,
+              texts,
+              STUDENT_INK,
+              boardBackgroundImage,
+              equations,
+              studentSpec,
+              bitmap
+            );
+          };
+          draw(null);
+          if (studentSpec?.url) {
+            void loadTileStudentPhoto(key, studentSpec).then((bitmap) => {
+              if (stage.dataset.inkStamp !== tileInkStamp(key)) return;
+              draw(bitmap);
+            });
+          }
         },
         /**
          * @param {string} key
@@ -1265,6 +1309,7 @@ export function mountTeacherGrid(root, options = {}) {
         void loadBoardBackgroundImage(boardBackgroundUrl).then((image) => {
           boardBackgroundImage = image;
           applyCanvasBoardBackground(canvas, boardBackgroundUrl);
+          board.setQuestionBackground?.(boardBackgroundUrl);
           for (const button of grid.querySelectorAll(".wb-live-tile")) {
             if (!(button instanceof HTMLButtonElement)) continue;
             const tileCanvas = button.querySelector("canvas");
@@ -1280,6 +1325,7 @@ export function mountTeacherGrid(root, options = {}) {
       } else if (hadBackground) {
         backgroundCleared = true;
         applyCanvasBoardBackground(canvas, "");
+        board.setQuestionBackground?.("");
       }
     }
     if (context) context.textContent = String(payload.context || "");
@@ -1440,6 +1486,7 @@ export function mountTeacherGrid(root, options = {}) {
     const tile = tiles.find((row) => String(row.board_key || "") === openKey);
     paintPanelCopy(tile);
     applyCanvasBoardBackground(canvas, boardBackgroundUrl);
+    board.setQuestionBackground?.(boardBackgroundUrl);
     applyPanelLegend([]);
     paintGrid(tiles);
     paintShowButton();

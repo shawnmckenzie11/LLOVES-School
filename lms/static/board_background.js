@@ -99,14 +99,67 @@ export function loadBoardBackgroundImage(imageUrl) {
  * @param {number} height Pixel height of the canvas backing store.
  * @param {HTMLImageElement | null} image Loaded background image.
  */
-export function drawFittedBoardBackground(ctx, width, height, image) {
+/** Neutral board fill under question art and student photos. */
+export const BOARD_BASE_FILL = "#f5f5f5";
+
+/** Edge around a placed student photo. */
+export const BOARD_PHOTO_EDGE = "#d0d0d0";
+
+/**
+ * Paint the layers under ink: grey fill, optional question art, optional student photo.
+ *
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {number} width Backing-store width.
+ * @param {number} height Backing-store height.
+ * @param {number} logicalW Logical board width for student photo placement.
+ * @param {number} logicalH Logical board height for student photo placement.
+ * @param {HTMLImageElement | null | undefined} questionImage Question background bitmap.
+ * @param {{x?: number, y?: number, w?: number, h?: number} | null | undefined} studentSpec Stored photo fractions.
+ * @param {HTMLImageElement | null | undefined} studentBitmap Loaded student photo.
+ */
+export function paintBoardLayers(
+  ctx,
+  width,
+  height,
+  logicalW,
+  logicalH,
+  questionImage,
+  studentSpec,
+  studentBitmap
+) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = BOARD_BASE_FILL;
   ctx.fillRect(0, 0, width, height);
-  if (!image || !image.naturalWidth || !image.naturalHeight) return;
-  const rect = fittedImageRect(width, height, image.naturalWidth, image.naturalHeight);
-  if (!rect) return;
-  ctx.drawImage(image, rect.x, rect.y, rect.w, rect.h);
+  if (questionImage && questionImage.naturalWidth > 0 && questionImage.naturalHeight > 0) {
+    const rect = fittedImageRect(
+      width,
+      height,
+      questionImage.naturalWidth,
+      questionImage.naturalHeight
+    );
+    if (rect) ctx.drawImage(questionImage, rect.x, rect.y, rect.w, rect.h);
+  }
+  if (studentSpec && studentBitmap && studentBitmap.naturalWidth > 0 && studentBitmap.naturalHeight > 0) {
+    const placed = drawnBoardImageRect(width, height, logicalW, logicalH, studentSpec);
+    if (placed) {
+      ctx.drawImage(studentBitmap, placed.x, placed.y, placed.w, placed.h);
+      ctx.strokeStyle = BOARD_PHOTO_EDGE;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(placed.x + 0.5, placed.y + 0.5, placed.w - 1, placed.h - 1);
+    }
+  }
+}
+
+/**
+ * Draw a fitted question background bitmap, then leave the context ready for ink.
+ *
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {number} width Pixel width of the canvas backing store.
+ * @param {number} height Pixel height of the canvas backing store.
+ * @param {HTMLImageElement | null} image Loaded background image.
+ */
+export function drawFittedBoardBackground(ctx, width, height, image) {
+  paintBoardLayers(ctx, width, height, width, height, image, null, null);
 }
 
 /**

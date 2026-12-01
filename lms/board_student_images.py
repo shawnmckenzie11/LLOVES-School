@@ -348,6 +348,7 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
     if max(w, h) > MAX_PIXEL_DIMENSION:
         raise ValueError(f"image is too large ({MAX_PIXEL_DIMENSION}px max on a side)")
     image = ImageOps.exif_transpose(image)
+    w, h = image.size
     image = image.convert("RGB")
     long_side = max(w, h)
     if long_side > LONG_SIDE_PX:
@@ -356,7 +357,7 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
         nh = max(1, int(round(h * scale)))
         image = image.resize((nw, nh), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=88, optimize=True)
+    image.save(buf, format="JPEG", quality=88)
     out = buf.getvalue()
     if len(out) > MAX_UPLOAD_BYTES:
         raise ValueError("image is too large after processing (1 MB max)")

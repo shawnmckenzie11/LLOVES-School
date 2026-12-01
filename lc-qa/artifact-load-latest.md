@@ -37,18 +37,18 @@ Group Q team checks and the session timer used the same full rebuild.
 | Verdict | **PASS** |
 | Class | 16 students + teacher |
 | In-flight cap | 2 (harness; production threads are 8) |
-| Wall | 394 ms |
+| Wall | 316 ms |
 | `game_state` calls | 35 (budget 80) |
 | HTTP | media:200=16, mint:200=1, preview:200=16, staff-media:200=1, staff-state:200=1, state:200=16 |
 
 | Path | n | med ms | p95 ms | max ms |
 |---|---:|---:|---:|---:|
-| media | 16 | 1 | 2 | 2 |
-| mint | 1 | 74 | 74 | 74 |
-| preview | 16 | 7 | 8 | 8 |
-| staff-media | 1 | 8 | 8 | 8 |
-| staff-state | 1 | 60 | 60 | 60 |
-| state | 16 | 31 | 36 | 36 |
+| media | 16 | 1 | 1 | 1 |
+| mint | 1 | 36 | 36 | 36 |
+| preview | 16 | 4 | 6 | 7 |
+| staff-media | 1 | 4 | 4 | 4 |
+| staff-state | 1 | 27 | 27 | 27 |
+| state | 16 | 27 | 36 | 37 |
 
 ### Errors
 

@@ -405,6 +405,8 @@ class StudentStateEnvelopeTests(unittest.TestCase):
 
     def setUp(self) -> None:
         """App with a live class and a joined student, SDK sampling at 1."""
+        self._saved_argv = sys.argv[:]
+        sys.argv = ["python", "-m", "unittest", "discover"]
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
         self.app = create_app(db_path=root / "lloves.sqlite", data_dir=root, testing=True)
@@ -455,6 +457,7 @@ class StudentStateEnvelopeTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         """Stop Sentry and close the db."""
+        sys.argv = self._saved_argv
         sentry_sdk.flush()
         sentry_sdk.get_client().close()
         sentry_sdk.init()
