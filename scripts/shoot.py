@@ -5204,9 +5204,24 @@ def prepare_mck581_catchup(path: Path) -> dict[str, object]:
     school.end_live_class_session(session_id, record_participation=True)
     with school._lock:
         link = school.conn.execute(
-            "SELECT id, run_key FROM catchup_links WHERE class_id = ? ORDER BY id DESC LIMIT 1",
+            """
+            SELECT id, run_key FROM catchup_links
+            WHERE class_id = ? AND live_module = 'M1' AND live_slot = 'C2'
+              AND COALESCE(is_test, 0) = 0
+            """            ,
             (class_id,),
         ).fetchone()
+        if link is None:
+            sess = school.conn.execute(
+                "SELECT run_key FROM live_class_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if sess is None:
+                raise SystemExit("catch-up link missing after MCK-581 seed")
+            link = school.conn.execute(
+                "SELECT id, run_key FROM catchup_links WHERE class_id = ? AND run_key = ?",
+                (class_id, str(sess["run_key"])),
+            ).fetchone()
         if link is None:
             raise SystemExit("catch-up link missing after MCK-581 seed")
         run_key_row = str(link["run_key"])
@@ -5215,7 +5230,11 @@ def prepare_mck581_catchup(path: Path) -> dict[str, object]:
             (class_id, MCK581_CATCHUP_TOKEN, int(link["id"])),
         )
         school.conn.execute(
-            "UPDATE catchup_links SET token = ?, is_open = 1 WHERE id = ?",
+            """
+            UPDATE catchup_links
+            SET token = ?, is_open = 1, closed_at = NULL
+            WHERE id = ?
+            """,
             (MCK581_CATCHUP_TOKEN, int(link["id"])),
         )
         school.conn.execute(
