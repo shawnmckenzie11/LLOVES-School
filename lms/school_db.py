@@ -54600,7 +54600,8 @@ class SchoolDB(LovesDB):
         back on the list, and deletes that run's attendance and
         participation in the same transaction. Another run of this class
         is left. The live session shell and catch-up link stay. A later
-        End with a new run key shows again.
+        End with a new run key shows again. Saved copies for this run
+        lose their image pointer; a copy with no other content is removed.
 
         Args:
             class_id: Game-show ``classes.id``.
@@ -54667,9 +54668,16 @@ class SchoolDB(LovesDB):
                     self.conn.execute("COMMIT")
         self._drop_presence_sessions(session_ids)
         try:
-            from board_student_images import purge_board_images_for_run_family
+            from board_student_images import (
+                clear_deleted_run_copy_images,
+                purge_board_images_for_run_family,
+            )
         except ImportError:
-            from lms.board_student_images import purge_board_images_for_run_family
+            from lms.board_student_images import (
+                clear_deleted_run_copy_images,
+                purge_board_images_for_run_family,
+            )
+        clear_deleted_run_copy_images(self, int(class_id), key)
         purge_board_images_for_run_family(self, int(class_id), key)
         logger.info(
             "lesson slides delete purged participation=%s engagement=%s "

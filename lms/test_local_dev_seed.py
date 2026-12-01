@@ -24,6 +24,7 @@ from local_dev_seed import (  # noqa: E402
     LOCAL_DEV_PICKER_EMAILS,
     LOCAL_DEV_SHAWN_EMAIL,
     LOCAL_DEV_STAFF_EMAIL,
+    LOCAL_DEV_UNJOINED_SEAT,
     seed_local_dev_school,
 )
 
@@ -129,6 +130,45 @@ class LocalDevSeedTests(unittest.TestCase):
         self.assertEqual(str(row.get("offering_code") or row.get("course_code")), "MCF3M")
         maple = self.school.game.find_student_by_codename(int(row["id"]), "Maple")
         self.assertIsNotNone(maple)
+
+    def test_unjoined_fixture_seat_joins_when_maple_is_already_in(self) -> None:
+        """Student 1 is on the roster and has not joined the live class.
+
+        Headless shots use this name with the live session code. Maple is
+        already in class, so the same code returns 409 for Maple and lets
+        Student 1 through to the mood screen.
+        """
+        shawn = self.school.get_user_by_email(LOCAL_DEV_SHAWN_EMAIL)
+        assert shawn is not None
+        classes = self.school.list_staff_classes(int(shawn["id"]))
+        class_id = int(classes[0]["id"])
+        seat = self.school.game.find_student_by_codename(
+            class_id, LOCAL_DEV_UNJOINED_SEAT
+        )
+        self.assertIsNotNone(seat)
+        live = self.school.start_live_class_session(class_id, int(shawn["id"]))
+        code = str(live["session_code"])
+        self.assertTrue(code)
+        first = self.client.post(
+            "/auth/student-code",
+            data={"code": code, "name": "Maple"},
+            follow_redirects=False,
+        )
+        self.assertEqual(first.status_code, 302, first.get_data(as_text=True)[:300])
+        again = self.app.test_client().post(
+            "/auth/student-code",
+            data={"code": code, "name": "Maple"},
+            follow_redirects=False,
+        )
+        self.assertEqual(again.status_code, 409)
+        self.assertIn("already in class", again.get_data(as_text=True))
+        fresh = self.app.test_client().post(
+            "/auth/student-code",
+            data={"code": code, "name": LOCAL_DEV_UNJOINED_SEAT},
+            follow_redirects=False,
+        )
+        self.assertEqual(fresh.status_code, 302, fresh.get_data(as_text=True)[:400])
+        self.assertIn("/student/mood", fresh.headers.get("Location", ""))
 
     def test_teacher_participation_tab_and_grid_show_m1_module_data(self) -> None:
         """MCK-220: stock seed M1 individual participation lives on the Participation tab."""

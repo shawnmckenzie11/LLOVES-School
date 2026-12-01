@@ -6,9 +6,12 @@ import ast
 import hashlib
 import io
 import json
+import multiprocessing
 import sqlite3
 import subprocess
+import threading
 import unittest
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,42 @@ def _main_v2(run_key: str, board_key: str) -> str:
     """Digest main stored for render v2: ``v2\\0run\\0board`` and nothing after."""
     raw = f"v2\0{run_key}\0{board_key}".encode()
     return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _parallel_board_upload(payload: tuple[str, str, int, str, str, bytes]) -> tuple[int, str]:
+    """Upload one JPEG to a shared team board from its own process.
+
+    A separate process matches a gunicorn worker: it has its own database
+    connection and races the other uploads on the same board folder.
+
+    Args:
+        payload: Database path, data dir, class id, run key, board key, JPEG.
+
+    Returns:
+        HTTP-style status and the image URL, or the error text.
+    """
+    db_path, data_dir, class_id, run_key, board_key, jpeg = payload
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
+
+    class _BoardSchool:
+        """Just enough of a school for ``store_student_board_image``."""
+
+    school = _BoardSchool()
+    school.conn = conn
+    school.data_dir = Path(data_dir)
+    school.db_path = Path(db_path)
+    school._lock = threading.Lock()
+    school.boards = None
+    try:
+        saved = store_student_board_image(
+            school, int(class_id), run_key, board_key, jpeg
+        )
+    except Exception as exc:  # noqa: BLE001 - the test records the 500
+        return 500, f"{type(exc).__name__}: {exc}"
+    finally:
+        conn.close()
+    return 200, str(saved.get("image_url") or "")
 
 
 def _image_op(url: str) -> dict[str, Any]:
@@ -177,6 +216,88 @@ class ImageRetentionTests(QuestionBoardTests):
         self.assertEqual(phone.get(first).status_code, 404)
         self.assertEqual(phone.get(second).status_code, 200)
 
+    def test_parallel_team_uploads_keep_every_ok_file(self) -> None:
+        """Six simultaneous uploads to one team board keep every 200 file.
+
+        Each upload runs in its own process, the way gunicorn workers share
+        a board folder. Retention then leaves exactly the current image and
+        the submitted copy.
+        """
+        prompt_id = self._add("Parallel team", answer_with="board", group=True)
+        phone = self._phone(0)
+        probe = self._upload(phone, prompt_id, (9, 9, 9))
+        board_seg = probe.rstrip("/").split("/")[-2]
+        board_key = board_seg.replace("~", ":", 1)
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
+        colors = (
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 0),
+            (0, 255, 255),
+            (255, 0, 255),
+        )
+        payloads = [
+            (
+                str(self.school.db_path),
+                str(self.school.data_dir),
+                int(self.class_id),
+                run_key,
+                board_key,
+                _jpeg(color),
+            )
+            for color in colors
+        ]
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=6, mp_context=context) as pool:
+            results = list(pool.map(_parallel_board_upload, payloads))
+        self.assertEqual([status for status, _url in results], [200] * 6, results)
+        urls = [url for _status, url in results]
+        self.assertEqual(len(set(urls)), 6)
+        for url in urls:
+            self.assertEqual(phone.get(url).status_code, 200, url)
+        submitted = {
+            "strokes": [{"id": "c0", "points": [[0.1, 0.2]]}],
+            "texts": [],
+            "board_image": {
+                "url": urls[0],
+                "x": 0.1,
+                "y": 0.1,
+                "w": 0.4,
+                "h": 0.3,
+            },
+        }
+        raw = json.dumps(submitted, separators=(",", ":"), sort_keys=True)
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO board_answer_copies (
+                    class_id, run_key, board_key, strokes_json, byte_size,
+                    text, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', ?)
+                """,
+                (
+                    self.class_id,
+                    run_key,
+                    board_key,
+                    raw,
+                    len(raw.encode("utf-8")),
+                    "2026-11-30T00:00:00+00:00",
+                ),
+            )
+            self.school.conn.commit()
+        self._set_image(phone, prompt_id, urls[1])
+        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
+        names = sorted(path.name for path in root.rglob("*.jpg"))
+        self.assertEqual(
+            names,
+            sorted(url.rstrip("/").split("/")[-1] for url in urls[:2]),
+        )
+        self.assertEqual(phone.get(urls[0]).status_code, 200)
+        self.assertEqual(phone.get(urls[1]).status_code, 200)
+        for url in urls[2:]:
+            self.assertEqual(phone.get(url).status_code, 404, url)
 
 class ClassImagePurgeTests(QuestionBoardTests):
     """Permanent class delete clears the class folder; a session delete does not."""
@@ -202,17 +323,59 @@ class ClassImagePurgeTests(QuestionBoardTests):
         self.assertEqual(session_left, [])
 
     def test_lesson_slides_delete_purges_run_images_and_row(self) -> None:
-        """Removing a Lesson Slides entry deletes that run's files and the row."""
+        """Lesson Slides delete drops dangling image pointers on copy rows.
+
+        An image-only copy for the deleted run is removed. A copy that
+        still has ink keeps its row with ``board_image`` cleared. Another
+        run's copy and file stay.
+        """
         prompt_id = self._add("Slides purge", answer_with="board")
         base, _gen = self.school._live_board_base_run_key(self.session_id)
         run_key = question_run_key(base, prompt_id)
-        store_student_board_image(
+        image_only = store_student_board_image(
             self.school, self.class_id, run_key, "solo:1", _jpeg((7, 8, 9))
         )
-        store_student_board_image(
+        with_ink = store_student_board_image(
+            self.school, self.class_id, run_key, "solo:2", _jpeg((8, 7, 6))
+        )
+        other = store_student_board_image(
             self.school, self.class_id, "other-run", "solo:1", _jpeg((9, 8, 7))
         )
+
+        def _copy(run: str, board: str, url: str, *, strokes: list[dict[str, Any]]) -> None:
+            """Insert one saved copy that points at ``url``."""
+            blob = {
+                "board_image": {"url": url, "x": 0.1, "y": 0.1, "w": 0.4, "h": 0.3},
+                "strokes": strokes,
+                "texts": [],
+            }
+            raw = json.dumps(blob, separators=(",", ":"), sort_keys=True)
+            self.school.conn.execute(
+                """
+                INSERT INTO board_answer_copies (
+                    class_id, run_key, board_key, strokes_json, byte_size,
+                    text, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', ?)
+                """,
+                (
+                    self.class_id,
+                    run,
+                    board,
+                    raw,
+                    len(raw.encode("utf-8")),
+                    "2026-11-30T00:00:00+00:00",
+                ),
+            )
+
         with self.school._lock:
+            _copy(run_key, "solo:1", str(image_only["image_url"]), strokes=[])
+            _copy(
+                run_key,
+                "solo:2",
+                str(with_ink["image_url"]),
+                strokes=[{"id": "c0", "points": [[0.1, 0.2]]}],
+            )
+            _copy("other-run", "solo:1", str(other["image_url"]), strokes=[])
             self.school._upsert_lesson_slides_latest_unlocked(
                 self.session_id,
                 class_id=self.class_id,
@@ -226,15 +389,34 @@ class ClassImagePurgeTests(QuestionBoardTests):
             self.school.conn.commit()
         self.school.delete_lesson_slides_entry(self.class_id, "M1", "C2", True, base)
         with self.school._lock:
-            row = self.school.conn.execute(
+            gone = self.school.conn.execute(
                 """
-                SELECT 1 FROM lesson_slides_latest
-                WHERE class_id = ? AND live_module = 'M1' AND live_slot = 'C2'
-                  AND is_test = 1 AND run_key = ?
+                SELECT id FROM board_answer_copies
+                WHERE class_id = ? AND run_key = ? AND board_key = 'solo:1'
                 """,
-                (self.class_id, base),
+                (self.class_id, run_key),
             ).fetchone()
-        self.assertIsNone(row)
+            kept = self.school.conn.execute(
+                """
+                SELECT strokes_json FROM board_answer_copies
+                WHERE class_id = ? AND run_key = ? AND board_key = 'solo:2'
+                """,
+                (self.class_id, run_key),
+            ).fetchone()
+            untouched = self.school.conn.execute(
+                """
+                SELECT strokes_json FROM board_answer_copies
+                WHERE class_id = ? AND run_key = 'other-run' AND board_key = 'solo:1'
+                """,
+                (self.class_id,),
+            ).fetchone()
+        self.assertIsNone(gone)
+        self.assertIsNotNone(kept)
+        kept_blob = json.loads(str(kept["strokes_json"]))
+        self.assertNotIn("board_image", kept_blob)
+        self.assertEqual(len(kept_blob.get("strokes") or []), 1)
+        self.assertIsNotNone(untouched)
+        self.assertIn("board_image", json.loads(str(untouched["strokes_json"])))
         root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
         session_left = [
             path for path in root.rglob("*.jpg") if "other-run" not in path.parts
@@ -386,6 +568,7 @@ _OWN = {
     ImageRetentionTests: {
         "test_replaced_upload_deletes_previous_file",
         "test_resubmit_after_reopen_leaves_no_orphan",
+        "test_parallel_team_uploads_keep_every_ok_file",
     },
     ClassImagePurgeTests: {
         "test_session_delete_keeps_another_runs_image",

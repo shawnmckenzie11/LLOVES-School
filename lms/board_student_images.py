@@ -7,12 +7,16 @@ board stores only the public URL and a normalized contain-fit rect.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import io
 import os
 import re
 import struct
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +40,63 @@ BOARD_IMAGE_API_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 MAX_PIXEL_AREA = MAX_PIXEL_DIMENSION * MAX_PIXEL_DIMENSION
+
+
+
+_BOARD_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_BOARD_THREAD_GUARD = threading.Lock()
+
+
+def _board_thread_lock(key: str) -> threading.Lock:
+    """Return the in-process lock for one class board.
+
+    ``fcntl.flock`` is owned by the process, so threads in one gunicorn
+    worker need this as well as the file lock.
+
+    Args:
+        key: ``class_id`` plus the safe board segment.
+    """
+    with _BOARD_THREAD_GUARD:
+        lock = _BOARD_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _BOARD_THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def board_image_lock(school: Any, class_id: int, board_key: str):
+    """Serialize image writes and stale deletes for one class board.
+
+    Gunicorn workers are separate processes, so this takes an exclusive
+    ``fcntl.flock`` on a lock file outside the image tree. Threads in the
+    worker that already holds that flock also take a ``threading.Lock``.
+    A purge of ``board-images/`` does not remove the lock file.
+
+    Args:
+        school: Open school database. ``data_dir`` is the lock parent.
+        class_id: ``classes.id``.
+        board_key: Destination board, such as ``team:0``.
+    """
+    key = f"{int(class_id)}:{_safe_board_segment(board_key)}"
+    thread_lock = _board_thread_lock(key)
+    thread_lock.acquire()
+    handle = None
+    try:
+        data = Path(getattr(school, "data_dir", "") or "")
+        if str(data):
+            lock_dir = data / "board-image-locks" / str(int(class_id))
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            handle = open(lock_dir / f"{_safe_board_segment(board_key)}.lock", "a+")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if handle is not None:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
+        thread_lock.release()
 
 
 def _safe_board_segment(board_key: str) -> str:
@@ -285,21 +346,32 @@ def _referenced_board_image_filenames(
                         keep.add(str(parsed[3]))
     return keep
 
-def _delete_stale_board_images(folder: Path, keep_names: set[str]) -> None:
-    """Remove every stored JPEG in a board folder except names in ``keep_names``.
+def _delete_stale_board_images(
+    folder: Path, keep_names: set[str], *, not_after: float | None = None
+) -> None:
+    """Remove stored JPEGs this request is allowed to replace.
+
+    Temp writes (a leading dot or a ``.tmp`` suffix) are never removed.
+    A file newer than ``not_after`` belongs to a later request and stays.
 
     Args:
         folder: Confined board directory.
-        keep_names: Basenames to retain.
+        keep_names: Basenames to retain (current image and submitted copy).
+        not_after: POSIX time of this request's write. Later files stay.
     """
     if not folder.is_dir():
         return
     for child in folder.iterdir():
         if not child.is_file():
             continue
-        if child.name in keep_names:
+        name = child.name
+        if name in keep_names:
+            continue
+        if name.startswith(".") or name.endswith(".tmp"):
             continue
         try:
+            if not_after is not None and child.stat().st_mtime > not_after:
+                continue
             child.unlink()
         except OSError:
             pass
@@ -342,15 +414,17 @@ def store_student_board_image(
     digest = hashlib.sha256(encoded).hexdigest()
     stored_name = f"{digest}{ext}"
     folder = board_image_root(school, int(class_id), run_key, board_key)
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / stored_name
-    if not target.is_file():
-        tmp = folder / f".{stored_name}.tmp"
-        tmp.write_bytes(encoded)
-        os.replace(tmp, target)
-    keep = {stored_name}
-    keep |= _referenced_board_image_filenames(school, int(class_id), run_key, board_key)
-    _delete_stale_board_images(folder, keep)
+    # Uploads do not delete sibling files. Another request's JPEG or
+    # ``.tmp`` can still be the file a 200 response just returned.
+    # ``retain_board_images`` removes unreferenced images after the board
+    # records the current image or the submitted copy.
+    with board_image_lock(school, int(class_id), board_key):
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / stored_name
+        if not target.is_file():
+            tmp = folder / f".{stored_name}.tmp"
+            tmp.write_bytes(encoded)
+            os.replace(tmp, target)
     url = (
         f"/api/classes/{int(class_id)}/{BOARD_IMAGES_DIR}/"
         f"{_safe_run_segment(run_key)}/"
@@ -735,8 +809,98 @@ def retain_board_images(
         folder = board_image_root(school, int(class_id), run_key, board_key)
     except ValueError:
         return
-    keep = _referenced_board_image_filenames(school, int(class_id), run_key, board_key)
-    _delete_stale_board_images(folder, keep)
+    with board_image_lock(school, int(class_id), board_key):
+        written_at = time.time()
+        keep = _referenced_board_image_filenames(
+            school, int(class_id), run_key, board_key
+        )
+        _delete_stale_board_images(folder, keep, not_after=written_at)
+
+
+
+def _copy_has_answer_content(
+    blob: dict[str, Any], text: Any, draft: Any, feedback: Any
+) -> bool:
+    """True when a copy still has ink, labels, typed text, or feedback.
+
+    ``board_image`` is not content. An image-only copy is empty once that
+    key is removed.
+
+    Args:
+        blob: Parsed ``strokes_json`` without ``board_image``.
+        text: Typed answer column.
+        draft: Shared draft column.
+        feedback: Teacher feedback column.
+    """
+    strokes = blob.get("strokes")
+    texts = blob.get("texts")
+    if isinstance(strokes, list) and len(strokes) > 0:
+        return True
+    if isinstance(texts, list) and len(texts) > 0:
+        return True
+    if str(text or "").strip() or str(draft or "").strip() or str(feedback or "").strip():
+        return True
+    return False
+
+
+def clear_deleted_run_copy_images(school: Any, class_id: int, run_key: str) -> None:
+    """Drop image pointers on copies after this run's files are removed.
+
+    Used when the run itself is being deleted (Lesson Slides delete).
+    A copy that still has strokes, labels, typed text, a draft, or
+    feedback keeps its row with ``board_image`` removed. A copy with
+    nothing else is deleted so it cannot point at a missing file.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Participation run key whose image folders are purged.
+    """
+    key = str(run_key or "").strip()
+    if not key:
+        return
+    prefix = key + "~"
+    lock = getattr(school, "_lock", None) or _NullLock()
+    with lock:
+        rows = school.conn.execute(
+            """
+            SELECT id, run_key, strokes_json, text, draft_text, feedback_text
+            FROM board_answer_copies
+            WHERE class_id = ?
+            """,
+            (int(class_id),),
+        ).fetchall()
+        for row in rows:
+            run = str(row["run_key"] or "")
+            if run != key and not str(run).startswith(prefix):
+                continue
+            try:
+                blob = json.loads(str(row["strokes_json"] or "{}"))
+            except json.JSONDecodeError:
+                blob = {}
+            if not isinstance(blob, dict):
+                blob = {}
+            blob.pop("board_image", None)
+            if not _copy_has_answer_content(
+                blob, row["text"], row["draft_text"], row["feedback_text"]
+            ):
+                school.conn.execute(
+                    "DELETE FROM board_answer_copies WHERE id = ?",
+                    (int(row["id"]),),
+                )
+                continue
+            encoded = json.dumps(
+                blob, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            )
+            school.conn.execute(
+                """
+                UPDATE board_answer_copies
+                SET strokes_json = ?, byte_size = ?
+                WHERE id = ?
+                """,
+                (encoded, len(encoded.encode("utf-8")), int(row["id"])),
+            )
+        school.conn.commit()
 
 
 def purge_board_images_for_run_family(school: Any, class_id: int, run_key: str) -> None:
