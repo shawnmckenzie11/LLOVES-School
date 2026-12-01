@@ -395,6 +395,8 @@ function makeEl() {
         restore() {},
         setTransform() {},
         clearRect() {},
+        fillRect() {},
+        drawImage() {},
         beginPath() {},
         moveTo() {},
         lineTo() {},

@@ -1,5 +1,5 @@
-/** MCK-573: strict safeBoardImageUrl for confined student uploads. */
-import { safeBoardImageUrl } from "./board_background.js";
+/** MCK-573: question art stays broad; student uploads stay confined. */
+import { safeBoardImageUrl, safeStudentBoardImageUrl } from "./board_background.js";
 
 function fail(message) {
   console.error(message);
@@ -9,7 +9,8 @@ function fail(message) {
 const good =
   "/api/classes/12/board-images/run~key/solo~9/" +
   "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.jpg";
-if (safeBoardImageUrl(good) !== good) fail("valid board-images url was dropped");
+if (safeStudentBoardImageUrl(good) !== good) fail("valid board-images url was dropped");
+if (safeBoardImageUrl(good) !== good) fail("question helper dropped a site path");
 
 for (const bad of [
   "/api/classes/12/board-images/run/key/file.jpg",
@@ -18,15 +19,17 @@ for (const bad of [
   "/staff/anything.png",
   "//cdn.example/x.jpg",
   "javascript:alert(1)",
+  "https://evil.example/pic.jpg",
 ]) {
-  if (safeBoardImageUrl(bad) !== "") fail(`unsafe url was kept: ${bad}`);
+  if (safeStudentBoardImageUrl(bad) !== "") fail(`unsafe student url was kept: ${bad}`);
 }
 
-for (const off of [
-  "/static/bank-graphs/grid.svg",
-  "https://evil.example/api/classes/3/board-images/rk/solo~1/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.jpg",
-]) {
-  if (safeBoardImageUrl(off) !== "") fail(`off-site url was kept: ${off}`);
+if (safeBoardImageUrl("/static/bank-graphs/grid.svg") !== "/static/bank-graphs/grid.svg") {
+  fail("static question art was dropped");
 }
+if (safeBoardImageUrl("https://alc.example/img.png") !== "https://alc.example/img.png") {
+  fail("https question art was dropped");
+}
+if (safeBoardImageUrl("javascript:alert(1)") !== "") fail("javascript url was kept");
 
 console.log("ok");

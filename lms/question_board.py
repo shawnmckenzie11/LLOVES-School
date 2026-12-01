@@ -186,6 +186,103 @@ def catchup_run_key(link_run_key: str, item_id: int) -> str:
     return f"{str(link_run_key).strip()}~cu~q{int(item_id)}"
 
 
+
+
+def _retain_submitted_board_images(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    board_key: str,
+    ops: list[dict[str, Any]],
+) -> None:
+    """Drop replaced JPEGs after an image op is stored.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Board run key.
+        board_key: Destination board.
+        ops: Ops just accepted.
+    """
+    if not any(
+        isinstance(op, dict)
+        and str(op.get("type") or "") in {"board_image_set", "board_image_remove"}
+        for op in ops
+    ):
+        return
+    try:
+        from board_student_images import retain_board_images
+    except ImportError:
+        from lms.board_student_images import retain_board_images
+    retain_board_images(school, int(class_id), str(run_key), str(board_key))
+
+
+def store_catchup_board_image(
+    school: Any,
+    token: str,
+    student_id: int,
+    item_id: int,
+    uploaded: Any,
+) -> dict[str, str]:
+    """Store one student upload on this catch-up question board.
+
+    Same ownership and lock checks as catch-up ink. The file is confined
+    to this class, run, and board.
+
+    Args:
+        school: Open school database.
+        token: Catch-up link token. Not logged.
+        student_id: Roster id.
+        item_id: ``participation_items.id``.
+        uploaded: Flask upload or raw bytes.
+
+    Returns:
+        ``image_url`` and ``filename``.
+    """
+    from catchup_landing import link_still_open
+
+    link = school.get_catchup_link(str(token or ""))
+    if link is None or not link_still_open(school, {**link, "class_id": int(link["class_id"])}):
+        raise QuestionBoardError(CLOSED_LINE, 409)
+    with school._lock:
+        item = school.conn.execute(
+            """
+            SELECT question_key FROM participation_items
+            WHERE id = ? AND class_id = ? AND run_key = ?
+            """,
+            (int(item_id), int(link["class_id"]), str(link["run_key"])),
+        ).fetchone()
+        existing = None
+        if item is not None:
+            existing = school.conn.execute(
+                """
+                SELECT source FROM participation_answers
+                WHERE class_id = ? AND run_key = ? AND question_key = ? AND student_id = ?
+                """,
+                (
+                    int(link["class_id"]),
+                    str(link["run_key"]),
+                    str(item["question_key"]),
+                    int(student_id),
+                ),
+            ).fetchone()
+    if item is None:
+        raise QuestionBoardError("Question not found", 404)
+    if existing is not None and str(existing["source"] or "") == "live":
+        raise QuestionBoardError("That answer was saved in class.", 409)
+    run_key = catchup_run_key(str(link["run_key"]), int(item_id))
+    board_key = f"solo:{int(student_id)}"
+    if _copy_is_submitted(school, int(link["class_id"]), run_key, board_key):
+        raise QuestionBoardError(LOCKED_LINE, 409)
+    try:
+        from board_student_images import store_student_board_image
+    except ImportError:
+        from lms.board_student_images import store_student_board_image
+    return store_student_board_image(
+        school, int(link["class_id"]), run_key, board_key, uploaded
+    )
+
+
 def catchup_group_board_run_key(link_run_key: str, question_key: str) -> str:
     """Build the catch-up run key for a Group Show Your Work board.
 
@@ -1609,6 +1706,14 @@ def submit_live_board(
 
         credit_group_whiteboard(school, int(session_id), item, awarded)
     updated = bool(prior and str(prior["submitted_at"] or "").strip())
+    if landed:
+        _retain_submitted_board_images(
+            school,
+            int(_session["class_id"]),
+            run_key,
+            board_key,
+            [{"type": "board_image_set"}],
+        )
     return {
         "ok": True,
         "updated": updated and landed,
@@ -2801,22 +2906,10 @@ def purge_run_copies(school: Any, session_id: int, *, keep_submitted: bool) -> N
         school.conn.execute(sql, values)
     if not keep_submitted:
         try:
-            from board_student_images import purge_board_images_for_run
+            from board_student_images import purge_board_images_for_run_family
         except ImportError:
-            from lms.board_student_images import purge_board_images_for_run
-        purge_board_images_for_run(
-            school, int(session["class_id"]), str(base)
-        )
-        with school._lock:
-            prompt_rows = school.conn.execute(
-                "SELECT id FROM live_session_prompts WHERE live_session_id = ?",
-                (int(session_id),),
-            ).fetchall()
-        for prow in prompt_rows or []:
-            qrun = question_run_key(
-                base, int(prow[0] if not hasattr(prow, "keys") else prow["id"])
-            )
-            purge_board_images_for_run(school, int(session["class_id"]), qrun)
+            from lms.board_student_images import purge_board_images_for_run_family
+        purge_board_images_for_run_family(school, int(session["class_id"]), str(base))
 
 
 def count_run_copies(school: Any, class_id: int, base: str) -> int:
@@ -3261,13 +3354,18 @@ def append_group_catchup_board_ops(
 
     try:
         assert_board_run_key(run_key)
-        return boards.append_ops(
+        saved = boards.append_ops(
             run_key,
             board_key,
             owner=str(int(student_id)),
             ops=cleaned,
             client_batch_id=client_batch_id,
+            class_id=int(link["class_id"]),
         )
+        _retain_submitted_board_images(
+            school, int(link["class_id"]), run_key, board_key, cleaned
+        )
+        return saved
     except QuestionBoardError:
         raise
     except BoardSessionClosed as exc:
@@ -3621,13 +3719,18 @@ def append_catchup_board_ops(
 
     try:
         assert_board_run_key(run_key)
-        return boards.append_ops(
+        saved = boards.append_ops(
             run_key,
             board_key,
             owner=str(int(student_id)),
             ops=cleaned,
             client_batch_id=client_batch_id,
+            class_id=int(link["class_id"]),
         )
+        _retain_submitted_board_images(
+            school, int(link["class_id"]), run_key, board_key, cleaned
+        )
+        return saved
     except QuestionBoardError:
         raise
     except BoardSessionClosed as exc:

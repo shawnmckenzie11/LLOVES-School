@@ -7143,10 +7143,17 @@ class LovesDB:
         self._purge_presence_best_effort(session_ids)
         self._purge_news_tape_best_effort(data_dir, session_ids)
         self._remove_offering_instance_dirs(data_dir, instance_paths)
+        class_ids = [int(class_id) for class_id in external.get("class_ids") or []]
         self._unlink_course_slide_files(
-            [int(class_id) for class_id in external.get("class_ids") or []],
+            class_ids,
             [str(path) for path in external.get("slide_relpaths") or []],
         )
+        try:
+            from board_student_images import purge_board_images_for_class
+        except ImportError:
+            from lms.board_student_images import purge_board_images_for_class
+        for class_id in class_ids:
+            purge_board_images_for_class(self, int(class_id))
         return snapshot
 
     def _validate_staff_permanent_delete(
@@ -40962,24 +40969,37 @@ class SchoolDB(LovesDB):
         """
         run_key = self._require_live_board_open(session_id, claimed_run_key)
         session = self.get_live_session(int(session_id))
-        if session is not None:
+        class_id = int(session["class_id"]) if session is not None else None
+        if class_id is not None:
             try:
                 from board_student_images import sanitize_board_image_ops
             except ImportError:
                 from lms.board_student_images import sanitize_board_image_ops
             ops = sanitize_board_image_ops(
                 list(ops),
-                int(session["class_id"]),
+                class_id,
                 str(run_key),
                 str(board_key),
             )
-        return self.boards.append_ops(
+        saved = self.boards.append_ops(
             run_key,
             board_key,
             owner=owner,
             ops=ops,
             client_batch_id=client_batch_id,
+            class_id=class_id,
         )
+        if class_id is not None and any(
+            isinstance(op, dict)
+            and str(op.get("type") or "") in {"board_image_set", "board_image_remove"}
+            for op in ops
+        ):
+            try:
+                from board_student_images import retain_board_images
+            except ImportError:
+                from lms.board_student_images import retain_board_images
+            retain_board_images(self, class_id, str(run_key), str(board_key))
+        return saved
 
     def _delete_live_board_feedback(self, session_id: int) -> None:
         """Leave team-board pins in place when a live class ends.
@@ -42714,6 +42734,27 @@ class SchoolDB(LovesDB):
             run_key,
             str(board_key),
             uploaded,
+        )
+
+    def store_student_catchup_board_image(
+        self,
+        token: str,
+        student_id: int,
+        item_id: int,
+        uploaded: Any,
+    ) -> dict[str, str]:
+        """Store one catch-up board image for this roster id.
+
+        Args:
+            token: Catch-up link token.
+            student_id: Roster id.
+            item_id: ``participation_items.id``.
+            uploaded: Flask upload or raw bytes.
+        """
+        from question_board import store_catchup_board_image
+
+        return store_catchup_board_image(
+            self, str(token), int(student_id), int(item_id), uploaded
         )
 
     def submit_question_board(
@@ -54625,6 +54666,11 @@ class SchoolDB(LovesDB):
                 if self.conn.in_transaction:
                     self.conn.execute("COMMIT")
         self._drop_presence_sessions(session_ids)
+        try:
+            from board_student_images import purge_board_images_for_run_family
+        except ImportError:
+            from lms.board_student_images import purge_board_images_for_run_family
+        purge_board_images_for_run_family(self, int(class_id), key)
         logger.info(
             "lesson slides delete purged participation=%s engagement=%s "
             "attendance_columns=%s attendees=%s",
@@ -54702,7 +54748,7 @@ class SchoolDB(LovesDB):
     def delete_test_live_class(
         self, class_id: int, session_id: int
     ) -> dict[str, Any]:
-        """Delete one test live class and every row that belongs to it.
+        """Delete one session that was started as a test run, and the rows that belong to it.
 
         Refuses a real run. School sqlite, the tracker column, and Postgres
         presence commit together. A presence failure rolls the sqlite work
@@ -54799,11 +54845,6 @@ class SchoolDB(LovesDB):
                 raise
             if self.conn.in_transaction:
                 self.conn.execute("COMMIT")
-        try:
-            from board_student_images import purge_board_images_for_class
-        except ImportError:
-            from lms.board_student_images import purge_board_images_for_class
-        purge_board_images_for_class(self, int(class_id))
         return {"ok": True, "deleted_session_id": sid}
 
     def _tracker_session_shared(

@@ -6396,6 +6396,30 @@ def register_live(app, school, shared):
         return jsonify(reply)
 
     @bp.route(
+        "/api/catchup/<token>/questions/<int:item_id>/board/image",
+        methods=["POST"],
+    )
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_catchup_question_board_image(token: str, item_id: int):
+        """Upload one student image onto this catch-up question board."""
+        from question_board import QuestionBoardError
+
+        found, denied = _catchup_board_student(token)
+        if denied is not None:
+            return denied
+        _link, student_id = found
+        file = request.files.get("image") or request.files.get("file")
+        try:
+            reply = school.store_student_catchup_board_image(
+                token, int(student_id), int(item_id), file
+            )
+        except ValueError as exc:
+            return _json_error(exc)
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        return jsonify(reply)
+
+    @bp.route(
         "/api/catchup/<token>/questions/<int:item_id>/board/submit",
         methods=["POST"],
     )

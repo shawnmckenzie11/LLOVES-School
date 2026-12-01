@@ -184,7 +184,7 @@ class SnapshotCrossBoardTests(QuestionBoardTests):
 
 
 class RetentionTests(QuestionBoardTests):
-    """Quit and class delete purge board-images on disk."""
+    """Quit drops this session's images. Another run in the class stays."""
 
     def test_quit_discard_purges_board_images(self) -> None:
         """Quit removes stored JPEGs for the session."""
@@ -199,15 +199,22 @@ class RetentionTests(QuestionBoardTests):
         self.school.cleanup_live_session_response_data(self.session_id, discard=True)
         self.assertFalse(any(root.rglob("*.jpg")))
 
-    def test_delete_test_class_purges_board_images(self) -> None:
-        """Test class delete removes the class board-images tree."""
+    def test_delete_session_purges_only_that_runs_images(self) -> None:
+        """Deleting one session removes its runs and leaves another run's JPEG."""
+        prompt_id = self._add("Session images", answer_with="board")
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
         store_student_board_image(
-            self.school, self.class_id, "rk", f"solo:{self.ids[0]}", _tiny_jpeg()
+            self.school, self.class_id, run_key, f"solo:{self.ids[0]}", _tiny_jpeg()
         )
-        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
-        self.assertTrue(root.is_dir())
+        store_student_board_image(
+            self.school, self.class_id, "kept-run", f"solo:{self.ids[0]}", _tiny_jpeg()
+        )
         self.school.delete_test_live_class(self.class_id, self.session_id)
-        self.assertFalse(root.exists())
+        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
+        session_left = [path for path in root.rglob("*.jpg") if "kept-run" not in path.parts]
+        self.assertEqual(session_left, [])
+        self.assertEqual(len(list((root / "kept-run").rglob("*.jpg"))), 1)
 
 
 class StaffBoardImageGetTests(QuestionBoardTests):

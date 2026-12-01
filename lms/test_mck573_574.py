@@ -342,15 +342,15 @@ class BoardImageHttpE2ETests(QuestionBoardTests):
 
 
 if __name__ == "__main__":
-from test_mck573_storage_blockers import (  # noqa: E402
-    AllowlistTests,
-    GenericOpsAllowlistTests,
-    PixelCapTests,
-    ReopenImageRetentionTests,
-    RetentionTests,
-    SnapshotCrossBoardTests,
-    StaffBoardImageGetTests,
-)
+    from test_mck573_storage_blockers import (  # noqa: E402
+        AllowlistTests,
+        GenericOpsAllowlistTests,
+        PixelCapTests,
+        ReopenImageRetentionTests,
+        RetentionTests,
+        SnapshotCrossBoardTests,
+        StaffBoardImageGetTests,
+    )
 
     suite = unittest.TestSuite()
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(BoardStudentImageTests))

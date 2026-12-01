@@ -194,7 +194,6 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
         ValueError: Unreadable or over dimension limits.
     """
     declared = _png_declared_size(raw)
-    prior_cap = Image.MAX_IMAGE_PIXELS
     try:
         image = Image.open(io.BytesIO(raw))
         w, h = image.size
@@ -207,8 +206,6 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
         raise
     except Exception as exc:
         raise ValueError("image could not be read") from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = prior_cap
     w, h = image.size
     if declared is not None and (int(w), int(h)) != declared:
         raise ValueError("image could not be read")
@@ -236,7 +233,7 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
 def _referenced_board_image_filenames(
     school: Any, class_id: int, run_key: str, board_key: str
 ) -> set[str]:
-    """Basenames still referenced by stored ops or a submitted copy."""
+    """Basenames of the current image and the submitted copy, if any."""
     keep: set[str] = set()
     boards = getattr(school, "boards", None)
     if boards is not None:
@@ -244,16 +241,23 @@ def _referenced_board_image_filenames(
             rows = boards.load_keys(str(run_key), [str(board_key)])
         except Exception:
             rows = []
-        for row in rows or []:
+        latest: str | None = None
+        ordered = sorted(rows or [], key=lambda row: int(row.get("board_seq") or 0))
+        for row in ordered:
             try:
                 payload = json.loads(str(row.get("op") or "{}"))
             except json.JSONDecodeError:
                 continue
-            if str(payload.get("type") or "") != "board_image_set":
+            kind = str(payload.get("type") or "")
+            if kind == "board_image_remove":
+                latest = None
+                continue
+            if kind != "board_image_set":
                 continue
             parsed = parse_board_image_api_path(str(payload.get("url") or ""))
-            if parsed is not None:
-                keep.add(str(parsed[3]))
+            latest = str(parsed[3]) if parsed is not None else None
+        if latest:
+            keep.add(latest)
     lock = getattr(school, "_lock", None) or _NullLock()
     with lock:
         try:
@@ -515,52 +519,6 @@ def sanitize_board_image_ops(
     return cleaned
 
 
-def _exec_fetch(exec_: Any, sql: str, params: tuple[Any, ...]) -> Any:
-    """Run one read on a board-store executor."""
-    cursor = exec_(sql, params)
-    return cursor.fetchone()
-
-
-def class_id_for_board_run(exec_: Any, run_key: str) -> int | None:
-    """Resolve classes.id for one board run key."""
-    try:
-        from question_board import parse_board_run_key
-    except ImportError:
-        from lms.question_board import parse_board_run_key
-    try:
-        parsed = parse_board_run_key(str(run_key or ""))
-    except ValueError:
-        return None
-    if str(parsed.kind or "") == "question" and parsed.n is not None:
-        row = _exec_fetch(
-            exec_,
-            """
-            SELECT s.class_id AS class_id
-            FROM live_session_prompts AS p
-            JOIN live_class_sessions AS s ON s.id = p.live_session_id
-            WHERE p.id = ?
-            """,
-            (int(parsed.n),),
-        )
-        if row is not None:
-            return int(row["class_id"] if hasattr(row, "keys") else row[0])
-    base = str(parsed.base or "").strip()
-    if not base:
-        return None
-    row = _exec_fetch(
-        exec_,
-        """
-        SELECT class_id FROM live_class_sessions
-        WHERE run_key = ? OR run_key LIKE ? || '~%'
-        ORDER BY id DESC LIMIT 1
-        """,
-        (base, base),
-    )
-    if row is None:
-        return None
-    return int(row["class_id"] if hasattr(row, "keys") else row[0])
-
-
 def _live_session_id_for_run_key(school: Any, run_key: str) -> int | None:
     """Resolve ``live_class_sessions.id`` for a question board run key."""
     try:
@@ -759,6 +717,66 @@ def _members_for_board_key(
                 continue
     return out
 
+
+
+
+def retain_board_images(
+    school: Any, class_id: int, run_key: str, board_key: str
+) -> None:
+    """Delete JPEGs that are neither the current image nor the submitted copy.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Run key for this board.
+        board_key: Destination board.
+    """
+    try:
+        folder = board_image_root(school, int(class_id), run_key, board_key)
+    except ValueError:
+        return
+    keep = _referenced_board_image_filenames(school, int(class_id), run_key, board_key)
+    _delete_stale_board_images(folder, keep)
+
+
+def purge_board_images_for_run_family(school: Any, class_id: int, run_key: str) -> None:
+    """Delete image folders for one run key and its ``~`` suffixes.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Session or link run key, without a question suffix.
+    """
+    import shutil
+
+    anchor = _board_images_anchor(school)
+    if anchor is None:
+        return
+    class_root = (anchor / str(int(class_id))).resolve()
+    try:
+        class_root.relative_to(anchor.resolve())
+    except ValueError:
+        return
+    if not class_root.is_dir():
+        return
+    prefix = _safe_run_segment(run_key)
+    if not prefix or prefix in {".", ".."}:
+        return
+    for child in list(class_root.iterdir()):
+        name = child.name
+        if name != prefix and not name.startswith(prefix + "~"):
+            continue
+        try:
+            child.resolve().relative_to(class_root)
+        except ValueError:
+            continue
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        elif child.is_file():
+            try:
+                child.unlink()
+            except OSError:
+                pass
 
 
 def purge_board_images_for_class(school: Any, class_id: int) -> None:

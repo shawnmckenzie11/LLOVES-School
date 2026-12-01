@@ -214,19 +214,21 @@ def _background_layer_image(
     return None
 
 
-def snapshot_id_v2(run_key: str, board_key: str, board_seq: int = 0) -> str:
-    """Digest for render v2 (composited, seq-keyed).
+def snapshot_id_v2(run_key: str, board_key: str, board_seq: int | None = None) -> str:
+    """Digest for render v2, the same bytes main stored.
+
+    Main hashed ``v2\\0{run}\\0{board}`` with nothing after the board key.
 
     Args:
         run_key: Question board run key.
         board_key: Board key.
-        board_seq: Sequence baked into the file id.
+        board_seq: Ignored. Kept so older callers still import.
     """
+    _ = board_seq
     raw = (
         f"v2\0"
         f"{str(run_key or '').strip()}\0"
-        f"{str(board_key or '').strip()}\0"
-        f"{int(board_seq)}"
+        f"{str(board_key or '').strip()}"
     ).encode()
     return hashlib.sha256(raw).hexdigest()[:32]
 

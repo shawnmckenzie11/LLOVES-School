@@ -19,7 +19,7 @@ import {
 import {
   applyCanvasBoardBackground,
   fittedImageRect,
-  safeBoardImageUrl,
+  safeStudentBoardImageUrl,
 } from "./board_background.js";
 import { mountTeacherGrid } from "./formative_live_board.js";
 import { STUDENT_BOARD_FEEDBACK_LEAD } from "./live_question_card.js";
@@ -302,7 +302,7 @@ export function lockSubmittedQuestionBoard(parts, options = {}) {
   const submit = parts?.submit;
   const change = parts?.change;
   if (submit) {
-    submit.hidden = Boolean(options.allowChange);
+    submit.hidden = true;
     submit.disabled = true;
   }
   if (change instanceof HTMLButtonElement) {
@@ -691,7 +691,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       );
       if (!rect) return;
       const norm = {
-        url: safeBoardImageUrl(data.image_url),
+        url: safeStudentBoardImageUrl(data.image_url),
         x: rect.x / canvas.width,
         y: rect.y / canvas.height,
         w: rect.w / canvas.width,

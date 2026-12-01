@@ -53,6 +53,14 @@
       "api_catchup_question_board"
     ],
     [
+      "/api/catchup/<token>/questions/<int:item_id>/board/image",
+      [
+        "OPTIONS",
+        "POST"
+      ],
+      "api_catchup_question_board_image"
+    ],
+    [
       "/api/catchup/<token>/questions/<int:item_id>/board/ops",
       [
         "OPTIONS",
@@ -129,6 +137,15 @@
         "POST"
       ],
       "api_begin"
+    ],
+    [
+      "/api/classes/<int:class_id>/board-images/<path:relpath>",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "serve_student_board_image"
     ],
     [
       "/api/classes/<int:class_id>/catchup-links",
@@ -2020,12 +2037,28 @@
       "api_student_question_board_draft"
     ],
     [
+      "/api/student/question-board/<int:prompt_id>/image",
+      [
+        "OPTIONS",
+        "POST"
+      ],
+      "api_student_question_board_image"
+    ],
+    [
       "/api/student/question-board/<int:prompt_id>/ops",
       [
         "OPTIONS",
         "POST"
       ],
       "api_student_question_board_ops"
+    ],
+    [
+      "/api/student/question-board/<int:prompt_id>/reopen",
+      [
+        "OPTIONS",
+        "POST"
+      ],
+      "api_student_question_board_reopen"
     ],
     [
       "/api/student/question-board/<int:prompt_id>/submit",

@@ -481,7 +481,7 @@ class QuestionBoardSubmitLockTests(unittest.TestCase):
         entered = threading.Event()
         release = threading.Event()
 
-        def wrapped(run_key_arg, board_key_arg, *, owner, ops, client_batch_id=None):
+        def wrapped(run_key_arg, board_key_arg, *, owner, ops, client_batch_id=None, class_id=None):
             """Hold the racing stroke before the store transaction starts."""
             if any(isinstance(op, dict) and op.get("id") == "race" for op in ops):
                 entered.set()
@@ -493,6 +493,7 @@ class QuestionBoardSubmitLockTests(unittest.TestCase):
                 owner=owner,
                 ops=ops,
                 client_batch_id=client_batch_id,
+                class_id=class_id,
             )
 
         store.append_ops = wrapped
@@ -857,7 +858,7 @@ function makeEl(proto) {
     blur() {},
     getContext() {
       return {
-        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+        setTransform() {}, clearRect() {}, fillRect() {}, drawImage() {}, beginPath() {}, moveTo() {},
         lineTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
         setLineDash() {}, measureText() { return { width: 10 }; },
         fillText() {},

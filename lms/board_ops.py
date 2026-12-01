@@ -1306,6 +1306,7 @@ class _BoardStore:
         owner: str,
         ops: list[dict[str, Any]],
         client_batch_id: str | None = None,
+        class_id: int | None = None,
     ) -> dict[str, Any]:
         """Append a caller-built op list after owner checks.
 
@@ -1318,6 +1319,9 @@ class _BoardStore:
             owner: Authenticated writer. Client-supplied owners are ignored.
             ops: Op objects. Unknown types are dropped.
             client_batch_id: Retry token.
+            class_id: School class id for board-image allowlisting. When it
+                is missing, every ``board_image_*`` op is dropped. This
+                store does not read school tables.
 
         Returns:
             ``{board_key, board_seq, ops, duplicate}``.
@@ -1335,7 +1339,7 @@ class _BoardStore:
         stored_run = assert_board_run_key(run_key)
 
         def work(exec_: Exec) -> dict[str, Any]:
-            prepared = self._prepare_client_ops(exec_, _run_key(stored_run), key, who, ops)
+            prepared = self._prepare_client_ops(exec_, _run_key(stored_run), key, who, ops, class_id)
             return self._insert_ops(
                 exec_,
                 _run_key(stored_run),
@@ -2225,6 +2229,7 @@ class _BoardStore:
         board_key: str,
         owner: str,
         ops: list[dict[str, Any]],
+        class_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Check ownership and copy client ops onto this writer.
 
@@ -2234,6 +2239,8 @@ class _BoardStore:
             board_key: Destination board.
             owner: Authenticated writer.
             ops: Posted op objects.
+            class_id: School class for image allowlisting, or None to drop
+                every board-image op. Never read from ``exec_``.
 
         Returns:
             Ops safe to insert. Foreign text edits are dropped.
@@ -2242,11 +2249,20 @@ class _BoardStore:
             BoardOpRejected: A remove or append targets someone else's stroke.
         """
         try:
-            from board_student_images import class_id_for_board_run, sanitize_board_image_ops
+            from board_student_images import sanitize_board_image_ops
         except ImportError:
-            from lms.board_student_images import class_id_for_board_run, sanitize_board_image_ops
-        class_id = class_id_for_board_run(exec_, str(run_key))
-        if class_id is not None:
+            from lms.board_student_images import sanitize_board_image_ops
+        if class_id is None:
+            ops = [
+                op
+                for op in ops
+                if not (
+                    isinstance(op, dict)
+                    and str(op.get("type") or "").strip()
+                    in {"board_image_set", "board_image_remove"}
+                )
+            ]
+        else:
             ops = sanitize_board_image_ops(
                 list(ops), int(class_id), str(run_key), str(board_key)
             )

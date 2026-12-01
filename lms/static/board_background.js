@@ -30,6 +30,21 @@ export function safeBoardImageUrl(raw) {
     return "";
   }
   if (url.startsWith("//")) return "";
+  if (url.startsWith("/") || lower.startsWith("https://")) return url;
+  return "";
+}
+
+/**
+ * Confined student-upload URL. Question art and other backgrounds use
+ * ``safeBoardImageUrl`` instead.
+ *
+ * @param {unknown} raw Stored student ``board_image`` url.
+ * @returns {string} The reference, or an empty string.
+ */
+export function safeStudentBoardImageUrl(raw) {
+  const url = String(raw || "").trim();
+  if (!url || url.length > MAX_BOARD_IMAGE_URL) return "";
+  if (!url.startsWith("/")) return "";
   if (BOARD_STUDENT_IMAGE_PATH.test(url)) return url;
   return "";
 }

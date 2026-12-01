@@ -138,7 +138,7 @@ function makeEl(proto) {
     blur() { node.dispatch("blur"); },
     getContext() {
       return {
-        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+        setTransform() {}, clearRect() {}, fillRect() {}, drawImage() {}, beginPath() {}, moveTo() {},
         lineTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
         setLineDash() {}, measureText() { return { width: 10 }; }, fillText() {},
       };

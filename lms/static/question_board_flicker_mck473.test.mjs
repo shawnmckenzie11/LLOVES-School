@@ -468,6 +468,14 @@ globalThis.document = {
 };
 
 globalThis.window = globalThis;
+globalThis.matchMedia = (query) => ({
+  matches: false,
+  media: String(query || ""),
+  addEventListener() {},
+  removeEventListener() {},
+  addListener() {},
+  removeListener() {},
+});
 globalThis.CustomEvent = class CustomEvent {
   /**
    * @param {string} type
