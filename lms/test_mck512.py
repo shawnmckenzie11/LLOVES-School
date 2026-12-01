@@ -178,7 +178,7 @@ class BoardBackgroundClientTests(unittest.TestCase):
         bg = (LMS_DIR / "static" / "board_background.js").read_text(encoding="utf-8")
         self.assertIn("export function applyCanvasBoardBackground", bg)
         formative = (LMS_DIR / "static" / "formative_live_board.js").read_text(encoding="utf-8")
-        self.assertIn("drawFittedBoardBackground", formative)
+        self.assertIn("paintBoardLayers", formative)
         self.assertIn("payload.image_url", formative)
 
 

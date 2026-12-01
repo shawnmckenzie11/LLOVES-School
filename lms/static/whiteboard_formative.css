@@ -772,6 +772,209 @@ body.student-home:has(#canvas-pane:not([hidden])) {
   text-align: center;
 }
 
+.live-canvas-stage .wb-tool-eq {
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.wb-equation-layer {
+  position: absolute;
+  pointer-events: none;
+  z-index: 2;
+  overflow: visible;
+}
+
+.wb-equation-node {
+  position: absolute;
+  max-width: 90%;
+  color: #12202e;
+  transform: translate(0, 0);
+  pointer-events: auto;
+}
+
+.wb-equation-editor {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 10rem;
+  max-width: min(18rem, 70vw);
+  padding: 0.35rem 0.45rem;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid rgba(42, 70, 96, 0.35);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  pointer-events: auto;
+}
+
+.wb-equation-editor[hidden] {
+  display: none !important;
+}
+
+.wb-equation-row {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.wb-equation-input {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  font: inherit;
+  border: 1px solid rgba(42, 70, 96, 0.35);
+  border-radius: 4px;
+  padding: 0.25rem 0.35rem;
+}
+
+.wb-equation-help {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid rgba(42, 70, 96, 0.35);
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #12202e;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.wb-math-help {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-width: 18rem;
+  color: #12202e;
+}
+
+.wb-math-help[hidden] {
+  display: none !important;
+}
+
+.wb-math-help-title {
+  margin: 0;
+  font-weight: 700;
+}
+
+.wb-math-help ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wb-math-help li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0 0 0.35rem;
+}
+
+.wb-math-help-label {
+  font-weight: 650;
+}
+
+.wb-math-help code {
+  font-family: ui-monospace, monospace;
+}
+
+.wb-math-help-result .katex {
+  color: #12202e;
+}
+
+.wb-equation-preview {
+  min-height: 1.5rem;
+  overflow-x: auto;
+  color: #12202e;
+}
+
+.wb-equation-preview .katex {
+  color: #12202e;
+}
+
+.live-canvas-stage > canvas.student-canvas,
+.wb-formative-stage > canvas {
+  position: relative;
+  z-index: 1;
+}
+
+.live-canvas-toolbar-cluster,
+.wb-formative-toolbar {
+  position: absolute;
+  z-index: 3;
+  pointer-events: auto;
+}
+
+.qboard-tool-more-menu {
+  z-index: 4;
+}
+
+.wb-board-busy {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
+  background: rgba(15, 23, 42, 0.45);
+  pointer-events: auto;
+}
+
+.wb-board-busy[hidden] {
+  display: none !important;
+}
+
+.wb-board-busy-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.85rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  color: #12202e;
+  font-size: 0.9rem;
+  font-weight: 600;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.15);
+}
+
+.wb-board-busy-spinner {
+  width: 1rem;
+  height: 1rem;
+  border-radius: 999px;
+  border: 2px solid rgba(18, 32, 46, 0.2);
+  border-top-color: #12202e;
+  animation: wb-board-busy-spin 0.85s linear infinite;
+}
+
+@keyframes wb-board-busy-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.wb-board-busy-retry {
+  border: 0;
+  border-radius: 999px;
+  padding: 0.4rem 0.9rem;
+  background: #2563eb;
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.qboard-phone.is-upload-busy .live-canvas-toolbar-cluster button,
+.qboard-phone.is-upload-busy .qboard-tool-more {
+  pointer-events: none;
+  opacity: 0.45;
+}
+
 .qboard-phone {
   display: flex;
   flex-direction: column;

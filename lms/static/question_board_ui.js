@@ -345,8 +345,10 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       typed.hidden = true;
     }
     const canvas = root.querySelector("canvas.student-canvas");
+    const qImage = slot.getAttribute("data-qboard-image") || "";
     if (canvas instanceof HTMLCanvasElement) {
-      applyCanvasBoardBackground(canvas, slot.getAttribute("data-qboard-image") || "");
+      applyCanvasBoardBackground(canvas, qImage);
+      root._boardApi?.setQuestionBackground?.(qImage);
     }
     const initial = String(slot.getAttribute("data-qboard-initial-feedback") || "");
     if (initial) paintBoardFeedback(slot, initial);
@@ -377,7 +379,17 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   applyCanvasBoardBackground(canvas, slot.getAttribute("data-qboard-image") || "");
   const tools = toolBar();
   wirePhonePictureOverflow(tools);
-  stage.append(tools, canvas);
+  const busyOverlay = document.createElement("div");
+  busyOverlay.className = "wb-board-busy";
+  busyOverlay.hidden = true;
+  busyOverlay.innerHTML = [
+    '<div class="wb-board-busy-pill" role="status">',
+    '<span class="wb-board-busy-spinner" aria-hidden="true"></span>',
+    '<span class="wb-board-busy-text">Adding picture…</span>',
+    "</div>",
+    '<button type="button" class="wb-board-busy-retry" hidden>Try again</button>',
+  ].join("");
+  stage.append(tools, canvas, busyOverlay);
   const workspace = document.createElement("div");
   workspace.className = "live-canvas-workspace";
   workspace.append(stage);
@@ -448,6 +460,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     if (typeof data.image_url === "string") {
       applyCanvasBoardBackground(canvas, data.image_url);
       place.slot.setAttribute("data-qboard-image", data.image_url);
+      board.setQuestionBackground?.(data.image_url);
     }
     if (data.editing_locked) freezePhone(Boolean(data.read_only));
     const locked = Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";
@@ -556,6 +569,45 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   }
 
   const pictureBtn = tools.querySelector('[data-tool="picture"]');
+  const moreMenuBtn = tools.querySelector(".qboard-tool-more");
+  const UPLOAD_TIMEOUT_MS = 30000;
+  let uploadTimer = 0;
+
+  /**
+   * Block ink and submit while a picture upload is in flight.
+   *
+   * @param {boolean} on
+   * @param {"busy"|"error"|""} mode
+   */
+  function setBoardUploadBusy(on, mode = "busy") {
+    root._boardUploadBusy = on;
+    root.classList.toggle("is-upload-busy", on);
+    busyOverlay.hidden = !on;
+    busyOverlay.dataset.mode = mode || "busy";
+    const pill = busyOverlay.querySelector(".wb-board-busy-pill");
+    const retry = busyOverlay.querySelector(".wb-board-busy-retry");
+    if (pill instanceof HTMLElement) pill.hidden = mode === "error";
+    if (retry instanceof HTMLButtonElement) retry.hidden = mode !== "error";
+    if (pictureBtn instanceof HTMLButtonElement) pictureBtn.disabled = on;
+    if (moreMenuBtn instanceof HTMLButtonElement) moreMenuBtn.disabled = on;
+    if (on) {
+      submit.disabled = true;
+      change.disabled = true;
+      board.lockEditing?.();
+      return;
+    }
+    if (!root._editingLocked) {
+      board.unlockEditing?.();
+      submit.disabled = false;
+      change.disabled = change.hidden;
+    }
+  }
+
+  const retryUpload = busyOverlay.querySelector(".wb-board-busy-retry");
+  retryUpload?.addEventListener("click", () => {
+    setBoardUploadBusy(false, "");
+    fileInput.click();
+  });
 
   /**
    * Resize a picked file to JPEG near 1600px on the long side.
@@ -563,17 +615,55 @@ async function ensurePhoneBoard(slot, key, urls, options) {
    * @returns {Promise<{blob: Blob, width: number, height: number}>}
    */
   async function encodeBoardUpload(file) {
-    const bitmap = await createImageBitmap(file);
     const longSide = 1600;
-    const scale = Math.min(1, longSide / Math.max(bitmap.width, bitmap.height));
-    const w = Math.max(1, Math.round(bitmap.width * scale));
-    const h = Math.max(1, Math.round(bitmap.height * scale));
+  /**
+   * Decode with resize when the browser supports it (EXIF orientation included).
+   *
+   * @param {File} picked
+   * @returns {Promise<ImageBitmap>}
+   */
+  const decodeBitmap = async (picked) => {
+    try {
+      const maxDim = Math.max(1, longSide);
+      const probe = await createImageBitmap(picked);
+      const scale = Math.min(1, maxDim / Math.max(probe.width, probe.height));
+      if (scale >= 1) {
+        probe.close?.();
+        return createImageBitmap(picked, { imageOrientation: "from-image" });
+      }
+      const w = Math.max(1, Math.round(probe.width * scale));
+      const h = Math.max(1, Math.round(probe.height * scale));
+      probe.close?.();
+      return createImageBitmap(picked, {
+        resizeWidth: w,
+        resizeHeight: h,
+        imageOrientation: "from-image",
+      });
+    } catch {
+      const bitmap = await createImageBitmap(picked);
+      const scale = Math.min(1, longSide / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const scratch = document.createElement("canvas");
+      scratch.width = w;
+      scratch.height = h;
+      const sctx = scratch.getContext("2d");
+      if (!sctx) throw new Error("canvas");
+      sctx.drawImage(bitmap, 0, 0, w, h);
+      bitmap.close?.();
+      return createImageBitmap(scratch);
+    }
+  };
+    const bitmap = await decodeBitmap(file);
+    const w = bitmap.width;
+    const h = bitmap.height;
     const scratch = document.createElement("canvas");
     scratch.width = w;
     scratch.height = h;
     const sctx = scratch.getContext("2d");
     if (!sctx) throw new Error("canvas");
     sctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close?.();
     const blob = await new Promise((resolve, reject) => {
       scratch.toBlob((b) => (b ? resolve(b) : reject(new Error("encode"))), "image/jpeg", 0.88);
     });
@@ -659,10 +749,16 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     },
   });
   board.setCollab(true);
+  root._boardApi = board;
+  const initialQImage = slot.getAttribute("data-qboard-image") || "";
+  if (initialQImage) board.setQuestionBackground?.(initialQImage);
 
-  pictureBtn?.addEventListener("click", () => fileInput.click());
+  pictureBtn?.addEventListener("click", () => {
+    if (root._boardUploadBusy) return;
+    fileInput.click();
+  });
   fileInput.addEventListener("change", async () => {
-    if (root._editingLocked) return;
+    if (root._editingLocked || root._boardUploadBusy) return;
     const file = fileInput.files?.[0];
     fileInput.value = "";
     if (!(file instanceof File)) return;
@@ -671,6 +767,10 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       const ok = window.confirm("Replace the picture on this board?");
       if (!ok) return;
     }
+    setBoardUploadBusy(true, "busy");
+    uploadTimer = window.setTimeout(() => {
+      setBoardUploadBusy(true, "error");
+    }, UPLOAD_TIMEOUT_MS);
     try {
       const encoded = await encodeBoardUpload(file);
       const body = new FormData();
@@ -686,6 +786,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
           message === "Your team just added a few pictures. Try again in a minute." ||
           message === "You just added a few pictures. Try again in a minute.";
         showLine(root, message, calm ? "notice" : "error");
+        setBoardUploadBusy(true, "error");
         return;
       }
       const boardW = Number(canvas.dataset.logicalWidth) || 720;
@@ -696,7 +797,10 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         encoded.width,
         encoded.height
       );
-      if (!normRect) return;
+      if (!normRect) {
+        setBoardUploadBusy(false, "");
+        return;
+      }
       const norm = {
         url: safeStudentBoardImageUrl(data.image_url),
         x: normRect.x,
@@ -708,8 +812,13 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       board.rememberBoardImageUndo?.(norm);
       queue.push({ type: "board_image_set", id: "board-image", ...norm });
       submit.disabled = false;
+      setBoardUploadBusy(false, "");
     } catch {
       showLine(root, "Image upload failed.", "error");
+      setBoardUploadBusy(true, "error");
+    } finally {
+      if (uploadTimer) window.clearTimeout(uploadTimer);
+      uploadTimer = 0;
     }
   });
 

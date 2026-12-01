@@ -356,7 +356,7 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
         nh = max(1, int(round(h * scale)))
         image = image.resize((nw, nh), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=88, optimize=True)
+    image.save(buf, format="JPEG", quality=88)
     out = buf.getvalue()
     if len(out) > MAX_UPLOAD_BYTES:
         raise ValueError("image is too large after processing (1 MB max)")
