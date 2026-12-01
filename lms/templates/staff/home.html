@@ -214,14 +214,14 @@
         {# MCK-160 LOW-10: every course shared -> the control is off, with a reason. #}
         {% set fresh_all_shared = (celebration_periods | rejectattr('shared') | list | length) == 0 %}
         <div id="award-start-fresh" class="award-fresh-controls">
-          <label class="field" for="award-fresh-scope">Start fresh for</label>
+          <label class="field" for="award-fresh-scope">Announce for</label>
           <select id="award-fresh-scope"{% if fresh_all_shared %} disabled{% endif %}>
             <option value="all"{% if fresh_all_shared %} disabled{% endif %}>All my classes</option>
             {% for c in celebration_periods %}
             <option value="{{ c.class_id }}" data-class-name="{{ c.course }}"{% if c.shared %} disabled{% endif %}>Only {{ c.course }}</option>
             {% endfor %}
           </select>
-          <button type="button" class="secondary award-fresh-quiet" id="award-fresh-go"{% if fresh_all_shared %} disabled data-unavailable="1" aria-describedby="award-fresh-unavailable"{% endif %}>Start fresh…</button>
+          <button type="button" class="secondary award-fresh-quiet" id="award-fresh-go"{% if fresh_all_shared %} disabled data-unavailable="1" aria-describedby="award-fresh-unavailable"{% endif %}>Announce winners and start a new month</button>
           {% if fresh_all_shared %}
           <p id="award-fresh-unavailable" class="hint award-fresh-unavailable">{{ celebration_staff_copy.start_fresh_all_shared if celebration_staff_copy else "Start fresh isn't available." }}</p>
           {% endif %}
@@ -252,7 +252,7 @@
       {% if celebration_periods %}
       <dialog id="award-fresh-dialog" class="end-live-dialog" aria-labelledby="award-fresh-title">
         <form class="end-live-dialog-form" method="dialog">
-          <h2 id="award-fresh-title">Start Celebrations fresh?</h2>
+          <h2 id="award-fresh-title">Announce winners and start a new month?</h2>
           <ul id="award-fresh-summary" class="award-fresh-summary">
             {% for c in celebration_periods %}
             <li data-class-id="{{ c.class_id }}"{% if c.shared %} data-shared="1"{% endif %}>{{ c.course }} · {{ c.closing_label }}</li>
@@ -262,7 +262,7 @@
           <p class="award-fresh-stays">Attendance and participation records stay in each course.</p>
           <div class="end-live-dialog-actions">
             <button type="submit" class="secondary" value="cancel" id="award-fresh-cancel" autofocus>Cancel</button>
-            <button type="submit" value="confirm" id="award-fresh-confirm">Start fresh</button>
+            <button type="submit" value="confirm" id="award-fresh-confirm">Announce and start</button>
           </div>
         </form>
       </dialog>

@@ -1293,11 +1293,31 @@ CREATE TABLE IF NOT EXISTS celebration_award_periods (
     class_id INTEGER NOT NULL,
     starts_at TEXT NOT NULL,
     created_by_user_id INTEGER,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    closed_at TEXT,
+    window_end TEXT,
+    closed_by_user_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS celebration_period_winners (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    period_id INTEGER NOT NULL,
+    class_id INTEGER NOT NULL,
+    semester_id INTEGER NOT NULL,
+    student_id INTEGER NOT NULL,
+    award_key TEXT NOT NULL DEFAULT 'engaged',
+    rank INTEGER NOT NULL DEFAULT 1,
+    fp TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (period_id) REFERENCES celebration_award_periods(id) ON DELETE CASCADE,
+    UNIQUE(period_id, student_id, award_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_celebration_award_periods_class
     ON celebration_award_periods(class_id, semester_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_celebration_period_winners_period
+    ON celebration_period_winners(period_id, class_id);
 
 CREATE TABLE IF NOT EXISTS access_audit_log (
     id INTEGER PRIMARY KEY,
@@ -2701,6 +2721,7 @@ class LovesDB:
             self._ensure_staff_invite_schema()
             self._ensure_feature_access_schema()
             self._ensure_observation_history_shape()
+            self._ensure_celebration_mck579_schema()
             self._seed()
             self._seed_live_class_features()
             self._seed_live_class_schedules()
@@ -2829,6 +2850,96 @@ class LovesDB:
             f"SELECT {cols}, 'legacy' FROM observation_history_pre52"
         )
         self.conn.execute("DROP TABLE observation_history_pre52")
+
+    def _ensure_celebration_mck579_schema(self) -> None:
+        """MCK-579: closed periods, stored winners, uniqueness on period start."""
+        from mck542_attendance_recompute import LOG_TABLE, _LOG_SCHEMA
+
+        self.conn.executescript(_LOG_SCHEMA)
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS celebration_period_winners (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                period_id INTEGER NOT NULL,
+                class_id INTEGER NOT NULL,
+                semester_id INTEGER NOT NULL,
+                student_id INTEGER NOT NULL,
+                award_key TEXT NOT NULL DEFAULT 'engaged',
+                rank INTEGER NOT NULL DEFAULT 1,
+                fp TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (period_id) REFERENCES celebration_award_periods(id) ON DELETE CASCADE,
+                UNIQUE(period_id, student_id, award_key)
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_celebration_period_winners_period
+                ON celebration_period_winners(period_id, class_id)
+            """
+        )
+        cols = {
+            str(row[1])
+            for row in self.conn.execute("PRAGMA table_info(celebration_award_periods)")
+        }
+        if cols:
+            for name, ddl in (
+                ("closed_at", "ALTER TABLE celebration_award_periods ADD COLUMN closed_at TEXT"),
+                ("window_end", "ALTER TABLE celebration_award_periods ADD COLUMN window_end TEXT"),
+                (
+                    "closed_by_user_id",
+                    "ALTER TABLE celebration_award_periods ADD COLUMN closed_by_user_id INTEGER",
+                ),
+            ):
+                if name not in cols:
+                    self.conn.execute(ddl)
+        dup = self.conn.execute(
+            """
+            SELECT semester_id, class_id, starts_at, COUNT(*) AS n
+            FROM celebration_award_periods
+            GROUP BY semester_id, class_id, starts_at
+            HAVING n > 1
+            LIMIT 1
+            """
+        ).fetchone()
+        if dup is None:
+            self.conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_celebration_award_periods_unique
+                    ON celebration_award_periods(semester_id, class_id, starts_at)
+                """
+            )
+        else:
+            logger.warning(
+                "MCK-579: skipped unique index on celebration_award_periods (duplicate rows)"
+            )
+        _ = LOG_TABLE  # schema side effect only
+
+    def delete_celebration_period_winners(self, class_id: int, student_ids: list[int]) -> int:
+        """Remove stored Most Engaged winner rows for deleted roster students.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            student_ids: Removed ``students.id`` values.
+
+        Returns:
+            Rows deleted.
+        """
+        ids = sorted({int(x) for x in student_ids})
+        if not ids:
+            return 0
+        placeholders = ",".join("?" * len(ids))
+        with self._lock:
+            cur = self.conn.execute(
+                f"""
+                DELETE FROM celebration_period_winners
+                WHERE class_id = ? AND student_id IN ({placeholders})
+                """,
+                (int(class_id), *ids),
+            )
+            self.conn.commit()
+        return int(cur.rowcount or 0)
 
     def _install_sqlite_board_ops(self) -> None:
         """Create the sqlite board-op tables and use them until Postgres attaches.
@@ -8692,6 +8803,8 @@ class LovesDB:
         """
         tables = (
             "live_result_snapshots",
+            "celebration_period_winners",
+            "mck542_recompute_log",
             "avatar_reward_grants",
             "grade_category_weights",
             "grade_module_rules",

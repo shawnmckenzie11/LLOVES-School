@@ -34,7 +34,7 @@ import os
 import time
 import unicodedata
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from threading import Lock
 from typing import Any
 
@@ -123,7 +123,13 @@ STAFF_COPY: dict[str, str] = {
     "start_fresh_all_shared": "Start fresh isn't available: all your courses are shared with another teacher.",  # Wonder copy slot
     # MCK-160 LOW-11: an unexpected server error (always sent as JSON).
     "start_fresh_failed": "Couldn't start fresh. Try again.",  # Wonder copy slot
+    # MCK-579: monthly announce (Wonder placeholder copy).
+    "staff_announced_panel": "On the public board until you announce next month.",  # Wonder copy slot
+    "staff_period_running": "{since} — attendance counts toward the next announce.",  # Wonder copy slot
+    "announce_failed": "Couldn't announce winners. Try again.",  # Wonder copy slot
 }
+
+ANNOUNCE_FAILED = STAFF_COPY["announce_failed"]
 
 START_FRESH_FAILED = STAFF_COPY["start_fresh_failed"]
 
@@ -863,6 +869,141 @@ def _engaged_snapshot_cards(
     return out
 
 
+def _winners_for_course(school: Any, course: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Latest closed period and winner rows for one section code."""
+    semester_id = _active_semester_id(school)
+    if semester_id is None:
+        return None, []
+    class_ids = [
+        int(r["class_id"])
+        for r in _active_class_rows(school)
+        if str(r.get("course") or "").upper() == course.upper()
+    ]
+    if not class_ids:
+        return None, []
+    try:
+        with school._lock:
+            row = school.conn.execute(
+                """
+                SELECT p.*
+                FROM celebration_award_periods p
+                WHERE p.semester_id = ? AND p.class_id IN ({})
+                  AND p.closed_at IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM celebration_period_winners w
+                      WHERE w.period_id = p.id AND w.award_key = 'engaged'
+                  )
+                ORDER BY p.id DESC
+                LIMIT 1
+                """.format(",".join("?" * len(class_ids))),
+                (int(semester_id), *class_ids),
+            ).fetchone()
+            if row is None:
+                return None, []
+            winners = [
+                dict(w)
+                for w in school.conn.execute(
+                    """
+                    SELECT * FROM celebration_period_winners
+                    WHERE period_id = ? AND award_key = 'engaged'
+                    ORDER BY rank, student_id
+                    """,
+                    (int(row["id"]),),
+                )
+            ]
+    except Exception:  # noqa: BLE001
+        return None, []
+    return dict(row), winners
+
+
+def _card_from_announced_period(
+    school: Any, course: str, period: dict[str, Any], winners: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Snapshot-shaped Most Engaged card from stored winner rows."""
+    if not winners:
+        return None
+    leaders: list[dict[str, Any]] = []
+    refs = []
+    for win in winners:
+        row = _roster_row(school, win["class_id"], win["student_id"])
+        if row is None:
+            continue
+        fp = str(win.get("fp") or "") or _student_fp(
+            school, int(win["class_id"]), int(win["student_id"]), _roster_token(row)
+        )
+        refs.append(
+            {
+                "class_id": int(win["class_id"]),
+                "student_id": int(win["student_id"]),
+                "fp": fp,
+            }
+        )
+        leaders.append(
+            {
+                "class_id": int(win["class_id"]),
+                "student_id": int(win["student_id"]),
+                "name": student_public_name(row),
+                "present": 0,
+                "points": 0.0,
+            }
+        )
+    if not refs:
+        return None
+    card = _engaged_card(course, leaders)
+    start = award_periods.school_date(period.get("starts_at"))
+    end = award_periods.school_date(period.get("window_end") or period.get("closed_at"))
+    card["students"] = refs
+    card["period_id"] = int(period["id"])
+    card["period_start"] = start.isoformat() if start else str(period.get("starts_at") or "")
+    card["through"] = end.isoformat() if end else ""
+    return card
+
+
+def _write_announced_snapshot_cards(school: Any, previews: Any) -> None:
+    """Replace announced courses' public snapshot cards after a successful click.
+
+    Args:
+        school: ``SchoolDB`` instance.
+        previews: Iterable of ``ClassPreview`` rows from ``celebration_mck579``.
+    """
+    semester_id = _active_semester_id(school)
+    if semester_id is None:
+        return
+    epoch = _freeze_epoch(school)
+    cards_by_course: dict[str, dict[str, Any]] = {}
+    for preview in previews:
+        if getattr(preview, "empty", False) or not getattr(preview, "period_id", 0):
+            continue
+        period, winners = _winners_for_course(school, preview.course)
+        if period is None or not winners:
+            continue
+        card = _card_from_announced_period(school, preview.course, period, winners)
+        if card is not None:
+            cards_by_course[preview.course] = card
+    if not cards_by_course:
+        return
+    raw, saved = _usable_snapshot(school)
+    if saved is None:
+        saved = {
+            "version": SNAPSHOT_VERSION,
+            "semester_id": semester_id,
+            "epoch": epoch,
+            "kid": _key_id(school),
+            "taken_at": award_periods.school_now().date().isoformat(),
+            "cards": [],
+        }
+    kept = [c for c in saved.get("cards") or [] if c.get("course") not in cards_by_course]
+    merged = sorted(
+        kept + list(cards_by_course.values()),
+        key=_course_order,
+    )
+    text = json.dumps({**saved, "cards": merged})
+    if raw is None:
+        school.add_school_setting_if_missing(SETTING_PUBLIC_SNAPSHOT, text)
+    else:
+        school.compare_and_set_school_setting(SETTING_PUBLIC_SNAPSHOT, raw, text)
+
+
 def _parse_snapshot(raw: str | None) -> dict[str, Any] | None:
     """Snapshot dict, or None when blank, corrupt, or an older format."""
     if not str(raw or "").strip():
@@ -1166,10 +1307,21 @@ def _engaged_display(school: Any) -> list[dict[str, Any]]:
     (ids + fingerprints, resolved now) or "live" (board form);
     ``through`` is the stored date the card's tally ends, or None.
 
-    Frozen: the stored snapshot (or the unstored ranking while nothing can
-    be stored). Unfrozen: the live ranking. Either way, a course with no
-    card of its own shows its held card (Start fresh, HIGH-1).
+    MCK-579: announced winners stay on the board until the next announce;
+    mid-month live leaders never replace them. Before the first announce in
+    a semester, the first-period snapshot or live ranking still applies.
     """
+    announced: list[dict[str, Any]] = []
+    for course in ENGAGED_COURSES:
+        period, winners = _winners_for_course(school, course)
+        if period is None:
+            continue
+        card = _card_from_announced_period(school, course, period, winners)
+        if card is not None:
+            through = card.get("through") or period.get("window_end")
+            announced.append({"card": card, "form": "snapshot", "through": through})
+    if announced:
+        return sorted(announced, key=lambda e: _course_order(e["card"]))
     out: list[dict[str, Any]] = []
     if celebrations_frozen():
         snapshot = frozen_celebration_snapshot(school)
@@ -1283,8 +1435,18 @@ def staff_award_periods(school: Any, teacher_user_id: int) -> list[dict[str, Any
         start = award_periods.school_date(period.get("starts_at")) or first_day
         end = None if period else first_end
         label = award_periods.period_label(start, end, WONDER_COPY)
-        # The period a Start fresh now would close (named in the confirm).
-        closing_end = today if end is None else min(end, today)
+        # MCK-579: confirm names the window that would close on announce.
+        last_closed = award_periods.last_closed_period(school, semester_id or 0, class_id)
+        if period:
+            close_start = award_periods.school_date(period.get("starts_at")) or first_day
+        elif last_closed and last_closed.get("window_end"):
+            last_day = award_periods.school_date(last_closed["window_end"])
+            close_start = (last_day + timedelta(days=1)) if last_day else date(2026, 10, 2)
+        elif closed:
+            close_start = date(2026, 10, 2)
+        else:
+            close_start = first_day
+        closing_end = today
         card = board.get(course)
         board_label = card.get("period_label") if card else None
         card_start = award_periods.school_date(card.get("period_start")) if card else None
@@ -1449,86 +1611,29 @@ def start_fresh_award_tally(
     teacher_user_id: int,
     class_id: int | None = None,
 ) -> dict[str, Any]:
-    """Restart the Celebrations award tally from now (MCK-133).
+    """Announce Most Engaged winners and start a new award period (MCK-579).
 
-    Opens a new award period starting now for one class, or for every class
-    this teacher has in the active semester. Saved attendance and points
-    are not touched; only sessions from now on (scheduled or begun) count
-    toward the board. The Shoutout is not affected.
-
-    The reset courses' cards as the board showed them just before the click
-    stay on show (retired, with their old timeframe) until the new period
-    has a winner: in the stored snapshot when it has them, else as held
-    cards (HIGH-1). A class whose current period opened within
-    ``REPEAT_WINDOW_SECONDS`` keeps it (LOW-5).
-
-    Args:
-        school: ``SchoolDB`` instance.
-        teacher_user_id: Acting staff user.
-        class_id: One class, or None for all of this teacher's classes.
-
-    Returns:
-        ``{periods: [...], skipped: [{class_id, course}], classes: ...}``.
-        With ``class_id`` None, classes whose course is shared with another
-        teacher are skipped (listed in ``skipped``) rather than refusing all.
+    Delegates to ``celebration_mck579.announce_award_winners`` (replaces the
+    MCK-133 Start fresh tally-only flow). The POST route keeps the same path
+    for backward-compatible staff JS.
 
     Raises:
-        ValueError: No active semester or no classes in scope.
-        PermissionError: ``class_id`` is not one of this teacher's classes.
-        AwardTallyBusy: A class in scope has a live or unsaved session.
-        AwardTallyShared: The one class's course card (or every course in
-            scope) also covers another teacher's class (MED-4); nothing is
-            written.
+        ValueError, PermissionError, AwardTallyBusy, AwardTallyShared — same
+        as ``announce_award_winners``.
     """
-    semester_id = _active_semester_id(school)
-    if semester_id is None:
-        raise ValueError("There is no active semester.")
-    mine = {int(cls["id"]): cls for cls in _classes_on_dashboard(school, int(teacher_user_id))}
-    if class_id is not None:
-        if int(class_id) not in mine:
-            raise PermissionError("That class is not yours.")
-        targets = [int(class_id)]
-    else:
-        targets = sorted(mine)
-    if not targets:
-        raise ValueError("You have no classes this semester.")
-    course_of = {int(row["class_id"]): str(row["course"]) for row in _active_class_rows(school)}
-    shared = _shared_courses(school, int(teacher_user_id), targets)
-    skipped: list[dict[str, Any]] = []
-    if shared:
-        shared_upper = {c.upper() for c in shared}
-        keep = [c for c in targets if str(course_of.get(c) or "").upper() not in shared_upper]
-        if class_id is not None or not keep:
-            raise AwardTallyShared(
-                shared_refusal(list(shared))
-            )
-        skipped = [
-            {"class_id": c, "course": course_of.get(c) or ""} for c in targets if c not in keep
-        ]
-        targets = keep
-    busy = [cid for cid in targets if _class_running(school, cid)]
-    if busy:
-        raise AwardTallyBusy("A class is running. Save or end it, then try again.")
-    repeat = award_periods.recent_periods(school, semester_id, targets)
-    new_courses = {course_of[c] for c in targets if c not in repeat and course_of.get(c)}
-    # The reset courses' cards as the board shows them now, before the
-    # new periods change the ranking.
-    pre = _engaged_snapshot_cards(school, sorted(new_courses)) if new_courses else []
-    opened = award_periods.open_periods(
-        school,
-        semester_id=semester_id,
-        class_ids=targets,
-        user_id=int(teacher_user_id),
-        starts_at=award_periods.school_now(),
+    try:
+        from celebration_mck579 import announce_award_winners
+    except ImportError:
+        from lms.celebration_mck579 import announce_award_winners
+
+    out = announce_award_winners(
+        school, teacher_user_id=int(teacher_user_id), class_id=class_id
     )
-    reset = {course_of[r["class_id"]] for r in opened if not r.get("reused") and course_of.get(r["class_id"])}
-    covered = _retire_snapshot_courses(school, reset)
-    _hold_cards(school, pre, reset - covered)
-    clear_public_celebration_memo()
     return {
-        "periods": opened,
-        "skipped": skipped,
-        "classes": staff_award_periods(school, int(teacher_user_id)),
+        "periods": out.get("periods") or [],
+        "skipped": out.get("skipped") or [],
+        "previews": out.get("previews") or [],
+        "classes": out.get("classes") or staff_award_periods(school, int(teacher_user_id)),
     }
 
 

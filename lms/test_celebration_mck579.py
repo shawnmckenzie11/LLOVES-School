@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""MCK-579: monthly announce winners and stored periods."""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+LMS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(LMS_DIR))
+sys.path.insert(0, str(LMS_DIR.parent))
+
+os.environ.pop("GOOGLE_CLIENT_ID", None)
+os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
+
+import celebration_periods as periods  # noqa: E402
+from celebration_mck579 import (  # noqa: E402
+    ANNOUNCE_SHORT_WINDOW,
+    MCK542_BLOCK_MESSAGE,
+    mck542_correction_applied,
+    preview_announce_classes,
+    window_span_days,
+)
+import test_celebration_periods as periods_tests  # noqa: E402
+
+
+class Mck579AnnounceTests(unittest.TestCase):
+    """Focused announce flow tests (no student names in assertions)."""
+
+    setUp = periods_tests.StartFreshTests.setUp
+    tearDown = periods_tests.StartFreshTests.tearDown
+
+    _populate = periods_tests.StartFreshTests._populate
+    _log_day = periods_tests.StartFreshTests._log_day
+    _ids = periods_tests.StartFreshTests._ids
+    _fresh = periods_tests.StartFreshTests._fresh
+    _at = periods_tests.StartFreshTests._at
+
+    def _teacher_id(self) -> int:
+        return int(self.school.get_user_by_email("teacher@gmail.com")["id"])
+
+    def _seed_mck542(self) -> None:
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO mck542_recompute_log (
+                    run_id, applied_at, kind, class_id, column_id, student_id
+                ) VALUES ('test-mck579', '2026-10-22T12:00:00', 'attendance', 1, 1, 1)
+                """
+            )
+            self.school.conn.commit()
+
+    def _open_period(self, class_id: int, starts_at: str) -> None:
+        semester_id = int(self.school.get_active_semester()["id"])
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO celebration_award_periods
+                    (semester_id, class_id, starts_at, created_at)
+                VALUES (?, ?, ?, '2026-11-01T12:00:00')
+                """,
+                (semester_id, class_id, starts_at),
+            )
+            self.school.conn.commit()
+
+    def test_current_periods_ignores_closed_rows(self) -> None:
+        """Open period is the newest row with closed_at unset."""
+        class_id = self._populate(["Student A"])
+        semester_id = int(self.school.get_active_semester()["id"])
+        self._open_period(class_id, "2026-11-01T00:00:00")
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE celebration_award_periods
+                SET closed_at = '2026-11-01T12:00:00', window_end = '2026-11-01'
+                WHERE class_id = ?
+                """,
+                (class_id,),
+            )
+            self.school.conn.execute(
+                """
+                INSERT INTO celebration_award_periods
+                    (semester_id, class_id, starts_at, created_at)
+                VALUES (?, ?, '2026-11-02T00:00:00', '2026-11-02T12:00:00')
+                """,
+                (semester_id, class_id),
+            )
+            self.school.conn.commit()
+        current = periods.current_periods(self.school, semester_id)
+        self.assertEqual(current[class_id]["starts_at"], "2026-11-02T00:00:00")
+
+    def test_short_window_blocked(self) -> None:
+        """Windows under seven days are refused with nothing written."""
+        class_id = self._populate(["Student A"])
+        self._seed_mck542()
+        self._open_period(class_id, "2026-11-10T00:00:00")
+        self._at("2026-11-11T12:00:00")
+        preview = preview_announce_classes(
+            self.school, teacher_user_id=self._teacher_id(), class_id=class_id
+        )
+        row = preview["previews"][0]
+        self.assertIn(ANNOUNCE_SHORT_WINDOW, row["blocked"])
+        before = self._count_periods()
+        rv = self._fresh(scope="class", class_id=class_id)
+        self.assertEqual(rv.status_code, 400)
+        self.assertEqual(self._count_periods(), before)
+
+    def test_mck542_block_until_applied(self) -> None:
+        """Announce touching Oct 21+ is blocked without MCK-542 apply."""
+        class_id = self._populate(["Student A"])
+        self._at("2026-11-10T12:00:00")
+        preview = preview_announce_classes(
+            self.school, teacher_user_id=self._teacher_id(), class_id=class_id
+        )
+        self.assertIn(MCK542_BLOCK_MESSAGE, preview["previews"][0]["blocked"])
+
+    def test_gap_window_span_from_oct_2(self) -> None:
+        """Implicit first period: gap preview spans from Oct 2 to now."""
+        class_id = self._populate(["Student A"])
+        self._seed_mck542()
+        self._at("2026-11-10T12:00:00")
+        preview = preview_announce_classes(
+            self.school, teacher_user_id=self._teacher_id(), class_id=class_id
+        )
+        row = preview["previews"][0]
+        span = window_span_days(
+            periods._wall("2026-10-02T00:00:00") or datetime(2026, 10, 2),
+            datetime(2026, 11, 10, 12, 0),
+        )
+        self.assertGreaterEqual(span, 7)
+        self.assertIn("Oct 2", row["window_label"])
+
+    def _count_periods(self) -> int:
+        with self.school._lock:
+            return int(
+                self.school.conn.execute(
+                    "SELECT COUNT(*) FROM celebration_award_periods"
+                ).fetchone()[0]
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -140,7 +140,9 @@ def met_on_or_before(session_starts_at: Any, last_day: date) -> bool:
 def current_periods(school: Any, semester_id: int | None) -> dict[int, dict[str, Any]]:
     """Current period per class in one semester: ``{class_id: row}``.
 
-    Classes with no row are in their first period and are left out.
+    Classes with no open row are in their first period and are left out.
+    MCK-579: the current row is the newest one with ``closed_at`` unset, not
+    simply ``MAX(id)`` (older closed rows may have higher ids after backfill).
     A missing table (an old file before boot ran SCHEMA) reads as none.
     """
     if semester_id is None:
@@ -149,12 +151,13 @@ def current_periods(school: Any, semester_id: int | None) -> dict[int, dict[str,
         with school._lock:
             rows = school.conn.execute(
                 """
-                SELECT p.id, p.class_id, p.starts_at, p.created_at, p.created_by_user_id
+                SELECT p.id, p.class_id, p.starts_at, p.created_at, p.created_by_user_id,
+                       p.closed_at, p.window_end, p.closed_by_user_id
                 FROM celebration_award_periods p
                 JOIN (
                     SELECT class_id, MAX(id) AS id
                     FROM celebration_award_periods
-                    WHERE semester_id = ?
+                    WHERE semester_id = ? AND closed_at IS NULL
                     GROUP BY class_id
                 ) cur ON cur.id = p.id
                 """,
@@ -163,6 +166,45 @@ def current_periods(school: Any, semester_id: int | None) -> dict[int, dict[str,
     except sqlite3.OperationalError:
         return {}
     return {int(row["class_id"]): dict(row) for row in rows}
+
+
+def all_period_rows(school: Any, semester_id: int, class_id: int) -> list[dict[str, Any]]:
+    """Every stored award period for one class in a semester, oldest first."""
+    try:
+        with school._lock:
+            rows = school.conn.execute(
+                """
+                SELECT id, class_id, starts_at, created_at, created_by_user_id,
+                       closed_at, window_end, closed_by_user_id
+                FROM celebration_award_periods
+                WHERE semester_id = ? AND class_id = ?
+                ORDER BY id ASC
+                """,
+                (int(semester_id), int(class_id)),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(row) for row in rows]
+
+
+def last_closed_period(school: Any, semester_id: int, class_id: int) -> dict[str, Any] | None:
+    """The newest closed award period for a class, if any."""
+    try:
+        with school._lock:
+            row = school.conn.execute(
+                """
+                SELECT id, class_id, starts_at, created_at, created_by_user_id,
+                       closed_at, window_end, closed_by_user_id
+                FROM celebration_award_periods
+                WHERE semester_id = ? AND class_id = ? AND closed_at IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (int(semester_id), int(class_id)),
+            ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return dict(row) if row else None
 
 
 # LOW-5: a Start fresh within this many seconds of the class's current
