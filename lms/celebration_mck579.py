@@ -36,6 +36,7 @@ try:
         _student_fp,
         _write_announced_snapshot_cards,
         clear_public_celebration_memo,
+        session_ranking_participation_points,
         shared_refusal,
         staff_award_periods,
         student_public_name,
@@ -59,6 +60,7 @@ except ImportError:
         _student_fp,
         _write_announced_snapshot_cards,
         clear_public_celebration_memo,
+        session_ranking_participation_points,
         shared_refusal,
         staff_award_periods,
         student_public_name,
@@ -156,8 +158,9 @@ def gather_class_stats_for_window(
     """Rank inputs for one class within an inclusive award window.
 
     Present days count distinct meeting days with ``present`` on ended
-    sessions in the window. Points sum ``session_scores.points`` on those
-    sessions. Catch-up runs and test sessions are excluded.
+    sessions in the window.     Points use adjusted participation column totals (dashboard cells, vote
+    bonuses, Explore deltas). Catch-up runs and test
+    sessions are excluded.
     """
     game = school.game
     start_day = award_periods.school_date(window_start) or window_start.date()
@@ -203,6 +206,15 @@ def gather_class_stats_for_window(
         test_ids = set()
     catchup_ids = _catchup_session_ids(school, class_id)
     skip_sessions = test_ids | catchup_ids
+    try:
+        dash = game.dashboard(int(class_id), sort="az", include_test_students=False)
+        dash_cells = dict(dash.get("cells") or {})
+    except Exception:  # noqa: BLE001
+        dash_cells = {}
+    try:
+        session_meta = school.participation_session_meta(int(class_id))
+    except Exception:  # noqa: BLE001
+        session_meta = {}
     session_days: dict[int, str] = {}
     counted: set[int] = set()
     for session in sessions:
@@ -235,7 +247,19 @@ def gather_class_stats_for_window(
         if sid not in counted:
             continue
         stid = int(row["student_id"])
-        points_by_student[stid] = points_by_student.get(stid, 0.0) + float(row.get("points") or 0)
+        cell = dash_cells.get(f"{sid}:{stid}") or {}
+        meta = session_meta.get(str(sid)) or {}
+        pts = session_ranking_participation_points(
+            school,
+            int(class_id),
+            stid,
+            sid,
+            dashboard_cell_points=float(cell.get("points") or row.get("points") or 0),
+            session_score_points=float(row.get("points") or 0),
+            run_key=str(meta.get("run_key") or "") or None,
+            live_module=str(meta.get("live_module") or "") or None,
+        )
+        points_by_student[stid] = points_by_student.get(stid, 0.0) + float(pts)
         day = session_days.get(sid)
         if day and int(row.get("present") or 0) == 1:
             present_days.setdefault(stid, set()).add(day)
@@ -357,8 +381,13 @@ def _window_for_open_row(
         if start is None:
             start = GAP_PERIOD_START
         return start, now
-    # Implicit first period — gap since defined first-period end.
+    # Implicit period before any row: first semester slice, or gap after Oct 1.
+    now_day = award_periods.school_date(now.isoformat()) or now.date()
+    first_end = _first_period_window_end(school, first_day)
     if _backfill_needed(school, _active_semester_id(school) or 0, class_id):
+        if first_day and first_end is not None and now_day <= first_end:
+            start = datetime.combine(first_day, datetime.min.time())
+            return start, now
         return GAP_PERIOD_START, now
     start = datetime.combine(first_day, datetime.min.time()) if first_day else GAP_PERIOD_START
     return start, now
@@ -444,6 +473,28 @@ def _announce_impl(
     for cid in targets:
         course = teacher_course_title(school, mine[cid])
         open_row = award_periods.current_periods(school, semester_id).get(cid)
+        if not dry_run:
+            reuse = _recent_announce_reuse(school, semester_id, cid, now)
+            if reuse:
+                closed = reuse["closed"]
+                win_start = award_periods._wall(closed.get("starts_at")) or GAP_PERIOD_START
+                win_end = award_periods._wall(closed.get("closed_at")) or now
+                label = award_periods.period_label(
+                    award_periods.school_date(win_start.isoformat()),
+                    window_end_inclusive(win_end),
+                    WONDER_COPY,
+                )
+                previews.append(
+                    ClassPreview(
+                        class_id=cid,
+                        course=course,
+                        window_label=label,
+                        window_start=win_start.isoformat(),
+                        window_end=win_end.isoformat(),
+                        period_id=int(closed.get("id") or 0),
+                    )
+                )
+                continue
         win_start, win_end = _window_for_open_row(
             school, cid, open_row, first_day=first_day, now=now
         )

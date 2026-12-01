@@ -110,17 +110,17 @@ STAFF_COPY: dict[str, str] = {
     # when the course's card is from the class's current period, the line
     # uses the card's own label (MCK-160 LOW-12).
     "staff_period_first": "{label}",  # Wonder copy slot
-    "staff_period_first_ended": "{label}. Ended. Start fresh to count new classes.",  # Wonder copy slot
+    "staff_period_first_ended": "{label}. Ended. Announce winners to count new classes.",  # Wonder copy slot
     "staff_period_new": "{since}",  # Wonder copy slot
     "staff_period_new_board": "{since}. The board shows {board} until there's a new winner.",  # Wonder copy slot
     # Appended (after the line's own text) for a course whose card also
     # covers another teacher's class: Start fresh is not offered (MED-4).
-    "staff_period_shared": "{line}. Start fresh isn't available for courses shared with another teacher.",  # Wonder copy slot
+    "staff_period_shared": "{line}. Announce isn't available for courses shared with another teacher.",  # Wonder copy slot
     # Start fresh refused: the course card covers another teacher's class.
-    "start_fresh_shared": "Couldn't start fresh. {courses} is shared with another teacher's class. Nothing changed.",  # Wonder copy slot
-    "start_fresh_shared_many": "Couldn't start fresh. {courses} are shared with other teachers' classes. Nothing changed.",  # Wonder copy slot
+    "start_fresh_shared": "Couldn't announce winners. {courses} is shared with another teacher's class. Nothing changed.",  # Wonder copy slot
+    "start_fresh_shared_many": "Couldn't announce winners. {courses} are shared with other teachers' classes. Nothing changed.",  # Wonder copy slot
     # MCK-160 LOW-10: every course this teacher has is shared.
-    "start_fresh_all_shared": "Start fresh isn't available: all your courses are shared with another teacher.",  # Wonder copy slot
+    "start_fresh_all_shared": "Announce isn't available: all your courses are shared with another teacher.",  # Wonder copy slot
     # MCK-160 LOW-11: an unexpected server error (always sent as JSON).
     "start_fresh_failed": "Couldn't start fresh. Try again.",  # Wonder copy slot
     # MCK-579: monthly announce (Wonder placeholder copy).
@@ -130,8 +130,8 @@ STAFF_COPY: dict[str, str] = {
 }
 
 ANNOUNCE_FAILED = STAFF_COPY["announce_failed"]
+START_FRESH_FAILED = ANNOUNCE_FAILED
 
-START_FRESH_FAILED = STAFF_COPY["start_fresh_failed"]
 
 
 def course_list(courses: list[str]) -> str:
@@ -282,6 +282,121 @@ def _active_class_rows(school: Any) -> list[dict[str, Any]]:
 # provisional joins that End-without-save resets (status back to
 # ``template``). Templates are empty grid columns.
 COUNTED_SESSION_STATUSES = frozenset({"ended"})
+
+_PUBLIC_TIE_NAME_CAP = 6
+_POINTS_MATCH_EPSILON = 1e-6
+
+
+def session_explore_points_delta(
+    school: Any, class_id: int, student_id: int, run_key: str
+) -> float:
+    """Explore-weighted participation delta for one run (MCK-548), one student.
+
+    Args:
+        school: ``SchoolDB`` instance.
+        class_id: Game-show ``classes.id``.
+        student_id: Roster id.
+        run_key: Live run tied to the session column.
+
+    Returns:
+        Net weight added or removed by teacher cell changes in that run.
+    """
+    run = str(run_key or "").strip()
+    if not run:
+        return 0.0
+    try:
+        from lesson_slides_explore import class_has_changes, read_run_cells, run_questions
+    except ImportError:
+        from lms.lesson_slides_explore import (  # type: ignore
+            class_has_changes,
+            read_run_cells,
+            run_questions,
+        )
+
+    if not class_has_changes(school, int(class_id)):
+        return 0.0
+    questions = run_questions(school, int(class_id), run)
+    if not questions:
+        return 0.0
+    cells = read_run_cells(
+        school,
+        int(class_id),
+        run,
+        student_ids=[int(student_id)],
+        questions=questions,
+    )
+    delta = 0.0
+    for question in questions:
+        weight = float(question.get("weight") or 0)
+        if weight <= 0:
+            continue
+        cell = cells.get((int(student_id), str(question["question_key"])))
+        if not cell or not cell.get("changed"):
+            continue
+        auto_part = bool((cell.get("auto") or {}).get("participated"))
+        adj_part = bool((cell.get("adjusted") or {}).get("participated"))
+        if adj_part and not auto_part:
+            delta += weight
+        elif not adj_part and auto_part:
+            delta -= weight
+    return delta
+
+
+def session_ranking_participation_points(
+    school: Any,
+    class_id: int,
+    student_id: int,
+    session_id: int,
+    *,
+    dashboard_cell_points: float,
+    session_score_points: float,
+    run_key: str | None,
+    live_module: str | None,
+) -> float:
+    """Participation points for Most Engaged ranking in one session column.
+
+    Uses the dashboard cell ``points`` value. When it still matches the raw
+    ``session_scores`` points, adds vote bonuses and Explore-weighted deltas so
+    ranking agrees with the Participation tab.
+
+    Args:
+        school: ``SchoolDB`` instance.
+        class_id: Game-show ``classes.id``.
+        student_id: Roster id.
+        session_id: Tracker session id (unused; kept for tracing).
+        dashboard_cell_points: ``game.dashboard`` cell points.
+        session_score_points: Raw ``session_scores.points``.
+        run_key: Participation run for the column, if known.
+        live_module: Module label for vote bonus rollup.
+
+    Returns:
+        Adjusted points for this session column.
+    """
+    _ = session_id
+    cell_pts = float(dashboard_cell_points or 0)
+    raw_pts = float(session_score_points or 0)
+    if abs(cell_pts - raw_pts) > _POINTS_MATCH_EPSILON:
+        return round(cell_pts, 2)
+    try:
+        from vote_build import vote_bonus_adjustment
+    except ImportError:
+        from lms.vote_build import vote_bonus_adjustment  # type: ignore
+
+    mod = str(live_module or "").strip().upper()
+    run = str(run_key or "").strip() or None
+    bonus = float(
+        vote_bonus_adjustment(
+            school,
+            int(class_id),
+            mod,
+            int(student_id),
+            run,
+            counted_runs_only=True,
+        )
+        or 0
+    )
+    explore = session_explore_points_delta(school, int(class_id), int(student_id), run or "")
+    return round(cell_pts + bonus + explore, 2)
 
 
 def _gather_stats(school: Any) -> list[dict[str, Any]]:
@@ -762,28 +877,42 @@ def _public_labels(school: Any, card: dict[str, Any]) -> list[tuple[dict[str, in
 
 
 def _public_shape(card: dict[str, Any], names: list[str]) -> dict[str, Any] | None:
-    """Public JSON card: no roster ids, every tied name kept.
+    """Public JSON card: no roster ids; ties show up to six names.
 
     Args:
         card: Internal or snapshot card (``key``, ``course``, ``detail``...).
-        names: Public names in display order.
+        names: Public names in display order (already tie-sorted).
 
     Returns:
-        ``key``, ``name`` (names joined with ", "), ``names``, ``course``,
-        ``detail``, ``title``, and ``kicker``, or None when no name is left.
+        ``key``, ``name`` (joined, with "and N more" past six), ``names`` (up
+        to six), ``course``, ``detail``, ``title``, and ``kicker``, or None
+        when no name is left.
     """
     names = [str(n).strip() for n in names if str(n or "").strip()]
     if not names:
         return None
-    return {
+    shown = names[:_PUBLIC_TIE_NAME_CAP]
+    extra = len(names) - len(shown)
+    window_label = str(card.get("window_label") or "").strip()
+    period_label = str(card.get("period_label") or "").strip()
+    if extra > 0:
+        display_name = f"{', '.join(shown)}, and {extra} more"
+    else:
+        display_name = ", ".join(names)
+    out = {
         "key": str(card.get("key") or ""),
-        "name": ", ".join(names),
-        "names": names,
+        "name": display_name,
+        "names": shown,
         "course": str(card.get("course") or "").strip(),
         "detail": str(card.get("detail") or ""),
         "title": str(card.get("title") or ""),
         "kicker": str(card.get("kicker") or ""),
     }
+    if window_label:
+        out["window_label"] = window_label
+    if period_label:
+        out["period_label"] = period_label
+    return out
 
 
 def _public_card(school: Any, card: dict[str, Any]) -> dict[str, Any] | None:
@@ -1311,7 +1440,7 @@ def _engaged_display(school: Any) -> list[dict[str, Any]]:
     mid-month live leaders never replace them. Before the first announce in
     a semester, the first-period snapshot or live ranking still applies.
     """
-    announced: list[dict[str, Any]] = []
+    announced_by_course: dict[str, dict[str, Any]] = {}
     for course in ENGAGED_COURSES:
         period, winners = _winners_for_course(school, course)
         if period is None:
@@ -1319,9 +1448,11 @@ def _engaged_display(school: Any) -> list[dict[str, Any]]:
         card = _card_from_announced_period(school, course, period, winners)
         if card is not None:
             through = card.get("through") or period.get("window_end")
-            announced.append({"card": card, "form": "snapshot", "through": through})
-    if announced:
-        return sorted(announced, key=lambda e: _course_order(e["card"]))
+            announced_by_course[course] = {
+                "card": card,
+                "form": "snapshot",
+                "through": through,
+            }
     out: list[dict[str, Any]] = []
     if celebrations_frozen():
         snapshot = frozen_celebration_snapshot(school)
@@ -1342,6 +1473,13 @@ def _engaged_display(school: Any) -> list[dict[str, Any]]:
         shown = {str(e["card"].get("course") or "") for e in out}
     for card in _held_cards(school, shown):
         out.append({"card": card, "form": "snapshot", "through": card.get("through")})
+    if announced_by_course:
+        out = [
+            entry
+            for entry in out
+            if str(entry.get("card", {}).get("course") or "") not in announced_by_course
+        ]
+        out.extend(announced_by_course.values())
     return sorted(out, key=lambda e: _course_order(e["card"]))
 
 

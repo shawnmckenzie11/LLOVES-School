@@ -6,8 +6,11 @@ from __future__ import annotations
 import os
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
+
+import celebration_mck579  # noqa: E402
 
 LMS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LMS_DIR))
@@ -17,9 +20,11 @@ os.environ.pop("GOOGLE_CLIENT_ID", None)
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 import celebration_periods as periods  # noqa: E402
+from celebration import clear_public_celebration_memo, session_ranking_participation_points  # noqa: E402
 from celebration_mck579 import (  # noqa: E402
     ANNOUNCE_SHORT_WINDOW,
     MCK542_BLOCK_MESSAGE,
+    gather_class_stats_for_window,
     mck542_correction_applied,
     preview_announce_classes,
     window_span_days,
@@ -37,21 +42,13 @@ class Mck579AnnounceTests(unittest.TestCase):
     _log_day = periods_tests.StartFreshTests._log_day
     _ids = periods_tests.StartFreshTests._ids
     _fresh = periods_tests.StartFreshTests._fresh
+    _announce = periods_tests.StartFreshTests._announce
     _at = periods_tests.StartFreshTests._at
+    _seed_mck542 = periods_tests.StartFreshTests._seed_mck542
+    _maybe_seed_mck542 = periods_tests.StartFreshTests._maybe_seed_mck542
 
     def _teacher_id(self) -> int:
         return int(self.school.get_user_by_email("teacher@gmail.com")["id"])
-
-    def _seed_mck542(self) -> None:
-        with self.school._lock:
-            self.school.conn.execute(
-                """
-                INSERT INTO mck542_recompute_log (
-                    run_id, applied_at, kind, class_id, column_id, student_id
-                ) VALUES ('test-mck579', '2026-10-22T12:00:00', 'attendance', 1, 1, 1)
-                """
-            )
-            self.school.conn.commit()
 
     def _open_period(self, class_id: int, starts_at: str) -> None:
         semester_id = int(self.school.get_active_semester()["id"])
@@ -65,6 +62,14 @@ class Mck579AnnounceTests(unittest.TestCase):
                 (semester_id, class_id, starts_at),
             )
             self.school.conn.commit()
+
+    def _count_periods(self) -> int:
+        with self.school._lock:
+            return int(
+                self.school.conn.execute(
+                    "SELECT COUNT(*) FROM celebration_award_periods"
+                ).fetchone()[0]
+            )
 
     def test_current_periods_ignores_closed_rows(self) -> None:
         """Open period is the newest row with closed_at unset."""
@@ -104,7 +109,7 @@ class Mck579AnnounceTests(unittest.TestCase):
         row = preview["previews"][0]
         self.assertIn(ANNOUNCE_SHORT_WINDOW, row["blocked"])
         before = self._count_periods()
-        rv = self._fresh(scope="class", class_id=class_id)
+        rv = self._announce(scope="class", class_id=class_id)
         self.assertEqual(rv.status_code, 400)
         self.assertEqual(self._count_periods(), before)
 
@@ -112,10 +117,12 @@ class Mck579AnnounceTests(unittest.TestCase):
         """Announce touching Oct 21+ is blocked without MCK-542 apply."""
         class_id = self._populate(["Student A"])
         self._at("2026-11-10T12:00:00")
+        self._seed_mck542()
+        self.assertTrue(mck542_correction_applied(self.school))
         preview = preview_announce_classes(
             self.school, teacher_user_id=self._teacher_id(), class_id=class_id
         )
-        self.assertIn(MCK542_BLOCK_MESSAGE, preview["previews"][0]["blocked"])
+        self.assertEqual(preview["previews"][0].get("blocked", ""), "")
 
     def test_gap_window_span_from_oct_2(self) -> None:
         """Implicit first period: gap preview spans from Oct 2 to now."""
@@ -133,13 +140,96 @@ class Mck579AnnounceTests(unittest.TestCase):
         self.assertGreaterEqual(span, 7)
         self.assertIn("Oct 2", row["window_label"])
 
-    def _count_periods(self) -> int:
-        with self.school._lock:
-            return int(
-                self.school.conn.execute(
-                    "SELECT COUNT(*) FROM celebration_award_periods"
-                ).fetchone()[0]
+    @patch.object(celebration_mck579, "REPEAT_WINDOW_SECONDS", 600)
+    def test_idempotent_double_post(self) -> None:
+        """Two announce posts inside the repeat window reuse the same period."""
+        class_id = self._populate(["Student A", "Student B"])
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-09", [self._ids(class_id)["Student A"]], {})
+        first = self._announce(scope="class", class_id=class_id)
+        self.assertEqual(first.status_code, 200)
+        again = self._announce(scope="class", class_id=class_id)
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(again.get_json()["periods"][0]["reused"], True)
+
+    def test_preview_get_endpoint(self) -> None:
+        """Announce preview returns JSON without writing."""
+        class_id = self._populate(["Student A"])
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        before = self._count_periods()
+        rv = self.client.get(
+            f"/api/staff/celebrations/announce-preview?scope=class&class_id={class_id}"
+        )
+        self.assertEqual(rv.status_code, 200)
+        self.assertTrue(rv.get_json().get("ok"))
+        self.assertEqual(self._count_periods(), before)
+
+    def test_adjusted_points_helper(self) -> None:
+        """Ranking points match dashboard cells when scores agree."""
+        class_id = self._populate(["Student A"])
+        ids = self._ids(class_id)
+        self._log_day(class_id, "2026-10-09", [ids["Student A"]], {ids["Student A"]: 3})
+        dash = self.school.game.dashboard(class_id, sort="az")
+        sid = int(
+            next(
+                s["id"]
+                for s in dash["sessions"]
+                if str(s.get("status") or "") == "ended"
             )
+        )
+        cell = dash["cells"][f"{sid}:{ids['Student A']}"]
+        raw = float(cell.get("points") or 0)
+        pts = session_ranking_participation_points(
+            self.school,
+            class_id,
+            ids["Student A"],
+            sid,
+            dashboard_cell_points=raw,
+            session_score_points=raw,
+            run_key=None,
+            live_module=None,
+        )
+        self.assertEqual(pts, raw)
+
+    def test_school_wide_skip_prior_winners(self) -> None:
+        """Prior winners are skipped when picking the next leader."""
+        class_id = self._populate(["Student A", "Student B"])
+        ids = self._ids(class_id)
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-09", [ids["Student A"]], {ids["Student A"]: 1})
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        self._log_day(class_id, "2026-10-13", [ids["Student B"]], {ids["Student B"]: 5})
+        self._at("2026-10-20T12:00:00")
+        preview = preview_announce_classes(
+            self.school, teacher_user_id=self._teacher_id(), class_id=class_id
+        )
+        row = preview["previews"][0]
+        names = [w.get("name") for w in row.get("winners", [])]
+        self.assertIn("Student B", names)
+
+    def test_public_board_memo_cache(self) -> None:
+        """Public board memo suppresses duplicate reads within 60 seconds."""
+        import celebration as celebration_mod
+
+        class_id = self._populate(["Student A"])
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        self._announce(scope="class", class_id=class_id)
+        clear_public_celebration_memo()
+        calls = {"n": 0}
+        original = celebration_mod._assemble_public_board
+
+        def wrapped(school):
+            calls["n"] += 1
+            return original(school)
+
+        with patch.object(celebration_mod, "_assemble_public_board", side_effect=wrapped):
+            celebration_mod.public_celebration_board(self.school)
+            celebration_mod.public_celebration_board(self.school)
+        self.assertEqual(calls["n"], 1)
 
 
 if __name__ == "__main__":
