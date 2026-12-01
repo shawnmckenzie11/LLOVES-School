@@ -709,6 +709,8 @@ def _is_wire_field(path: tuple[Any, ...], key: Any) -> bool:
         return key in _WIRE_ROOT_KEYS or key in _WIRE_TRACE_ID_KEYS
     if len(path) == 2 and path[0] == "spans" and isinstance(path[1], int):
         return key in _WIRE_SPAN_KEYS
+    if path == ("user",) and key == "email_hash":
+        return True
     return False
 
 _EMAIL_TEXT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")

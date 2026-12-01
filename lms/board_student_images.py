@@ -348,6 +348,7 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
     if max(w, h) > MAX_PIXEL_DIMENSION:
         raise ValueError(f"image is too large ({MAX_PIXEL_DIMENSION}px max on a side)")
     image = ImageOps.exif_transpose(image)
+    w, h = image.size
     image = image.convert("RGB")
     long_side = max(w, h)
     if long_side > LONG_SIDE_PX:

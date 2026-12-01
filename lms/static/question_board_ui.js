@@ -443,7 +443,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     if (data.status_line) showLine(root, String(data.status_line), "status");
     if (data.text && !text.value) text.value = String(data.text);
     if (options.team && typeof data.submit_ready === "boolean" && !root._editingLocked) {
-      submit.disabled = !data.submit_ready;
+      setSubmitEnabled(data.submit_ready);
     }
     if (typeof data.feedback === "string") {
       paintBoardFeedback(place.slot, data.feedback);
@@ -472,6 +472,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       submit.hidden = true;
       submit.disabled = true;
     }
+    enforceUploadLock();
   }
 
   /**
@@ -497,7 +498,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     if (typeof board.unlockEditing === "function") board.unlockEditing();
     if (typeof board.setEnabled === "function") board.setEnabled(true);
     submit.hidden = false;
-    submit.disabled = Boolean(options.team);
+    setSubmitEnabled(!options.team);
     change.hidden = true;
     tools.querySelectorAll("button").forEach((btn) => {
       if (btn instanceof HTMLButtonElement) btn.disabled = false;
@@ -565,13 +566,44 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       stroke_id: strokeId || undefined,
       ended: Boolean(ended),
     });
-    if (!root._editingLocked) submit.disabled = false;
+    if (!root._editingLocked) setSubmitEnabled(true);
   }
 
   const pictureBtn = tools.querySelector('[data-tool="picture"]');
   const moreMenuBtn = tools.querySelector(".qboard-tool-more");
   const UPLOAD_TIMEOUT_MS = 30000;
   let uploadTimer = 0;
+  root._boardUploadInFlight = false;
+
+  /**
+   * True while a picture POST is still running.
+   * @returns {boolean}
+   */
+  function pictureUploadBlocksControls() {
+    return Boolean(root._boardUploadInFlight);
+  }
+
+  /**
+   * Re-apply the busy overlay when a poll arrives mid-upload.
+   */
+  function enforceUploadLock() {
+    if (!pictureUploadBlocksControls()) return;
+    const mode = busyOverlay.dataset.mode === "error" ? "error" : "busy";
+    setBoardUploadBusy(true, mode);
+  }
+
+  /**
+   * @param {boolean} enabled
+   */
+  function setSubmitEnabled(enabled) {
+    if (pictureUploadBlocksControls() || root._editingLocked) {
+      submit.disabled = true;
+      change.disabled = true;
+      return;
+    }
+    submit.disabled = !enabled;
+    change.disabled = change.hidden;
+  }
 
   /**
    * Block ink and submit while a picture upload is in flight.
@@ -588,9 +620,10 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     const retry = busyOverlay.querySelector(".wb-board-busy-retry");
     if (pill instanceof HTMLElement) pill.hidden = mode === "error";
     if (retry instanceof HTMLButtonElement) retry.hidden = mode !== "error";
-    if (pictureBtn instanceof HTMLButtonElement) pictureBtn.disabled = on;
-    if (moreMenuBtn instanceof HTMLButtonElement) moreMenuBtn.disabled = on;
-    if (on) {
+    const block = on || pictureUploadBlocksControls();
+    if (pictureBtn instanceof HTMLButtonElement) pictureBtn.disabled = block;
+    if (moreMenuBtn instanceof HTMLButtonElement) moreMenuBtn.disabled = block;
+    if (block) {
       submit.disabled = true;
       change.disabled = true;
       board.lockEditing?.();
@@ -598,8 +631,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     }
     if (!root._editingLocked) {
       board.unlockEditing?.();
-      submit.disabled = false;
-      change.disabled = change.hidden;
+      setSubmitEnabled(true);
     }
   }
 
@@ -623,13 +655,12 @@ async function ensurePhoneBoard(slot, key, urls, options) {
    * @returns {Promise<ImageBitmap>}
    */
   const decodeBitmap = async (picked) => {
+    const maxDim = Math.max(1, longSide);
     try {
-      const maxDim = Math.max(1, longSide);
-      const probe = await createImageBitmap(picked);
+      const probe = await createImageBitmap(picked, { imageOrientation: "from-image" });
       const scale = Math.min(1, maxDim / Math.max(probe.width, probe.height));
       if (scale >= 1) {
-        probe.close?.();
-        return createImageBitmap(picked, { imageOrientation: "from-image" });
+        return probe;
       }
       const w = Math.max(1, Math.round(probe.width * scale));
       const h = Math.max(1, Math.round(probe.height * scale));
@@ -640,8 +671,8 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         imageOrientation: "from-image",
       });
     } catch {
-      const bitmap = await createImageBitmap(picked);
-      const scale = Math.min(1, longSide / Math.max(bitmap.width, bitmap.height));
+      const bitmap = await createImageBitmap(picked, { imageOrientation: "from-image" });
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
       const w = Math.max(1, Math.round(bitmap.width * scale));
       const h = Math.max(1, Math.round(bitmap.height * scale));
       const scratch = document.createElement("canvas");
@@ -692,7 +723,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     onText: (label) => {
       if (root._editingLocked) return;
       queue.push(questionBoardTextPost(label));
-      submit.disabled = false;
+      setSubmitEnabled(true);
     },
     onEquation: (eq) => {
       if (root._editingLocked) return;
@@ -702,7 +733,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         x: Number(eq?.x),
         y: Number(eq?.y),
       });
-      submit.disabled = false;
+      setSubmitEnabled(true);
     },
     onWipe: (payload) => {
       if (root._editingLocked) return;
@@ -711,7 +742,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         wipe_id: String(payload?.wipe_id || payload?.id || ""),
         id: String(payload?.wipe_id || payload?.id || ""),
       });
-      submit.disabled = false;
+      setSubmitEnabled(true);
     },
     onUnwipe: (payload) => {
       if (root._editingLocked) return;
@@ -721,7 +752,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         id: String(payload?.unwipe_id || payload?.id || ""),
         wipe_id: String(payload?.wipe_id || ""),
       });
-      submit.disabled = false;
+      setSubmitEnabled(true);
     },
     onPoints: (points, ended, strokeId) => postPoints(points, ended, strokeId),
     onUndo: (stroke) => {
@@ -745,7 +776,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         type: payload?.remove ? "board_image_remove" : "board_image_set",
         ...(payload?.remove ? {} : payload),
       });
-      submit.disabled = false;
+      setSubmitEnabled(true);
     },
   });
   board.setCollab(true);
@@ -754,19 +785,21 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   if (initialQImage) board.setQuestionBackground?.(initialQImage);
 
   pictureBtn?.addEventListener("click", () => {
-    if (root._boardUploadBusy) return;
+    if (root._boardUploadBusy || pictureUploadBlocksControls()) return;
     fileInput.click();
   });
   fileInput.addEventListener("change", async () => {
-    if (root._editingLocked || root._boardUploadBusy) return;
+    if (root._editingLocked || pictureUploadBlocksControls() || root._boardUploadBusy) return;
     const file = fileInput.files?.[0];
     fileInput.value = "";
     if (!(file instanceof File)) return;
+    if (root._boardUploadInFlight) return;
     const ink = board.getInk?.() || {};
     if (ink.boardImage) {
       const ok = window.confirm("Replace the picture on this board?");
       if (!ok) return;
     }
+    root._boardUploadInFlight = true;
     setBoardUploadBusy(true, "busy");
     uploadTimer = window.setTimeout(() => {
       setBoardUploadBusy(true, "error");
@@ -811,7 +844,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       board.setBoardImage?.(norm, true);
       board.rememberBoardImageUndo?.(norm);
       queue.push({ type: "board_image_set", id: "board-image", ...norm });
-      submit.disabled = false;
+      setSubmitEnabled(true);
       setBoardUploadBusy(false, "");
     } catch {
       showLine(root, "Image upload failed.", "error");
@@ -819,6 +852,8 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     } finally {
       if (uploadTimer) window.clearTimeout(uploadTimer);
       uploadTimer = 0;
+      root._boardUploadInFlight = false;
+      enforceUploadLock();
     }
   });
 
@@ -864,7 +899,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   root._poll = poll;
 
   submit.addEventListener("click", async () => {
-    if (root._editingLocked) return;
+    if (root._editingLocked || pictureUploadBlocksControls()) return;
     if (options.lockOnSubmit && typeof board.closeTextEntry === "function") {
       board.closeTextEntry();
     }
@@ -905,7 +940,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   text.addEventListener("input", () => {
     if (root._editingLocked) return;
     const ink = board.getInk?.().strokes || [];
-    submit.disabled = !text.value.trim() && !ink.length;
+    setSubmitEnabled(Boolean(text.value.trim()) || ink.length);
     if (options.team && urls.draft) {
       window.clearTimeout(root._draftTimer);
       root._draftTimer = window.setTimeout(() => {

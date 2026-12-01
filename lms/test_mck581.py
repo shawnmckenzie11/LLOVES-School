@@ -83,6 +83,29 @@ class UploadClientTests(unittest.TestCase):
         self.assertIn("is-upload-busy", ui)
 
 
+
+    def test_upload_inflight_helpers(self) -> None:
+        """Picture upload uses one in-flight flag and poll re-lock."""
+        ui = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
+        self.assertIn("_boardUploadInFlight", ui)
+        self.assertIn("pictureUploadBlocksControls", ui)
+        self.assertIn("enforceUploadLock", ui)
+        script = LMS_DIR / "static" / "board_upload_inflight.test.mjs"
+        proc = subprocess.run(["node", str(script)], cwd=LMS_DIR / "static", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
+
+    def test_reload_ink_over_photo_harness(self) -> None:
+        """Async photo load must not wipe committed ink on reload."""
+        script = LMS_DIR / "static" / "board_reload_ink.test.mjs"
+        proc = subprocess.run(["node", str(script)], cwd=LMS_DIR / "static", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
+
+    def test_question_image_on_four_surfaces(self) -> None:
+        """A served question PNG paints on student, teacher, grid, and review canvases."""
+        script = LMS_DIR / "static" / "board_paint_surfaces.test.mjs"
+        proc = subprocess.run(["node", str(script)], cwd=LMS_DIR / "static", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
+
 class ReencodeImageTests(unittest.TestCase):
     """Server re-encode keeps the security order and strips EXIF."""
 
@@ -118,8 +141,9 @@ class ReencodeImageTests(unittest.TestCase):
 
         with Image.open(io.BytesIO(out)) as image:
             image.load()
-            self.assertGreater(image.width, image.height)
             self.assertLessEqual(max(image.width, image.height), 1600)
+            self.assertGreater(image.height, image.width)
+            self.assertEqual((image.width, image.height), (1067, 1600))
 
     def test_png_and_bad_magic_still_rejected(self) -> None:
         """PNG is re-encoded; hostile magic still fails."""
@@ -211,14 +235,19 @@ class CatchupBoardImageHttpTests(QuestionBoardTests):
 
     def test_catchup_board_keys_are_solo(self) -> None:
         """Catch-up picture rows stay on solo board keys."""
+        from question_board import store_catchup_board_image
+
         prompt_id = self._add("Catch solo", answer_with="board")
-        _token, _item_id, run_key = self._end_and_link(prompt_id)
-        board_key = f"solo:{self.ids[0]}"
-        store_student_board_image(
-            self.school, self.class_id, run_key, board_key, _tiny_jpeg()
+        token, item_id, run_key = self._end_and_link(prompt_id)
+        board_key = f"solo:{self.ids[2]}"
+        stored = store_catchup_board_image(
+            self.school, token, self.ids[2], item_id, _tiny_jpeg()
         )
         self.assertTrue(board_key.startswith("solo:"))
         self.assertNotIn("team:", board_key)
+        self.assertIn("image_url", stored)
+        self.assertIn("filename", stored)
+        self.assertTrue(str(stored["image_url"]).startswith("/api/classes/"))
 
     def test_board_image_404_when_file_purged(self) -> None:
         """Confined GET returns 404 once bytes are gone; anonymous stays 403."""

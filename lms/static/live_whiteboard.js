@@ -1741,8 +1741,10 @@ export function bindWhiteboard(canvas, opts = {}) {
     if (!url) {
       boardImage = null;
       boardImageBitmap = null;
+      replayCommitted();
       return;
     }
+    const sameUrl = boardImage && boardImage.url === url;
     boardImage = {
       url,
       x: Number(raw.x),
@@ -1751,6 +1753,8 @@ export function bindWhiteboard(canvas, opts = {}) {
       h: Number(raw.h),
       mine: Boolean(mine) || Boolean(raw?.mine),
     };
+    if (!sameUrl) boardImageBitmap = null;
+    replayCommitted();
     void loadBoardBackgroundImage(url).then((img) => {
       if (!img || !boardImage || boardImage.url !== url) return;
       boardImageBitmap = img;
@@ -3076,18 +3080,21 @@ commitEditor();
      */
     importRemote: (view, options = {}) => {
       if (options.collab != null) collab = Boolean(options.collab);
+      let structural = false;
       if (view && typeof view === "object" && "board_image" in view) {
         const raw = view.board_image;
         if (raw && typeof raw === "object") setBoardImage(raw, String(raw.owner || "") === ownerNow());
         else {
           boardImage = null;
           boardImageBitmap = null;
+          replayCommitted();
         }
+        structural = true;
       }
       const textChanged = applyTexts(view);
       const eqChanged = applyEquations(view);
       paintCursors(view?.cursors);
-      let structural = textChanged || eqChanged;
+      structural = structural || textChanged || eqChanged;
       if (collab && Array.isArray(view?.strokes)) {
         structural = mergeRemoteStrokes(view.strokes) || structural;
       }

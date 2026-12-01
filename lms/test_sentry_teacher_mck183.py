@@ -255,6 +255,8 @@ class RequestScopeTests(unittest.TestCase):
 
     def setUp(self) -> None:
         """Init Sentry, build the app, sign in a non-owner teacher."""
+        self._saved_argv = sys.argv[:]
+        sys.argv = ["python", "-m", "unittest", "discover"]
         self.transport = CaptureTransport()
         self.env = patch.dict(os.environ, {"SENTRY_OWNER_EMAILS": OWNER}, clear=False)
         self.env.start()
@@ -306,6 +308,7 @@ class RequestScopeTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         """Shut the SDK down so other tests run uninstrumented."""
+        sys.argv = self._saved_argv
         sentry_sdk.get_client().close()
         sentry_sdk.init()
         self.env.stop()

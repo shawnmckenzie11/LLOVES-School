@@ -1,64 +1,64 @@
-wall_ms=394.5
+wall_ms=315.6
 game_state_calls=35
 gunicorn_threads=2
 class_size=16
 errors=0
-media n=16 med=1.1ms p95=1.5ms max=1.9ms
-mint n=1 med=73.9ms p95=73.9ms max=73.9ms
-preview n=16 med=6.5ms p95=8.3ms max=8.4ms
-staff-media n=1 med=7.6ms p95=7.6ms max=7.6ms
-staff-state n=1 med=60.2ms p95=60.2ms max=60.2ms
-state n=16 med=30.7ms p95=35.7ms max=36.3ms
+media n=16 med=0.7ms p95=1.1ms max=1.1ms
+mint n=1 med=36.1ms p95=36.1ms max=36.1ms
+preview n=16 med=4.5ms p95=6.0ms max=7.5ms
+staff-media n=1 med=3.6ms p95=3.6ms max=3.6ms
+staff-state n=1 med=27.3ms p95=27.3ms max=27.3ms
+state n=16 med=27.3ms p95=35.5ms max=36.9ms
 codes media:200=16 mint:200=1 preview:200=16 staff-media:200=1 staff-state:200=1 state:200=16
 ---
-staff-state	200	60.2ms
-staff-media	200	7.6ms
-mint	200	73.9ms
+staff-state	200	27.3ms
+staff-media	200	3.6ms
+mint	200	36.1ms
+media	200	0.7ms
+preview	200	5.3ms
+state	200	27.0ms
+media	200	0.7ms
+preview	200	4.4ms
+state	200	28.0ms
+media	200	0.7ms
+preview	200	4.2ms
+state	200	27.6ms
+media	200	0.7ms
+preview	200	4.3ms
+state	200	27.7ms
+media	200	0.7ms
+preview	200	4.2ms
+state	200	26.7ms
+media	200	0.7ms
+state	200	22.9ms
+preview	200	5.7ms
+media	200	0.7ms
+preview	200	3.6ms
+state	200	26.4ms
+media	200	0.7ms
+state	200	25.3ms
+preview	200	5.7ms
+media	200	0.6ms
+preview	200	3.9ms
+state	200	25.5ms
 media	200	1.1ms
-preview	200	5.4ms
-state	200	29.1ms
-state	200	20.3ms
-media	200	1.9ms
-preview	200	3.4ms
-media	200	0.9ms
-preview	200	4.9ms
-state	200	18.7ms
-media	200	0.9ms
-preview	200	7.7ms
-state	200	31.8ms
-media	200	1.2ms
+state	200	24.0ms
 preview	200	6.0ms
-state	200	31.6ms
-media	200	0.9ms
-preview	200	6.9ms
-state	200	30.8ms
-media	200	1.1ms
-preview	200	6.0ms
-state	200	30.2ms
-media	200	0.9ms
-preview	200	6.0ms
-state	200	29.5ms
-media	200	0.9ms
-preview	200	8.3ms
-state	200	32.9ms
-media	200	1.1ms
-preview	200	8.4ms
-state	200	35.6ms
+media	200	0.5ms
+preview	200	4.5ms
+state	200	31.7ms
+media	200	0.6ms
+state	200	30.7ms
+preview	200	7.5ms
+media	200	0.7ms
+preview	200	3.8ms
+state	200	36.9ms
+state	200	31.3ms
 media	200	1.0ms
-preview	200	6.6ms
-state	200	32.5ms
+preview	200	4.6ms
+media	200	0.8ms
+preview	200	4.8ms
+state	200	35.5ms
+state	200	26.9ms
 media	200	1.1ms
-preview	200	7.0ms
-state	200	30.6ms
-media	200	1.3ms
-preview	200	7.9ms
-state	200	30.4ms
-media	200	0.9ms
-preview	200	5.0ms
-state	200	36.3ms
-media	200	1.2ms
-preview	200	6.8ms
-state	200	35.7ms
-media	200	1.5ms
-preview	200	6.4ms
-state	200	26.1ms
+preview	200	2.1ms

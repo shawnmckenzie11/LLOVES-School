@@ -782,7 +782,7 @@ function loadTileStudentPhoto(boardKey, spec) {
   return pending;
 }
 
-function paintTile(
+export function paintTile(
   canvas,
   strokes,
   texts,
