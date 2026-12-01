@@ -1,4 +1,5 @@
 import { wireFormativeWhiteboard, colorForOwner, cursorChipInkStyle } from "./whiteboard_formative.js";
+import { drawnBoardImageRect, loadBoardBackgroundImage, safeStudentBoardImageUrl } from "./board_background.js";
 
 const KATEX_LOCAL = "/static/vendor/katex";
 const KATEX_CDN = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist";
@@ -67,6 +68,8 @@ export const WHITEBOARD_TOOL_SVG = {
   equation: '<svg viewBox="0 0 24 24" data-icon="radical" aria-hidden="true"><text x="3" y="18" fill="currentColor" font-size="16" font-family="sans-serif">√</text></svg>',
   undo: '<svg viewBox="0 0 24 24" data-icon="undo" aria-hidden="true"><path d="M8 7H4v-4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 8a8 8 0 1 1-.8 4.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>',
   clear: '<svg viewBox="0 0 24 24" data-icon="trash" aria-hidden="true"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  picture:
+    '<svg viewBox="0 0 24 24" data-icon="image" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="10" r="1.6" fill="currentColor"/><path d="M4 16l5-5 4 4 3-3 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
 /**
@@ -956,6 +959,9 @@ export function bindWhiteboard(canvas, opts = {}) {
       if (row.kind === "wipe" && (wipeSnapshots.has(row.id) || row.snapshot)) {
         return row;
       }
+      if (row.kind === "board_image" && boardImage && boardImage.mine) {
+        return row;
+      }
     }
     return null;
   };
@@ -988,6 +994,12 @@ export function bindWhiteboard(canvas, opts = {}) {
       if (last && last.mine && collab && typeof opts.onEquation === "function") {
         opts.onEquation({ id: last.id, x: last.x, y: last.y, latex: "" });
       }
+    } else if (row.kind === "board_image") {
+      const last = boardImage ? { ...boardImage } : null;
+      boardImage = null;
+      boardImageBitmap = null;
+      if (last) redoStack.push({ kind: "board_image", item: last });
+      if (collab && typeof opts.onBoardImage === "function") opts.onBoardImage({ remove: true });
     } else if (row.kind === "wipe") {
       const snapshot = row.snapshot || wipeSnapshots.get(row.id);
       wipeSnapshots.delete(row.id);
@@ -1039,6 +1051,10 @@ export function bindWhiteboard(canvas, opts = {}) {
     replayCommitted();
     syncButtons();
   };
+  /** @type {{url: string, x: number, y: number, w: number, h: number, mine?: boolean} | null} */
+  let boardImage = null;
+  /** @type {HTMLImageElement | null} */
+  let boardImageBitmap = null;
   /** @type {{id: string, x: number, y: number, text: string, color: string, mine: boolean, bold?: boolean, underline?: boolean, script?: string, size?: number}[]} */
   let texts = [];
   let selectedTextId = "";
@@ -1674,8 +1690,47 @@ export function bindWhiteboard(canvas, opts = {}) {
   /**
    * Repaint finished ink. Pointer moves do not call this.
    */
+  const paintBoardImageLayer = () => {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#f5f5f5";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if (!boardImage || !boardImageBitmap) return;
+    const placed = drawnBoardImageRect(
+      canvas.width,
+      canvas.height,
+      logicalW,
+      logicalH,
+      boardImage
+    );
+    if (!placed) return;
+    ctx.drawImage(boardImageBitmap, placed.x, placed.y, placed.w, placed.h);
+  };
+
+  const setBoardImage = (raw, mine = false) => {
+    const url = safeStudentBoardImageUrl(raw?.url);
+    if (!url) {
+      boardImage = null;
+      boardImageBitmap = null;
+      return;
+    }
+    boardImage = {
+      url,
+      x: Number(raw.x),
+      y: Number(raw.y),
+      w: Number(raw.w),
+      h: Number(raw.h),
+      mine: Boolean(mine) || Boolean(raw?.mine),
+    };
+    void loadBoardBackgroundImage(url).then((img) => {
+      if (!img || !boardImage || boardImage.url !== url) return;
+      boardImageBitmap = img;
+      replayCommitted();
+    });
+  };
+
   const replayCommitted = () => {
     clearLayer(ctx, canvas);
+    paintBoardImageLayer();
     for (const stroke of strokes) {
       strokeSegment(ctx, stroke.points, stroke.color, 0);
     }
@@ -2760,6 +2815,19 @@ commitEditor();
         }
         continue;
       }
+      if (type === "board_image_set") {
+        setBoardImage(op, String(op.owner || "") === ownerNow());
+        structural = true;
+        continue;
+      }
+      if (type === "board_image_remove") {
+        if (!boardImage || String(op.owner || "") === ownerNow() || boardImage.mine) {
+          boardImage = null;
+          boardImageBitmap = null;
+          structural = true;
+        }
+        continue;
+      }
       if (type === "equation_upsert") {
         if (!editingEquationId) {
           const latex = String(op.latex || "").trim();
@@ -2868,6 +2936,12 @@ commitEditor();
      * The ink already on the board stays. A later ``setEnabled(true)``
      * does not unlock it. Question boards call this after Submit.
      */
+    unlockEditing() {
+      editingLocked = false;
+      enabled = true;
+      canvas.style.cursor = tool === "text" ? "text" : "crosshair";
+      syncButtons();
+    },
     lockEditing() {
       editingLocked = true;
       enabled = false;
@@ -2972,6 +3046,14 @@ commitEditor();
      */
     importRemote: (view, options = {}) => {
       if (options.collab != null) collab = Boolean(options.collab);
+      if (view && typeof view === "object" && "board_image" in view) {
+        const raw = view.board_image;
+        if (raw && typeof raw === "object") setBoardImage(raw, String(raw.owner || "") === ownerNow());
+        else {
+          boardImage = null;
+          boardImageBitmap = null;
+        }
+      }
       const textChanged = applyTexts(view);
       const eqChanged = applyEquations(view);
       paintCursors(view?.cursors);
@@ -2991,7 +3073,13 @@ commitEditor();
       strokes: strokes.map((s) => ({ ...s, points: s.points.slice() })),
       texts: texts.map((t) => ({ ...t })),
       equations: equations.map((e) => ({ ...e })),
+      boardImage: boardImage ? { ...boardImage } : null,
     }),
+  setBoardImage,
+  rememberBoardImageUndo: (item) => {
+    if (!item) return;
+    rememberUndo("board_image", "board-image", item);
+  },
     openTextAt: (nx, ny, existing = null) => {
       tool = "text";
       syncButtons();

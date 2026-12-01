@@ -969,6 +969,7 @@ CREATE TABLE IF NOT EXISTS board_answer_copies (
     submitted_at TEXT,
     updated_at TEXT NOT NULL,
     feedback_text TEXT NOT NULL DEFAULT '',
+    student_edit_unlocked INTEGER NOT NULL DEFAULT 0,
     UNIQUE(class_id, run_key, board_key)
 );
 
@@ -2876,7 +2877,7 @@ class LovesDB:
         try:
             rows = self.conn.execute(
                 """
-                SELECT board_key, member_ids_json, submitted_at
+                SELECT board_key, member_ids_json, submitted_at, student_edit_unlocked
                 FROM board_answer_copies
                 WHERE run_key = ?
                 """,
@@ -5700,6 +5701,11 @@ class LovesDB:
                 "ALTER TABLE board_answer_copies "
                 "ADD COLUMN feedback_text TEXT NOT NULL DEFAULT ''"
             )
+        if "student_edit_unlocked" not in cols:
+            self.conn.execute(
+                "ALTER TABLE board_answer_copies "
+                "ADD COLUMN student_edit_unlocked INTEGER NOT NULL DEFAULT 0"
+            )
         self.conn.commit()
 
     def _ensure_live_item_schema(self) -> None:
@@ -7137,10 +7143,17 @@ class LovesDB:
         self._purge_presence_best_effort(session_ids)
         self._purge_news_tape_best_effort(data_dir, session_ids)
         self._remove_offering_instance_dirs(data_dir, instance_paths)
+        class_ids = [int(class_id) for class_id in external.get("class_ids") or []]
         self._unlink_course_slide_files(
-            [int(class_id) for class_id in external.get("class_ids") or []],
+            class_ids,
             [str(path) for path in external.get("slide_relpaths") or []],
         )
+        try:
+            from board_student_images import purge_board_images_for_class
+        except ImportError:
+            from lms.board_student_images import purge_board_images_for_class
+        for class_id in class_ids:
+            purge_board_images_for_class(self, int(class_id))
         return snapshot
 
     def _validate_staff_permanent_delete(
@@ -15417,6 +15430,7 @@ class SchoolDB(LovesDB):
         session_id = int(active["id"])
         self.ensure_live_session_items(session_id)
         expected = self._expected_live_item_placement_keys(session_id)
+        image_purges: list[tuple[int, str]] = []
         with self._lock:
             rows = self.conn.execute(
                 """
@@ -15441,23 +15455,28 @@ class SchoolDB(LovesDB):
                 base_key = ""
             if base_key:
                 try:
-                    from question_board import delete_question_copies, purge_question_ink
+                    from question_board import delete_question_ink_rows
                 except ImportError:
-                    from lms.question_board import delete_question_copies, purge_question_ink
+                    from lms.question_board import delete_question_ink_rows
 
                 session_row = self.get_live_session(session_id) or {}
-                class_id = int(session_row.get("class_id") or 0)
+                image_class = int(session_row.get("class_id") or class_id or 0)
                 for row in pending_rows:
                     prompt_id = row["prompt_id"]
                     if prompt_id in (None, ""):
                         continue
-                    purge_question_ink(self, base_key, int(prompt_id))
-                    if class_id:
-                        delete_question_copies(
-                            self,
-                            class_id,
-                            f"{base_key}~q{int(prompt_id)}",
+                    # Rows only. The file purge takes the board lock and
+                    # must wait until this school lock is released.
+                    run_key = delete_question_ink_rows(self, base_key, int(prompt_id))
+                    if image_class:
+                        self.conn.execute(
+                            """
+                            DELETE FROM board_answer_copies
+                            WHERE class_id = ? AND run_key = ?
+                            """,
+                            (image_class, run_key),
                         )
+                        image_purges.append((image_class, run_key))
             for row in pending_rows:
                 removed_item_ids.append(str(row["item_id"] or ""))
                 self.conn.execute(
@@ -15465,6 +15484,13 @@ class SchoolDB(LovesDB):
                     (int(row["id"]),),
                 )
             self.conn.commit()
+        if image_purges:
+            try:
+                from board_student_images import purge_board_images_for_run
+            except ImportError:
+                from lms.board_student_images import purge_board_images_for_run
+            for image_class, run_key in image_purges:
+                purge_board_images_for_run(self, image_class, run_key)
         self._clear_prompts_for_removed_items(session_id, removed_item_ids)
 
     def _upsert_playlist_item_override(
@@ -25312,6 +25338,16 @@ class SchoolDB(LovesDB):
             self.clear_active_live_prompt(session_id)
         if str(closed.get("kind") or "") == "whiteboard":
             self._sync_whiteboard_collab(session_id, "closed")
+        prompt_id = closed.get("prompt_id")
+        if prompt_id not in (None, ""):
+            try:
+                from question_board import lock_question_board_edits_for_prompt
+            except ImportError:
+                from lms.question_board import lock_question_board_edits_for_prompt
+
+            lock_question_board_edits_for_prompt(
+                self, int(session_id), int(prompt_id)
+            )
         return closed
 
     def reopen_live_whiteboard(
@@ -40963,14 +40999,39 @@ class SchoolDB(LovesDB):
 
         Raises:
             BoardSessionClosed: The session is ended or the claim is stale.
+            BoardImageMissing: A board_image_set file is no longer on disk.
         """
         run_key = self._require_live_board_open(session_id, claimed_run_key)
-        return self.boards.append_ops(
-            run_key,
-            board_key,
-            owner=owner,
-            ops=ops,
-            client_batch_id=client_batch_id,
+        session = self.get_live_session(int(session_id))
+        class_id = int(session["class_id"]) if session is not None else None
+        if class_id is not None:
+            try:
+                from board_student_images import sanitize_board_image_ops
+            except ImportError:
+                from lms.board_student_images import sanitize_board_image_ops
+            ops = sanitize_board_image_ops(
+                list(ops),
+                class_id,
+                str(run_key),
+                str(board_key),
+            )
+        try:
+            from board_student_images import finish_board_image_ops
+        except ImportError:
+            from lms.board_student_images import finish_board_image_ops
+
+        def _append() -> dict[str, Any]:
+            return self.boards.append_ops(
+                run_key,
+                board_key,
+                owner=owner,
+                ops=ops,
+                client_batch_id=client_batch_id,
+                class_id=class_id,
+            )
+
+        return finish_board_image_ops(
+            self, class_id, str(run_key), str(board_key), list(ops), _append
         )
 
     def _delete_live_board_feedback(self, session_id: int) -> None:
@@ -42639,6 +42700,98 @@ class SchoolDB(LovesDB):
         from question_board import clear_question_board as _clear
 
         return _clear(self, int(session_id), int(prompt_id), str(board_key))
+
+    def reopen_student_question_board(
+        self, session_id: int, prompt_id: int, student_id: int
+    ) -> dict[str, Any]:
+        """Unlock a submitted question board while the item is open."""
+        from question_board import reopen_student_question_board as _reopen
+
+        return _reopen(self, int(session_id), int(prompt_id), int(student_id))
+
+    def store_student_question_board_image(
+        self,
+        session_id: int,
+        prompt_id: int,
+        student_id: int,
+        uploaded: Any,
+    ) -> dict[str, str]:
+        """Store one student upload for this question board run.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            prompt_id: ``live_session_prompts.id``.
+            student_id: Roster id.
+            uploaded: Flask upload or raw bytes.
+        """
+        from question_board import (
+            LOCKED_LINE,
+            QuestionBoardError,
+            _require_open_item,
+            _resolve_board_key,
+            _session_base,
+            _question_item,
+            question_run_key,
+        )
+
+        session, base = _session_base(self, int(session_id))
+        _prompt, item = _question_item(self, int(session_id), int(prompt_id))
+        _require_open_item(item)
+        run_key = question_run_key(base, int(prompt_id))
+        with self._lock:
+            # Team lookup uses this connection. Hold the school lock for
+            # that read, then release it before the upload takes the
+            # board-image lock.
+            board_key, _group = _resolve_board_key(
+                self, int(session_id), int(student_id), item
+            )
+            copy = self.conn.execute(
+                """
+                SELECT submitted_at, student_edit_unlocked
+                FROM board_answer_copies
+                WHERE class_id = ? AND run_key = ? AND board_key = ?
+                """,
+                (int(session["class_id"]), str(run_key), str(board_key)),
+            ).fetchone()
+        if copy is not None and str(copy["submitted_at"] or "").strip():
+            try:
+                unlocked = int(copy["student_edit_unlocked"] or 0)
+            except (TypeError, ValueError):
+                unlocked = 0
+            if not unlocked:
+                raise QuestionBoardError(LOCKED_LINE, 409)
+        try:
+            from board_student_images import store_student_board_image
+        except ImportError:
+            from lms.board_student_images import store_student_board_image
+        return store_student_board_image(
+            self,
+            int(session["class_id"]),
+            run_key,
+            str(board_key),
+            uploaded,
+        )
+
+    def store_student_catchup_board_image(
+        self,
+        token: str,
+        student_id: int,
+        item_id: int,
+        uploaded: Any,
+    ) -> dict[str, str]:
+        """Store one catch-up board image for this roster id.
+
+        Args:
+            token: Catch-up link token.
+            student_id: Roster id.
+            item_id: ``participation_items.id``.
+            uploaded: Flask upload or raw bytes.
+        """
+        from question_board import store_catchup_board_image
+
+        return store_catchup_board_image(
+            self, str(token), int(student_id), int(item_id), uploaded
+        )
 
     def submit_question_board(
         self, session_id: int, prompt_id: int, student_id: int, text: Any = ""
@@ -51156,6 +51309,12 @@ class SchoolDB(LovesDB):
                 close on an already-ended session must leave this False.
         """
 
+        try:
+            from question_board import lock_question_board_edits_for_session
+        except ImportError:
+            from lms.question_board import lock_question_board_edits_for_session
+
+        lock_question_board_edits_for_session(self, int(session_id))
         self.purge_board_ops(int(session_id))
         try:
             from question_board import purge_run_copies
@@ -54477,7 +54636,8 @@ class SchoolDB(LovesDB):
         back on the list, and deletes that run's attendance and
         participation in the same transaction. Another run of this class
         is left. The live session shell and catch-up link stay. A later
-        End with a new run key shows again.
+        End with a new run key shows again. Saved copies for this run
+        lose their image pointer; a copy with no other content is removed.
 
         Args:
             class_id: Game-show ``classes.id``.
@@ -54543,6 +54703,18 @@ class SchoolDB(LovesDB):
                 if self.conn.in_transaction:
                     self.conn.execute("COMMIT")
         self._drop_presence_sessions(session_ids)
+        try:
+            from board_student_images import (
+                clear_deleted_run_copy_images,
+                purge_board_images_for_run_family,
+            )
+        except ImportError:
+            from lms.board_student_images import (
+                clear_deleted_run_copy_images,
+                purge_board_images_for_run_family,
+            )
+        clear_deleted_run_copy_images(self, int(class_id), key)
+        purge_board_images_for_run_family(self, int(class_id), key)
         logger.info(
             "lesson slides delete purged participation=%s engagement=%s "
             "attendance_columns=%s attendees=%s",
@@ -54620,7 +54792,7 @@ class SchoolDB(LovesDB):
     def delete_test_live_class(
         self, class_id: int, session_id: int
     ) -> dict[str, Any]:
-        """Delete one test live class and every row that belongs to it.
+        """Delete one session that was started as a test run, and the rows that belong to it.
 
         Refuses a real run. School sqlite, the tracker column, and Postgres
         presence commit together. A presence failure rolls the sqlite work

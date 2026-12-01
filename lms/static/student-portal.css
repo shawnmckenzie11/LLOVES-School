@@ -1621,6 +1621,16 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
   margin-bottom: 0.25rem;
 }
 
+/* MCK-573: a full board is a calm note, not the red error banner. */
+.qboard-note.notice {
+  margin: 0.35rem 0 0;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  background: #1c2a3a;
+  color: #d5e2ef;
+  border: 1px solid #2a4660;
+}
+
 /* Desktop and teacher-width: one 52px column of all six tools, as before. */
 .qboard-slot .live-canvas-toolbar-cluster,
 .qboard-phone .live-canvas-toolbar-cluster {
@@ -1682,7 +1692,17 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
    that column, so they stay tappable without a wider overlay. */
 @media (max-width: 719.98px) {
   .qboard-phone .student-canvas {
-    min-height: 12rem;
+    aspect-ratio: 2 / 1;
+    height: auto;
+    min-height: 0;
+  }
+
+  /* MCK-573: the toolbar sits in this padding so it does not cover the image.
+     The canvas stays 2:1. A min-height here would shrink the width and stretch the picture. */
+  .qboard-phone .live-canvas-stage {
+    box-sizing: border-box;
+    padding-left: 56px;
+    padding-bottom: 56px;
   }
 
   .qboard-phone .live-canvas-toolbar-cluster {
@@ -1726,6 +1746,42 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
     width: auto;
     border-left: 0;
     border-radius: 0 8px 0 0;
+  }
+
+  /* MCK-573: Insert image overflows into the corner “more” slot on phones. */
+  .qboard-phone .qboard-tool-more {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    font-size: 1.25rem;
+    line-height: 1;
+    position: relative;
+  }
+
+  .qboard-phone .qboard-tool-more-menu {
+    position: absolute;
+    bottom: calc(100% + 0.35rem);
+    left: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
+    padding: 0.12rem;
+    background: rgba(18, 32, 51, 0.98);
+    border: 1px solid rgba(42, 70, 96, 0.85);
+    border-radius: 8px;
+    z-index: 5;
+  }
+
+  .qboard-phone .qboard-tool-more-menu[hidden] {
+    display: none !important;
+  }
+
+  .qboard-phone .qboard-tool-more-menu [data-tool="picture"] {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
   }
 }
 

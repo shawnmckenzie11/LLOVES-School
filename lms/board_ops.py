@@ -58,6 +58,8 @@ _OP_TYPES = frozenset(
         "board_wipe",
         "board_unwipe",
         "feedback_release",
+        "board_image_set",
+        "board_image_remove",
     }
 )
 
@@ -330,7 +332,7 @@ def fold_to_public_blob(rows: list[dict[str, Any]]) -> dict[str, Any]:
         grouped.setdefault(key, []).append(row)
     for key, items in grouped.items():
         items.sort(key=lambda item: int(item.get("board_seq") or 0))
-        strokes, texts, equations, cursors = _fold_board(items)
+        strokes, texts, equations, cursors, _board_image = _fold_board(items)
         if key == "teacher":
             blob["strokes"]["teacher"].extend(strokes)
         elif key == "shared" or key.startswith("team:"):
@@ -362,12 +364,14 @@ def fold_one_board(
         ``{strokes, texts}`` in the shape the whiteboard paints.
     """
     ordered = sorted(rows, key=lambda item: int(item.get("board_seq") or 0))
-    strokes, texts, equations, _cursors = _fold_board(
+    strokes, texts, equations, _cursors, board_image = _fold_board(
         ordered, include_feedback=include_feedback
     )
     view = {"strokes": strokes, "texts": texts}
     if equations:
         view["equations"] = equations
+    if board_image:
+        view["board_image"] = board_image
     return view
 
 
@@ -592,11 +596,38 @@ def _restore_captured_ink(
         _fold_equation(equations, equation_order, {**raw, "type": "equation_upsert", "owner": who})
 
 
+def _fold_board_image(op: dict[str, Any], owner: str) -> dict[str, Any] | None:
+    """Build one student board image record from a ``board_image_set`` op.
+
+    Args:
+        op: Stored op.
+        owner: Row owner when the op omits one.
+    """
+    try:
+        from board_student_images import normalize_board_image_rect
+    except ImportError:
+        from lms.board_student_images import normalize_board_image_rect
+    url = str(op.get("url") or "").strip()
+    if not url:
+        return None
+    rect = normalize_board_image_rect(op)
+    if rect is None:
+        return None
+    who = str(op.get("owner") or owner or "").strip()
+    return {"url": url, **rect, "owner": who}
+
+
 def _fold_board(
     items: list[dict[str, Any]],
     *,
     include_feedback: bool | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, Any] | None,
+]:
     """Replay one board's ops into strokes, texts, equations, and cursors.
 
     Args:
@@ -619,6 +650,7 @@ def _fold_board(
     cursors: dict[str, dict[str, Any]] = {}
     wipe_archives: dict[str, dict[str, Any]] = {}
     undone_wipes: set[str] = set()
+    board_image: dict[str, Any] | None = None
     for row in items:
         op = _loads(row.get("op"))
         if op is None:
@@ -665,13 +697,24 @@ def _fold_board(
         if kind == "equation_upsert":
             _fold_equation(equations, equation_order, op)
             continue
+        if kind == "board_image_set":
+            row_image = _fold_board_image(op, who)
+            if row_image is not None:
+                board_image = row_image
+            continue
+        if kind == "board_image_remove":
+            if board_image is not None and (
+                not who or str(board_image.get("owner") or "") == who
+            ):
+                board_image = None
+            continue
         if kind not in {"stroke_add", "pts_append", "stroke_end"} or not sid:
             continue
         _fold_stroke(strokes, order, op, sid)
     painted = [strokes[sid] for sid in order if sid in strokes and strokes[sid]["points"]]
     labels = [texts[sid] for sid in text_order if sid in texts]
     eqs = [equations[sid] for sid in equation_order if sid in equations]
-    return painted, labels, eqs, cursors
+    return painted, labels, eqs, cursors, board_image
 
 
 def _note_cursor(cursors: dict[str, dict[str, Any]], op: dict[str, Any], owner: str) -> None:
@@ -1263,6 +1306,7 @@ class _BoardStore:
         owner: str,
         ops: list[dict[str, Any]],
         client_batch_id: str | None = None,
+        class_id: int | None = None,
     ) -> dict[str, Any]:
         """Append a caller-built op list after owner checks.
 
@@ -1275,6 +1319,9 @@ class _BoardStore:
             owner: Authenticated writer. Client-supplied owners are ignored.
             ops: Op objects. Unknown types are dropped.
             client_batch_id: Retry token.
+            class_id: School class id for board-image allowlisting. When it
+                is missing, every ``board_image_*`` op is dropped. This
+                store does not read school tables.
 
         Returns:
             ``{board_key, board_seq, ops, duplicate}``.
@@ -1292,7 +1339,7 @@ class _BoardStore:
         stored_run = assert_board_run_key(run_key)
 
         def work(exec_: Exec) -> dict[str, Any]:
-            prepared = self._prepare_client_ops(exec_, _run_key(stored_run), key, who, ops)
+            prepared = self._prepare_client_ops(exec_, _run_key(stored_run), key, who, ops, class_id)
             return self._insert_ops(
                 exec_,
                 _run_key(stored_run),
@@ -2182,6 +2229,7 @@ class _BoardStore:
         board_key: str,
         owner: str,
         ops: list[dict[str, Any]],
+        class_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Check ownership and copy client ops onto this writer.
 
@@ -2191,6 +2239,8 @@ class _BoardStore:
             board_key: Destination board.
             owner: Authenticated writer.
             ops: Posted op objects.
+            class_id: School class for image allowlisting, or None to drop
+                every board-image op. Never read from ``exec_``.
 
         Returns:
             Ops safe to insert. Foreign text edits are dropped.
@@ -2198,12 +2248,53 @@ class _BoardStore:
         Raises:
             BoardOpRejected: A remove or append targets someone else's stroke.
         """
+        try:
+            from board_student_images import sanitize_board_image_ops
+        except ImportError:
+            from lms.board_student_images import sanitize_board_image_ops
+        if class_id is None:
+            ops = [
+                op
+                for op in ops
+                if not (
+                    isinstance(op, dict)
+                    and str(op.get("type") or "").strip()
+                    in {"board_image_set", "board_image_remove"}
+                )
+            ]
+        else:
+            ops = sanitize_board_image_ops(
+                list(ops), int(class_id), str(run_key), str(board_key)
+            )
         prepared: list[dict[str, Any]] = []
         for raw in ops:
             if not isinstance(raw, dict):
                 continue
             kind = str(raw.get("type") or "").strip()
             if kind not in _OP_TYPES:
+                continue
+            if kind == "board_image_set":
+                url = str(raw.get("url") or "").strip()
+                if not url:
+                    continue
+                image_id = str(raw.get("id") or "board-image").strip()[:80] or "board-image"
+                image_op = {
+                    "type": "board_image_set",
+                    "id": image_id,
+                    "owner": owner,
+                    "url": url,
+                    "x": raw.get("x"),
+                    "y": raw.get("y"),
+                    "w": raw.get("w"),
+                    "h": raw.get("h"),
+                }
+                prepared.append(image_op)
+                continue
+            if kind == "board_image_remove":
+                image_id = str(raw.get("id") or "board-image").strip()[:80] or "board-image"
+                prepared.append(
+                    {"type": "board_image_remove", "id": image_id, "owner": owner}
+                )
                 continue
             sid = str(raw.get("id") or raw.get("stroke_id") or "").strip()[:80]
             if not sid:

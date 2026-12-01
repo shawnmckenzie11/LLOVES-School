@@ -37,6 +37,10 @@ LOCAL_DEV_STAFF: tuple[tuple[str, str], ...] = (
 )
 LOCAL_DEV_COURSE = "MCF3M"
 LOCAL_DEV_CODENAMES: tuple[str, ...] = ("Maple",)
+# Headless student shots. Maple, Cedar, and Test Student are often already
+# signed into the open live class, so /auth/student-code returns 409.
+# This roster name is never joined by the seed.
+LOCAL_DEV_UNJOINED_SEAT = "Student 1"
 LOCAL_DEV_DAYS = "M/W/F"
 LOCAL_DEV_TIME = "2:00pm"
 
@@ -164,6 +168,9 @@ def seed_local_dev_school(school: Any) -> dict[str, Any]:
     summary["engagement_roster"] = _seed_engagement_ap_roster(
         school, int(class_row["id"])
     )
+    summary["unjoined_seat"] = _seed_unjoined_fixture_seat(
+        school, int(class_row["id"])
+    )
     return summary
 
 
@@ -187,6 +194,34 @@ LOCAL_DEV_M3_QUESTIONS: tuple[dict[str, Any], ...] = (
     {"text": "What is the slope of $y = -3x + 7$?", "type": "numeric"},
 )
 LOCAL_DEV_M3_RUN: tuple[str, int] = ("C1", 1)
+
+
+
+def _seed_unjoined_fixture_seat(school: Any, class_id: int) -> dict[str, Any]:
+    """Add a roster seat that has not joined any live class.
+
+    Maple, Cedar, and Test Student are the names a headless shot already
+    used, so ``/auth/student-code`` answers 409. This seat is only a roster
+    row. It is not marked present and it is not inserted as an attendee.
+    QA joins it with the live session code shown on Run Live Class.
+
+    Args:
+        school: Open school database.
+        class_id: Demo class id.
+
+    Returns:
+        ``codename`` and ``student_id`` for the unjoined seat.
+    """
+    existing = school.game.find_student_by_codename(class_id, LOCAL_DEV_UNJOINED_SEAT)
+    if existing is None:
+        school.game.add_student(class_id, codename=LOCAL_DEV_UNJOINED_SEAT)
+        existing = school.game.find_student_by_codename(class_id, LOCAL_DEV_UNJOINED_SEAT)
+    if existing is None:
+        return {"codename": LOCAL_DEV_UNJOINED_SEAT, "student_id": None}
+    return {
+        "codename": LOCAL_DEV_UNJOINED_SEAT,
+        "student_id": int(existing["id"]),
+    }
 
 
 def _seed_engagement_ap_roster(school: Any, class_id: int) -> dict[str, Any]:
