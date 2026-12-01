@@ -41,11 +41,16 @@ BOARD_IMAGE_API_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 MAX_PIXEL_AREA = MAX_PIXEL_DIMENSION * MAX_PIXEL_DIMENSION
-# A teammate can still be placing an upload. Do not delete it until this
-# many seconds after it was written, and do not let a board collect more
-# unreferenced files than the cap.
+# A picture that has never been attached stays until this many seconds
+# after it was written. A picture that was attached and then replaced is
+# deleted as soon as nothing references it.
 BOARD_IMAGE_GRACE_SECONDS = 120
+# Solo boards. Team boards use MAX_NEVER_ATTACHED_TEAM_BOARD_IMAGES.
 MAX_UNREFERENCED_BOARD_IMAGES = 5
+MAX_NEVER_ATTACHED_TEAM_BOARD_IMAGES = 10
+BOARD_IMAGE_PENDING_MESSAGE = (
+    "Your team just added a few pictures. Try again in a minute."
+)
 BOARD_IMAGE_LOCKS_DIR = "board-image-locks"
 
 
@@ -71,9 +76,48 @@ def _board_thread_lock(key: str) -> threading.Lock:
         return lock
 
 
+def _refuse_school_lock_held(school: Any) -> None:
+    """Raise when this thread already holds the school database lock.
+
+    Upload and attach take the board lock first and the school lock second.
+    ``school._lock`` is reentrant, so a caller that still holds it cannot
+    drop that hold by entering another ``with school._lock``. Taking the
+    board lock in that state deadlocks the worker whose upload is waiting
+    for the school lock. Callers delete files only after they release it.
+
+    Args:
+        school: Open school database. A stub with no lock is allowed.
+
+    Raises:
+        RuntimeError: This thread owns ``school._lock``.
+    """
+    lock = getattr(school, "_lock", None)
+    owned = getattr(lock, "_is_owned", None)
+    if callable(owned) and owned():
+        raise RuntimeError("board_image_lock acquired while school._lock is held")
+
+
+def pending_board_image_cap(board_key: str) -> int:
+    """How many never-attached uploads this board may keep.
+
+    A team board is shared by several phones, so it keeps more waiting
+    pictures than a solo board. A file that was attached and then replaced
+    does not count.
+
+    Args:
+        board_key: ``team:<n>`` or ``solo:<id>``.
+    """
+    if str(board_key or "").startswith("team:"):
+        return MAX_NEVER_ATTACHED_TEAM_BOARD_IMAGES
+    return MAX_UNREFERENCED_BOARD_IMAGES
+
+
 @contextlib.contextmanager
 def board_image_lock(school: Any, class_id: int, board_key: str):
     """Serialize image writes and stale deletes for one class board.
+
+    Refuses to run while this thread holds ``school._lock``. See
+    ``_refuse_school_lock_held``.
 
     Gunicorn workers are separate processes, so this takes an exclusive
     ``fcntl.flock`` on a lock file outside the image tree. Threads in the
@@ -84,7 +128,11 @@ def board_image_lock(school: Any, class_id: int, board_key: str):
         school: Open school database. ``data_dir`` is the lock parent.
         class_id: ``classes.id``.
         board_key: Destination board, such as ``team:0``.
+
+    Raises:
+        RuntimeError: This thread already holds ``school._lock``.
     """
+    _refuse_school_lock_held(school)
     key = f"{int(class_id)}:{_safe_board_segment(board_key)}"
     thread_lock = _board_thread_lock(key)
     thread_lock.acquire()
@@ -298,11 +346,27 @@ def _reencode_image(raw: bytes) -> tuple[bytes, str]:
 
 
 
-def _referenced_board_image_filenames(
+def _board_image_filename_sets(
     school: Any, class_id: int, run_key: str, board_key: str
-) -> set[str]:
-    """Basenames of the current image and the submitted copy, if any."""
-    keep: set[str] = set()
+) -> tuple[set[str], set[str]]:
+    """Return the current filenames and every filename that was ever attached.
+
+    The current image and the submitted copy stay on disk. Every other
+    ``board_image_set`` filename was attached and can be deleted as soon
+    as nothing references it. A file that never appears here is still
+    waiting to be attached.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Run key for this board.
+        board_key: Destination board.
+
+    Returns:
+        ``(referenced, ever_attached)`` basename sets.
+    """
+    referenced: set[str] = set()
+    attached: set[str] = set()
     boards = getattr(school, "boards", None)
     if boards is not None:
         try:
@@ -324,8 +388,10 @@ def _referenced_board_image_filenames(
                 continue
             parsed = parse_board_image_api_path(str(payload.get("url") or ""))
             latest = str(parsed[3]) if parsed is not None else None
+            if latest:
+                attached.add(latest)
         if latest:
-            keep.add(latest)
+            referenced.add(latest)
     lock = getattr(school, "_lock", None) or _NullLock()
     with lock:
         try:
@@ -350,24 +416,50 @@ def _referenced_board_image_filenames(
                 if isinstance(image, dict):
                     parsed = parse_board_image_api_path(str(image.get("url") or ""))
                     if parsed is not None:
-                        keep.add(str(parsed[3]))
-    return keep
+                        name = str(parsed[3])
+                        referenced.add(name)
+                        attached.add(name)
+    return referenced, attached
+
+
+def _referenced_board_image_filenames(
+    school: Any, class_id: int, run_key: str, board_key: str
+) -> set[str]:
+    """Basenames of the current image and the submitted copy, if any.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Run key for this board.
+        board_key: Destination board.
+    """
+    referenced, _attached = _board_image_filename_sets(
+        school, class_id, run_key, board_key
+    )
+    return referenced
 
 def _delete_stale_board_images(
-    folder: Path, keep_names: set[str], *, not_after: float | None = None
+    folder: Path,
+    keep_names: set[str],
+    *,
+    not_after: float | None = None,
+    attached: set[str] | None = None,
 ) -> None:
     """Remove stored JPEGs this request is allowed to replace.
 
     Temp writes (a leading dot or a ``.tmp`` suffix) are never removed.
-    A file newer than ``not_after`` belongs to a later request and stays.
+    A file that was attached and is no longer referenced is deleted now.
+    A file that was never attached stays until ``not_after``.
 
     Args:
         folder: Confined board directory.
         keep_names: Basenames to retain (current image and submitted copy).
-        not_after: POSIX time of this request's write. Later files stay.
+        not_after: POSIX time before which a never-attached file is stale.
+        attached: Basenames that have appeared in a ``board_image_set``.
     """
     if not folder.is_dir():
         return
+    previously = attached or set()
     for child in folder.iterdir():
         if not child.is_file():
             continue
@@ -377,7 +469,11 @@ def _delete_stale_board_images(
         if name.startswith(".") or name.endswith(".tmp"):
             continue
         try:
-            if not_after is not None and child.stat().st_mtime > not_after:
+            if (
+                name not in previously
+                and not_after is not None
+                and child.stat().st_mtime > not_after
+            ):
                 continue
             child.unlink()
         except OSError:
@@ -448,11 +544,12 @@ def prune_unreferenced_board_images(
     *,
     written_at: float,
 ) -> None:
-    """Delete unreferenced JPEGs older than the grace window.
+    """Delete replaced images now, and never-attached images past the grace window.
 
-    The caller holds ``board_image_lock`` for this board. A file newer
-    than ``written_at`` minus ``BOARD_IMAGE_GRACE_SECONDS`` stays, so a
-    teammate's upload is still there when they attach it.
+    The caller holds ``board_image_lock`` for this board. A file that was
+    attached and is no longer the current image or the submitted copy is
+    deleted even inside the grace window. A file that has never been
+    attached stays until ``written_at`` minus ``BOARD_IMAGE_GRACE_SECONDS``.
 
     Args:
         school: Open school database.
@@ -465,13 +562,14 @@ def prune_unreferenced_board_images(
         folder = board_image_root(school, int(class_id), run_key, board_key)
     except ValueError:
         return
-    keep = _referenced_board_image_filenames(
+    referenced, attached = _board_image_filename_sets(
         school, int(class_id), run_key, board_key
     )
     _delete_stale_board_images(
         folder,
-        keep,
+        referenced,
         not_after=float(written_at) - BOARD_IMAGE_GRACE_SECONDS,
+        attached=attached,
     )
 
 
@@ -612,8 +710,8 @@ def store_student_board_image(
 
     Raises:
         ValueError: The upload is missing or invalid, the class is gone,
-            or this board already has ``MAX_UNREFERENCED_BOARD_IMAGES``
-            pictures waiting.
+            or this board already has its never-attached pictures
+            (five on a solo board, ten on a team board).
     """
     raw = b""
     if hasattr(uploaded, "read"):
@@ -645,15 +743,16 @@ def store_student_board_image(
             written_at=written_at,
         )
         target = folder / stored_name
-        keep = _referenced_board_image_filenames(
+        referenced, attached = _board_image_filename_sets(
             school, int(class_id), run_key, board_key
         )
-        waiting = _unreferenced_jpegs(folder, keep)
-        if not target.is_file() and len(waiting) >= MAX_UNREFERENCED_BOARD_IMAGES:
-            raise ValueError(
-                "This board already has enough pictures waiting. "
-                "Attach one or wait a moment, then try again."
-            )
+        waiting = [
+            path
+            for path in _unreferenced_jpegs(folder, referenced)
+            if path.name not in attached
+        ]
+        if not target.is_file() and len(waiting) >= pending_board_image_cap(board_key):
+            raise ValueError(BOARD_IMAGE_PENDING_MESSAGE)
         if not target.is_file():
             tmp = folder / f".{stored_name}.tmp"
             tmp.write_bytes(encoded)

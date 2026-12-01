@@ -342,8 +342,9 @@ class ImageRetentionTests(QuestionBoardTests):
         """Simultaneous uploads to one team board keep every file that saved.
 
         Each upload runs in its own process, the way gunicorn workers share
-        a board folder. The cap may refuse the extras. A later attach does
-        not delete the ones that saved until the grace window ends.
+        a board folder. A team board allows ten never-attached uploads, so
+        the probe and these six all save. A later attach keeps every file
+        that was never attached.
         """
         prompt_id = self._add("Parallel team", answer_with="board", group=True)
         phone = self._phone(0)
@@ -374,15 +375,15 @@ class ImageRetentionTests(QuestionBoardTests):
         context = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(max_workers=6, mp_context=context) as pool:
             results = list(pool.map(_parallel_board_upload, payloads))
-        self.assertTrue(all(status in (200, 400) for status, _url in results), results)
+        self.assertTrue(all(status == 200 for status, _url in results), results)
         urls = [url for status, url in results if status == 200 and url.startswith("/")]
-        self.assertGreaterEqual(len(urls), 1, results)
+        self.assertEqual(len(urls), 6, results)
         self.assertEqual(len(urls), len(set(urls)))
         for url in urls:
             self.assertEqual(phone.get(url).status_code, 200, url)
         self.assertLessEqual(
             len(list((Path(self.school.data_dir) / "board-images" / str(self.class_id)).rglob("*.jpg"))),
-            self._jpeg_cap(),
+            10,
         )
         submitted = {
             "strokes": [{"id": "c0", "points": [[0.1, 0.2]]}],
@@ -506,7 +507,7 @@ class ImageRetentionTests(QuestionBoardTests):
         self.assertEqual(self._board_image_urls(run_key, board_key), [])
 
     def test_parallel_upload_and_attach_final_image_resolves(self) -> None:
-        """Six parallel upload-and-attach runs leave a current image that loads."""
+        """Six parallel attaches all succeed. Only the current image and the unattached probe stay."""
         prompt_id = self._add("Parallel attach", answer_with="board", group=True)
         phone = self._phone(0)
         probe = self._upload(phone, prompt_id, (9, 9, 9))
@@ -537,17 +538,261 @@ class ImageRetentionTests(QuestionBoardTests):
         context = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(max_workers=6, mp_context=context) as pool:
             results = list(pool.map(_parallel_upload_and_attach, payloads))
-        self.assertTrue(all(status != 500 for status, _url in results), results)
+        self.assertTrue(all(status == 200 for status, _url in results), results)
         ok_urls = [url for status, url in results if status == 200 and str(url).startswith("/")]
-        self.assertGreaterEqual(len(ok_urls), 1, results)
-        for url in ok_urls:
-            self.assertEqual(phone.get(url).status_code, 200, (url, results))
+        self.assertEqual(len(ok_urls), 6, results)
         current = self._board_image_urls(run_key, board_key)
         self.assertEqual(len(current), 1, results)
         self.assertIn(current[0], ok_urls)
         self.assertEqual(phone.get(current[0]).status_code, 200, (current, results))
+        self.assertEqual(phone.get(probe).status_code, 200, probe)
+        for url in ok_urls:
+            if url == current[0]:
+                continue
+            self.assertEqual(phone.get(url).status_code, 404, (url, current))
         root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
         self.assertGreater(len(list(root.rglob("*.jpg"))), 0)
+
+    def _post_marked(self, phone: Any, prompt_id: int, index: int) -> Any:
+        """Upload one distinct JPEG and return the response.
+
+        Args:
+            phone: Student test client.
+            prompt_id: Open question.
+            index: Pixel mark so the re-encoded file is unique.
+        """
+        return phone.post(
+            f"/api/student/question-board/{prompt_id}/image",
+            data={"image": (io.BytesIO(_marked_jpeg(index)), "pic.jpg")},
+            content_type="multipart/form-data",
+        )
+
+    def test_eight_swaps_leave_only_the_current_image(self) -> None:
+        """Eight upload-and-set swaps in 30s keep the current JPEG only."""
+        prompt_id = self._add("Eight swaps", answer_with="board", group=True)
+        phone = self._phone(0)
+        started = time.monotonic()
+        urls: list[str] = []
+        for index in range(8):
+            rv = self._post_marked(phone, prompt_id, index + 1)
+            self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:300])
+            url = str((rv.get_json() or {}).get("image_url") or "")
+            self._set_image(phone, prompt_id, url)
+            urls.append(url)
+        self.assertLess(time.monotonic() - started, 30)
+        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
+        files = list(root.rglob("*.jpg"))
+        self.assertEqual(len(files), 1, [path.name for path in files])
+        self.assertEqual(phone.get(urls[-1]).status_code, 200)
+        for url in urls[:-1]:
+            self.assertEqual(phone.get(url).status_code, 404, url)
+
+    def test_team_pending_cap_is_ten(self) -> None:
+        """A team board keeps ten never-attached uploads and refuses the eleventh calmly."""
+        prompt_id = self._add("Team cap", answer_with="board", group=True)
+        phone = self._phone(0)
+        statuses: list[int] = []
+        message = ""
+        for index in range(11):
+            rv = self._post_marked(phone, prompt_id, index + 20)
+            statuses.append(rv.status_code)
+            if rv.status_code == 400:
+                message = str((rv.get_json() or {}).get("error") or "")
+        self.assertEqual(statuses, [200] * 10 + [400], statuses)
+        self.assertEqual(
+            message,
+            "Your team just added a few pictures. Try again in a minute.",
+        )
+        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
+        self.assertEqual(len(list(root.rglob("*.jpg"))), 10)
+
+    def test_seven_swaps_and_parallel_attaches_are_not_refused(self) -> None:
+        """Seven swaps, then six rounds of six attaches, never return 400."""
+        prompt_id = self._add("Qa repro", answer_with="board", group=True)
+        phone = self._phone(0)
+        started = time.monotonic()
+        for index in range(7):
+            rv = self._post_marked(phone, prompt_id, index + 40)
+            self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:300])
+            url = str((rv.get_json() or {}).get("image_url") or "")
+            self._set_image(phone, prompt_id, url)
+        self.assertLess(time.monotonic() - started, 120)
+        probe = self._post_marked(phone, prompt_id, 90)
+        self.assertEqual(probe.status_code, 200, probe.get_data(as_text=True)[:300])
+        board_key = str((probe.get_json() or {}).get("image_url") or "")
+        board_key = board_key.rstrip("/").split("/")[-2].replace("~", ":", 1)
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
+        context = multiprocessing.get_context("spawn")
+        for round_index in range(6):
+            payloads = [
+                (
+                    str(self.school.db_path),
+                    str(self.school.data_dir),
+                    int(self.class_id),
+                    run_key,
+                    board_key,
+                    str(self.ids[0]),
+                    _marked_jpeg(100 + round_index * 6 + offset),
+                )
+                for offset in range(6)
+            ]
+            with ProcessPoolExecutor(max_workers=6, mp_context=context) as pool:
+                results = list(pool.map(_parallel_upload_and_attach, payloads))
+            self.assertTrue(all(status == 200 for status, _url in results), results)
+        current = self._board_image_urls(run_key, board_key)
+        self.assertEqual(len(current), 1, current)
+        self.assertEqual(phone.get(current[0]).status_code, 200, current)
+
+
+def _lock_order_race(removal_first: bool) -> None:
+    """Run one lock-order race in this process.
+
+    A deadlock sticks the process-wide board lock. The caller runs this in
+    a child process so a hang cannot block the rest of the suite.
+
+    Args:
+        removal_first: Start playlist removal before the upload.
+    """
+    case = LockOrderTests("test_upload_then_playlist_removal_finishes")
+    QuestionBoardTests.setUp(case)
+    try:
+        case._race(removal_first)
+    finally:
+        if not getattr(case, "_stuck", False):
+            QuestionBoardTests.tearDown(case)
+
+
+class LockOrderTests(QuestionBoardTests):
+    """Playlist removal must not take the board lock while holding the school lock."""
+
+    def setUp(self) -> None:
+        """The race builds its own database in a child process."""
+        return
+
+    def tearDown(self) -> None:
+        """Nothing to close in the parent process."""
+        return
+
+    def _race(self, removal_first: bool) -> None:
+        """Run one upload against playlist removal and require both to finish.
+
+        The upload holds the board lock, then waits until removal is inside
+        the file purge. Removal waits until the upload holds that lock.
+        On the inverted order those two waits deadlock.
+
+        Args:
+            removal_first: Start playlist removal before the upload.
+        """
+        prompt_id = self._add("Lock order", answer_with="board", group=True)
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
+        # A file has to exist or purge returns before it takes the board lock.
+        store_student_board_image(
+            self.school, int(self.class_id), run_key, "team:0", _marked_jpeg(4)
+        )
+        board_held = threading.Event()
+        removal_in_purge = threading.Event()
+        errors: list[BaseException] = []
+        real_class = board_images._class_still_stored
+        real_purge = board_images.purge_board_images_for_run
+
+        def slow_class(school: Any, class_id: int) -> bool:
+            """Signal that the board lock is held, then do the real check."""
+            board_held.set()
+            if not removal_in_purge.wait(5):
+                errors.append(RuntimeError("removal did not reach the file purge"))
+            return real_class(school, class_id)
+
+        def slow_purge(school: Any, class_id: int, key: str) -> None:
+            """Signal that purge has started, then delete after the upload is in the lock."""
+            removal_in_purge.set()
+            if not board_held.wait(5):
+                errors.append(RuntimeError("upload did not take the board lock"))
+            time.sleep(0.05)
+            real_purge(school, class_id, key)
+
+        def upload() -> None:
+            """Store one JPEG, which takes the board lock and then the school lock."""
+            try:
+                store_student_board_image(
+                    self.school,
+                    int(self.class_id),
+                    run_key,
+                    "team:0",
+                    _marked_jpeg(7),
+                )
+            except BaseException as exc:  # noqa: BLE001 - the race records it
+                errors.append(exc)
+
+        def removal() -> None:
+            """Drop every playlist question, which purges that question's images."""
+            try:
+                self.school._expected_live_item_placement_keys = lambda _session_id: set()
+                self.school._sync_playlist_change(int(self.class_id), "M1", "C2")
+            except BaseException as exc:  # noqa: BLE001 - the race records it
+                errors.append(exc)
+
+        board_images._class_still_stored = slow_class
+        board_images.purge_board_images_for_run = slow_purge
+        first = threading.Thread(
+            target=removal if removal_first else upload, daemon=True
+        )
+        second = threading.Thread(
+            target=upload if removal_first else removal, daemon=True
+        )
+        try:
+            first.start()
+            time.sleep(0.05)
+            second.start()
+            first.join(6)
+            second.join(6)
+            self._stuck = first.is_alive() or second.is_alive()
+            self.assertFalse(first.is_alive(), "first thread still running")
+            self.assertFalse(second.is_alive(), "second thread still running")
+            self.assertEqual(errors, [])
+        finally:
+            board_images._class_still_stored = real_class
+            board_images.purge_board_images_for_run = real_purge
+
+    def _run_race(self, removal_first: bool) -> None:
+        """Fail if that order is still running after the child timeout.
+
+        Args:
+            removal_first: Start playlist removal before the upload.
+        """
+        context = multiprocessing.get_context("spawn")
+        proc = context.Process(target=_lock_order_race, args=(removal_first,))
+        proc.start()
+        proc.join(20)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(5)
+            self.fail("upload and playlist removal deadlocked")
+        self.assertEqual(proc.exitcode, 0)
+
+    def test_upload_then_playlist_removal_finishes(self) -> None:
+        """An upload already in the board lock still finishes when a question is removed."""
+        self._run_race(False)
+
+    def test_playlist_removal_then_upload_finishes(self) -> None:
+        """Question removal already in the school lock still finishes when an upload starts."""
+        self._run_race(True)
+
+    def test_board_lock_refuses_a_held_school_lock(self) -> None:
+        """Taking the board lock while this thread holds the school lock raises."""
+        QuestionBoardTests.setUp(self)
+        try:
+            self.school._lock.acquire()
+            try:
+                with self.assertRaises(RuntimeError):
+                    with board_images.board_image_lock(self.school, int(self.class_id), "solo:1"):
+                        pass
+            finally:
+                self.school._lock.release()
+        finally:
+            QuestionBoardTests.tearDown(self)
+
 
 class ClassImagePurgeTests(QuestionBoardTests):
     """Permanent class delete clears the class folder; a session delete does not."""
@@ -785,6 +1030,50 @@ class CatchupImageTests(QuestionBoardTests):
 class QuestionBackgroundJsTests(unittest.TestCase):
     """Question pictures stay paintable; student uploads stay confined."""
 
+    def test_cap_banner_is_calm_and_toolbar_clears_the_image(self) -> None:
+        """The waiting-picture line is not the red error banner, and the phone toolbar sits off the canvas."""
+        ui = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
+        css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
+        self.assertIn(
+            "Your team just added a few pictures. Try again in a minute.",
+            ui,
+        )
+        self.assertIn('tone === "notice"', ui)
+        self.assertIn("padding-left: 56px", css)
+        self.assertIn("padding-bottom: 56px", css)
+
+    def test_state_and_slide_forward_skip_board_image_locks(self) -> None:
+        """Live state and slide forward do not take the upload, attach, or image lock path."""
+        school = (LMS_DIR / "school_db.py").read_text(encoding="utf-8")
+        routes = (LMS_DIR / "routes_live.py").read_text(encoding="utf-8")
+        needles = (
+            "board_image_lock",
+            "finish_board_image_ops",
+            "store_student_board_image",
+            "retain_board_images",
+            "board_student_images",
+        )
+
+        def body(source: str, name: str) -> str:
+            """Return one method body, from its def through the next method."""
+            start = source.index(f"def {name}(")
+            nxt = source.index("\n    def ", start + 1)
+            return source[start:nxt]
+
+        for name in (
+            "get_live_session_state",
+            "_assemble_live_session_state",
+            "set_google_slides_current",
+            "publish_google_slide_page",
+        ):
+            chunk = body(school, name)
+            for needle in needles:
+                self.assertNotIn(needle, chunk, f"{name} mentions {needle}")
+        for name in ("student_state", "api_live_session_state"):
+            chunk = body(routes, name)
+            for needle in needles:
+                self.assertNotIn(needle, chunk, f"{name} mentions {needle}")
+
     def test_question_image_background_url_still_renders(self) -> None:
         """safeBoardImageUrl keeps /static and https question art."""
         script = LMS_DIR / "static" / "board_question_background.test.mjs"
@@ -828,6 +1117,14 @@ _OWN = {
         "test_teammate_attach_keeps_the_other_upload",
         "test_attach_missing_file_is_not_200",
         "test_parallel_upload_and_attach_final_image_resolves",
+        "test_eight_swaps_leave_only_the_current_image",
+        "test_team_pending_cap_is_ten",
+        "test_seven_swaps_and_parallel_attaches_are_not_refused",
+    },
+    LockOrderTests: {
+        "test_upload_then_playlist_removal_finishes",
+        "test_playlist_removal_then_upload_finishes",
+        "test_board_lock_refuses_a_held_school_lock",
     },
     ClassImagePurgeTests: {
         "test_session_delete_keeps_another_runs_image",

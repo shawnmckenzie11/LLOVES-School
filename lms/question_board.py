@@ -2347,9 +2347,13 @@ def append_question_board_ops(
         if not str(board_key).startswith(("solo:", "team:")):
             raise QuestionBoardError("Board not found", 404)
     else:
-        board_key, _group = _resolve_board_key(
-            school, int(session_id), int(student_id), item
-        )
+        # Team lookup reads school.conn. Hold the school lock for that
+        # read only. append_live_board_ops may then take the board-image
+        # lock, and that lock must not be taken while this one is held.
+        with school._lock:
+            board_key, _group = _resolve_board_key(
+                school, int(session_id), int(student_id), item
+            )
     run_key = question_run_key(base, int(prompt_id))
     scrubbed: list[dict[str, Any]] = []
     for op in ops:
@@ -2857,16 +2861,20 @@ def lock_question_board_edits_for_session(school: Any, session_id: int) -> None:
         )
 
 
-def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
-    """Delete one question's ink on both stores. Copies are separate.
+def delete_question_ink_rows(school: Any, base: str, prompt_id: int) -> str:
+    """Delete one question's ink rows and return its run key.
 
-    A store failure raises so the caller can refuse the removal instead
-    of reusing the prompt id over leftover ink.
+    Does not delete image files. Safe while the caller already holds
+    ``school._lock``: the board write joins that transaction, and the
+    file purge stays outside it.
 
     Args:
         school: Open school database.
         base: Session run key.
         prompt_id: ``live_session_prompts.id``.
+
+    Returns:
+        The question run key.
 
     Raises:
         QuestionBoardError: The board store could not delete the ink.
@@ -2889,10 +2897,27 @@ def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
             raise QuestionBoardError(
                 "Couldn't remove that question's board. Try again.", 503
             ) from exc
-        try:
-            from board_student_images import purge_board_images_for_run
-        except ImportError:
-            from lms.board_student_images import purge_board_images_for_run
+    return run_key
+
+
+def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
+    """Delete one question's ink on both stores. Copies are separate.
+
+    A store failure raises so the caller can refuse the removal instead
+    of reusing the prompt id over leftover ink. Image files are removed
+    only after ``school._lock`` is released.
+
+    Args:
+        school: Open school database.
+        base: Session run key.
+        prompt_id: ``live_session_prompts.id``.
+
+    Raises:
+        QuestionBoardError: The board store could not delete the ink.
+    """
+    run_key = delete_question_ink_rows(school, base, int(prompt_id))
+    class_id: int | None = None
+    with school._lock:
         session = school.conn.execute(
             """
             SELECT class_id FROM live_session_prompts AS p
@@ -2902,9 +2927,14 @@ def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
             (int(prompt_id),),
         ).fetchone()
         if session is not None:
-            purge_board_images_for_run(
-                school, int(session["class_id"]), run_key
-            )
+            class_id = int(session["class_id"])
+    if class_id is None:
+        return
+    try:
+        from board_student_images import purge_board_images_for_run
+    except ImportError:
+        from lms.board_student_images import purge_board_images_for_run
+    purge_board_images_for_run(school, class_id, run_key)
 
 
 def delete_question_copies(school: Any, class_id: int, run_key: str) -> None:

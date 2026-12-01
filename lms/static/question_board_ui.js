@@ -93,7 +93,7 @@ function batchId() {
  * Show a line under the board.
  * @param {HTMLElement} slot
  * @param {string} line
- * @param {"error" | "status"} [tone]
+ * @param {"error" | "status" | "notice"} [tone]
  */
 function showLine(slot, line, tone) {
   let note = slot.querySelector(".qboard-note");
@@ -105,6 +105,7 @@ function showLine(slot, line, tone) {
   note.textContent = line;
   note.hidden = !line;
   note.classList.toggle("error", tone === "error");
+  note.classList.toggle("notice", tone === "notice");
 }
 
 /**
@@ -680,7 +681,10 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       );
       const data = await upload.json().catch(() => ({}));
       if (!upload.ok || !data.image_url) {
-        showLine(root, String(data.error || "Image upload failed."), "error");
+        const message = String(data.error || "Image upload failed.");
+        const calm =
+          message === "Your team just added a few pictures. Try again in a minute.";
+        showLine(root, message, calm ? "notice" : "error");
         return;
       }
       const rect = fittedImageRect(

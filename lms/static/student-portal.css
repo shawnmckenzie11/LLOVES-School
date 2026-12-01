@@ -1621,6 +1621,16 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
   margin-bottom: 0.25rem;
 }
 
+/* MCK-573: a full board is a calm note, not the red error banner. */
+.qboard-note.notice {
+  margin: 0.35rem 0 0;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  background: #1c2a3a;
+  color: #d5e2ef;
+  border: 1px solid #2a4660;
+}
+
 /* Desktop and teacher-width: one 52px column of all six tools, as before. */
 .qboard-slot .live-canvas-toolbar-cluster,
 .qboard-phone .live-canvas-toolbar-cluster {
@@ -1683,6 +1693,13 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
 @media (max-width: 719.98px) {
   .qboard-phone .student-canvas {
     min-height: 12rem;
+  }
+
+  /* MCK-573: the toolbar sits in this padding so it does not cover the image. */
+  .qboard-phone .live-canvas-stage {
+    box-sizing: border-box;
+    padding-left: 56px;
+    padding-bottom: 56px;
   }
 
   .qboard-phone .live-canvas-toolbar-cluster {

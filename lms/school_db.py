@@ -15428,6 +15428,7 @@ class SchoolDB(LovesDB):
         session_id = int(active["id"])
         self.ensure_live_session_items(session_id)
         expected = self._expected_live_item_placement_keys(session_id)
+        image_purges: list[tuple[int, str]] = []
         with self._lock:
             rows = self.conn.execute(
                 """
@@ -15452,23 +15453,28 @@ class SchoolDB(LovesDB):
                 base_key = ""
             if base_key:
                 try:
-                    from question_board import delete_question_copies, purge_question_ink
+                    from question_board import delete_question_ink_rows
                 except ImportError:
-                    from lms.question_board import delete_question_copies, purge_question_ink
+                    from lms.question_board import delete_question_ink_rows
 
                 session_row = self.get_live_session(session_id) or {}
-                class_id = int(session_row.get("class_id") or 0)
+                image_class = int(session_row.get("class_id") or class_id or 0)
                 for row in pending_rows:
                     prompt_id = row["prompt_id"]
                     if prompt_id in (None, ""):
                         continue
-                    purge_question_ink(self, base_key, int(prompt_id))
-                    if class_id:
-                        delete_question_copies(
-                            self,
-                            class_id,
-                            f"{base_key}~q{int(prompt_id)}",
+                    # Rows only. The file purge takes the board lock and
+                    # must wait until this school lock is released.
+                    run_key = delete_question_ink_rows(self, base_key, int(prompt_id))
+                    if image_class:
+                        self.conn.execute(
+                            """
+                            DELETE FROM board_answer_copies
+                            WHERE class_id = ? AND run_key = ?
+                            """,
+                            (image_class, run_key),
                         )
+                        image_purges.append((image_class, run_key))
             for row in pending_rows:
                 removed_item_ids.append(str(row["item_id"] or ""))
                 self.conn.execute(
@@ -15476,6 +15482,13 @@ class SchoolDB(LovesDB):
                     (int(row["id"]),),
                 )
             self.conn.commit()
+        if image_purges:
+            try:
+                from board_student_images import purge_board_images_for_run
+            except ImportError:
+                from lms.board_student_images import purge_board_images_for_run
+            for image_class, run_key in image_purges:
+                purge_board_images_for_run(self, image_class, run_key)
         self._clear_prompts_for_removed_items(session_id, removed_item_ids)
 
     def _upsert_playlist_item_override(
@@ -42704,11 +42717,14 @@ class SchoolDB(LovesDB):
         session, base = _session_base(self, int(session_id))
         _prompt, item = _question_item(self, int(session_id), int(prompt_id))
         _require_open_item(item)
-        board_key, _group = _resolve_board_key(
-            self, int(session_id), int(student_id), item
-        )
         run_key = question_run_key(base, int(prompt_id))
         with self._lock:
+            # Team lookup uses this connection. Hold the school lock for
+            # that read, then release it before the upload takes the
+            # board-image lock.
+            board_key, _group = _resolve_board_key(
+                self, int(session_id), int(student_id), item
+            )
             copy = self.conn.execute(
                 """
                 SELECT submitted_at, student_edit_unlocked
