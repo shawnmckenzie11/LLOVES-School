@@ -1502,7 +1502,7 @@ function makeEl(id) {
       return { width: 320, height: 180, left: 0, top: 0, right: 320, bottom: 180 };
     },
     getContext() {
-      return { setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fillRect() {} };
+      return { setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fillRect() {}, drawImage() {} };
     },
   };
   return node;

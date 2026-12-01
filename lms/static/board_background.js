@@ -8,6 +8,10 @@ const loaded = new Map();
 /** Longest image reference kept on a board. Matches the server cap. */
 const MAX_BOARD_IMAGE_URL = 500;
 
+/** Confined student upload path served from ``board-images/``. */
+const BOARD_STUDENT_IMAGE_PATH =
+  /^\/api\/classes\/\d+\/board-images\/[A-Za-z0-9._~-]+\/[A-Za-z0-9._~-]+\/[a-f0-9]{64}\.jpg$/i;
+
 /**
  * A background image reference safe to paint under ink.
  *
@@ -27,6 +31,21 @@ export function safeBoardImageUrl(raw) {
   }
   if (url.startsWith("//")) return "";
   if (url.startsWith("/") || lower.startsWith("https://")) return url;
+  return "";
+}
+
+/**
+ * Confined student-upload URL. Question art and other backgrounds use
+ * ``safeBoardImageUrl`` instead.
+ *
+ * @param {unknown} raw Stored student ``board_image`` url.
+ * @returns {string} The reference, or an empty string.
+ */
+export function safeStudentBoardImageUrl(raw) {
+  const url = String(raw || "").trim();
+  if (!url || url.length > MAX_BOARD_IMAGE_URL) return "";
+  if (!url.startsWith("/")) return "";
+  if (BOARD_STUDENT_IMAGE_PATH.test(url)) return url;
   return "";
 }
 
@@ -114,6 +133,66 @@ export function fittedImageRect(width, height, imageW, imageH) {
   const w = iw * scale;
   const h = ih * scale;
   return { x: (bw - w) / 2, y: (bh - h) / 2, w, h };
+}
+
+/**
+ * Fitted picture as fractions of the logical board.
+ *
+ * Upload stores these fractions. Paint uses the same fractions, so the
+ * fit box and the draw box are the logical board, not the CSS box.
+ *
+ * @param {number} boardW Logical board width.
+ * @param {number} boardH Logical board height.
+ * @param {number} imageW Image width.
+ * @param {number} imageH Image height.
+ * @returns {{x: number, y: number, w: number, h: number} | null}
+ */
+export function normalizedFittedBoardImage(boardW, boardH, imageW, imageH) {
+  const bw = Number(boardW);
+  const bh = Number(boardH);
+  const rect = fittedImageRect(bw, bh, imageW, imageH);
+  if (!rect || !(bw > 0 && bh > 0)) return null;
+  return {
+    x: rect.x / bw,
+    y: rect.y / bh,
+    w: rect.w / bw,
+    h: rect.h / bh,
+  };
+}
+
+/**
+ * Where a stored picture is drawn on a destination bitmap.
+ *
+ * The logical board is contain-fitted into the destination with one
+ * scale on both axes, then the stored fractions are applied. A phone
+ * canvas that is not 2:1 still draws the source aspect.
+ *
+ * @param {number} destW Destination bitmap width.
+ * @param {number} destH Destination bitmap height.
+ * @param {number} boardW Logical board width.
+ * @param {number} boardH Logical board height.
+ * @param {{x?: number, y?: number, w?: number, h?: number} | null} spec Stored fractions.
+ * @returns {{x: number, y: number, w: number, h: number} | null}
+ */
+export function drawnBoardImageRect(destW, destH, boardW, boardH, spec) {
+  const dw = Number(destW);
+  const dh = Number(destH);
+  const bw = Number(boardW);
+  const bh = Number(boardH);
+  const sx = Number(spec && spec.x);
+  const sy = Number(spec && spec.y);
+  const sw = Number(spec && spec.w);
+  const sh = Number(spec && spec.h);
+  if (!(dw > 0 && dh > 0 && bw > 0 && bh > 0 && sw > 0 && sh > 0)) return null;
+  const scale = Math.min(dw / bw, dh / bh);
+  const ox = (dw - bw * scale) / 2;
+  const oy = (dh - bh * scale) / 2;
+  return {
+    x: ox + sx * bw * scale,
+    y: oy + sy * bh * scale,
+    w: sw * bw * scale,
+    h: sh * bh * scale,
+  };
 }
 
 /**

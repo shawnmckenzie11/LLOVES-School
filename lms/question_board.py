@@ -186,6 +186,155 @@ def catchup_run_key(link_run_key: str, item_id: int) -> str:
     return f"{str(link_run_key).strip()}~cu~q{int(item_id)}"
 
 
+
+
+def _append_board_ops_keeping_images(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    board_key: str,
+    owner: str,
+    ops: list[dict[str, Any]],
+    client_batch_id: str | None,
+) -> dict[str, Any]:
+    """Append ops, refuse a missing image, and prune with the grace window.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Board run key.
+        board_key: Destination board.
+        owner: Writer stored on each row.
+        ops: Client ops.
+        client_batch_id: Retry token.
+
+    Returns:
+        The board store's append result.
+
+    Raises:
+        QuestionBoardError: The image file is gone (404) or the board store is down.
+    """
+    boards = getattr(school, "boards", None)
+    if boards is None:
+        raise QuestionBoardError(DOWN_LINE, 503)
+    try:
+        from board_student_images import BoardImageMissing, finish_board_image_ops
+    except ImportError:
+        from lms.board_student_images import BoardImageMissing, finish_board_image_ops
+
+    def _append() -> dict[str, Any]:
+        return boards.append_ops(
+            run_key,
+            board_key,
+            owner=str(owner),
+            ops=ops,
+            client_batch_id=client_batch_id,
+            class_id=int(class_id),
+        )
+
+    try:
+        return finish_board_image_ops(
+            school, int(class_id), str(run_key), str(board_key), list(ops), _append
+        )
+    except BoardImageMissing as exc:
+        raise QuestionBoardError(str(exc), 404) from exc
+
+
+def _retain_submitted_board_images(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    board_key: str,
+    ops: list[dict[str, Any]],
+) -> None:
+    """Drop replaced JPEGs after an image op is stored.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Board run key.
+        board_key: Destination board.
+        ops: Ops just accepted.
+    """
+    if not any(
+        isinstance(op, dict)
+        and str(op.get("type") or "") in {"board_image_set", "board_image_remove"}
+        for op in ops
+    ):
+        return
+    try:
+        from board_student_images import retain_board_images
+    except ImportError:
+        from lms.board_student_images import retain_board_images
+    retain_board_images(school, int(class_id), str(run_key), str(board_key))
+
+
+def store_catchup_board_image(
+    school: Any,
+    token: str,
+    student_id: int,
+    item_id: int,
+    uploaded: Any,
+) -> dict[str, str]:
+    """Store one student upload on this catch-up question board.
+
+    Same ownership and lock checks as catch-up ink. The file is confined
+    to this class, run, and board.
+
+    Args:
+        school: Open school database.
+        token: Catch-up link token. Not logged.
+        student_id: Roster id.
+        item_id: ``participation_items.id``.
+        uploaded: Flask upload or raw bytes.
+
+    Returns:
+        ``image_url`` and ``filename``.
+    """
+    from catchup_landing import link_still_open
+
+    link = school.get_catchup_link(str(token or ""))
+    if link is None or not link_still_open(school, {**link, "class_id": int(link["class_id"])}):
+        raise QuestionBoardError(CLOSED_LINE, 409)
+    with school._lock:
+        item = school.conn.execute(
+            """
+            SELECT question_key FROM participation_items
+            WHERE id = ? AND class_id = ? AND run_key = ?
+            """,
+            (int(item_id), int(link["class_id"]), str(link["run_key"])),
+        ).fetchone()
+        existing = None
+        if item is not None:
+            existing = school.conn.execute(
+                """
+                SELECT source FROM participation_answers
+                WHERE class_id = ? AND run_key = ? AND question_key = ? AND student_id = ?
+                """,
+                (
+                    int(link["class_id"]),
+                    str(link["run_key"]),
+                    str(item["question_key"]),
+                    int(student_id),
+                ),
+            ).fetchone()
+    if item is None:
+        raise QuestionBoardError("Question not found", 404)
+    if existing is not None and str(existing["source"] or "") == "live":
+        raise QuestionBoardError("That answer was saved in class.", 409)
+    run_key = catchup_run_key(str(link["run_key"]), int(item_id))
+    board_key = f"solo:{int(student_id)}"
+    if _copy_is_submitted(school, int(link["class_id"]), run_key, board_key):
+        raise QuestionBoardError(LOCKED_LINE, 409)
+    try:
+        from board_student_images import store_student_board_image
+    except ImportError:
+        from lms.board_student_images import store_student_board_image
+    return store_student_board_image(
+        school, int(link["class_id"]), run_key, board_key, uploaded
+    )
+
+
 def catchup_group_board_run_key(link_run_key: str, question_key: str) -> str:
     """Build the catch-up run key for a Group Show Your Work board.
 
@@ -459,6 +608,19 @@ def compact_saved_copy(rows: list[dict[str, Any]], board_seq: int) -> dict[str, 
         item.pop("name", None)
         item.pop("codename", None)
         texts.append(item)
+    image = view.get("board_image")
+    if isinstance(image, dict) and str(image.get("url") or "").strip():
+        try:
+            from board_student_images import normalize_board_image_rect
+        except ImportError:
+            from lms.board_student_images import normalize_board_image_rect
+        rect = normalize_board_image_rect(image)
+        if rect is not None:
+            return {
+                "strokes": strokes,
+                "texts": texts,
+                "board_image": {"url": str(image.get("url") or ""), **rect},
+            }
     return {"strokes": strokes, "texts": texts}
 
 
@@ -699,6 +861,12 @@ def submitted_copy_covers(rows: Any, board_key: str, owner: str) -> bool:
         submitted = _copy_field(row, "submitted_at", 2)
         if not str(submitted or "").strip():
             continue
+        unlocked = _copy_field(row, "student_edit_unlocked", 3)
+        try:
+            if int(unlocked or 0):
+                continue
+        except (TypeError, ValueError):
+            pass
         key = str(_copy_field(row, "board_key", 0) or "")
         if key == wanted or (owner_s and key == f"solo:{owner_s}"):
             return True
@@ -760,7 +928,7 @@ def refuse_submitted_student_ink(
     try:
         cursor = exec_(
             """
-            SELECT board_key, member_ids_json, submitted_at
+            SELECT board_key, member_ids_json, submitted_at, student_edit_unlocked
             FROM board_answer_copies
             WHERE run_key = ?
             """,
@@ -1499,19 +1667,29 @@ def submit_live_board(
                 raise QuestionBoardError(SIZE_LINE, 413)
             strokes = copy.get("strokes") or []
             labels = copy.get("texts") or []
-            if not strokes and not labels and not typed.strip():
+            board_image = copy.get("board_image")
+            has_image = isinstance(board_image, dict) and str(
+                board_image.get("url") or ""
+            ).strip()
+            if not strokes and not labels and not typed.strip() and not has_image:
                 raise QuestionBoardError(EMPTY_LINE, 400)
-            if mode == "board" and not strokes and not labels:
+            if mode == "board" and not strokes and not labels and not has_image:
                 raise QuestionBoardError(EMPTY_LINE, 400)
             prior = school.conn.execute(
                 """
-                SELECT submitted_at, board_seq FROM board_answer_copies
+                SELECT submitted_at, board_seq, student_edit_unlocked
+                FROM board_answer_copies
                 WHERE class_id = ? AND run_key = ? AND board_key = ?
                 """,
                 (int(_session["class_id"]), run_key, board_key),
             ).fetchone()
             if prior is not None and str(prior["submitted_at"] or "").strip():
-                raise QuestionBoardError(LOCKED_LINE, 409)
+                try:
+                    unlocked = int(prior["student_edit_unlocked"] or 0)
+                except (TypeError, ValueError, KeyError):
+                    unlocked = 0
+                if not unlocked:
+                    raise QuestionBoardError(LOCKED_LINE, 409)
             blob = copy_json(copy)
             landed = _upsert_copy(
                 school,
@@ -1526,6 +1704,15 @@ def submit_live_board(
                 member_ids=members,
                 now=now,
             )
+            if landed:
+                school.conn.execute(
+                    """
+                    UPDATE board_answer_copies
+                    SET student_edit_unlocked = 0
+                    WHERE class_id = ? AND run_key = ? AND board_key = ?
+                    """,
+                    (int(_session["class_id"]), run_key, board_key),
+                )
             pointer = answer_pointer(
                 answer_with=mode,
                 text=typed,
@@ -1544,7 +1731,10 @@ def submit_live_board(
                     member_ids=_live_award_ids(school, item, members),
                     now=now,
                 )
-                if not group:
+                first_submit = prior is None or not str(
+                    (prior["submitted_at"] if prior else "") or ""
+                ).strip()
+                if not group and first_submit:
                     credit = getattr(school, "_credit_participation_on_submit", None)
                     if callable(credit):
                         credit(
@@ -1568,6 +1758,14 @@ def submit_live_board(
 
         credit_group_whiteboard(school, int(session_id), item, awarded)
     updated = bool(prior and str(prior["submitted_at"] or "").strip())
+    if landed:
+        _retain_submitted_board_images(
+            school,
+            int(_session["class_id"]),
+            run_key,
+            board_key,
+            [{"type": "board_image_set"}],
+        )
     return {
         "ok": True,
         "updated": updated and landed,
@@ -1940,6 +2138,75 @@ def _since_view(
     return body
 
 
+def reopen_student_question_board(
+    school: Any,
+    session_id: int,
+    prompt_id: int,
+    student_id: int,
+) -> dict[str, Any]:
+    """Unlock a submitted board while the question is still open.
+
+    Any teammate may reopen a team board. Reopening clears teacher
+  feedback and sets ``student_edit_unlocked`` so ink is accepted again.
+  """
+    session, base = _session_base(school, int(session_id))
+    _prompt, item = _question_item(school, int(session_id), int(prompt_id))
+    _require_open_item(item)
+    board_key, group = _resolve_board_key(
+        school, int(session_id), int(student_id), item
+    )
+    run_key = question_run_key(base, int(prompt_id))
+    now = _now_stamp(school)
+    with school._lock:
+        started = _begin_immediate(school)
+        try:
+            fresh = school.conn.execute(
+                "SELECT status FROM live_session_items WHERE id = ?",
+                (int(item["id"]),),
+            ).fetchone()
+            if fresh is None or str(fresh["status"] or "") != "active":
+                raise QuestionBoardError(CLOSED_LINE, 409)
+            row = school.conn.execute(
+                """
+                SELECT submitted_at, member_ids_json
+                FROM board_answer_copies
+                WHERE class_id = ? AND run_key = ? AND board_key = ?
+                """,
+                (int(session["class_id"]), run_key, board_key),
+            ).fetchone()
+            if row is None or not str(row["submitted_at"] or "").strip():
+                raise QuestionBoardError("Nothing submitted yet.", 400)
+            if group:
+                try:
+                    members = json.loads(row["member_ids_json"] or "[]")
+                except (TypeError, ValueError):
+                    members = []
+                allowed = {int(student_id)}
+                for member in members if isinstance(members, list) else []:
+                    try:
+                        allowed.add(int(member))
+                    except (TypeError, ValueError):
+                        continue
+                if int(student_id) not in allowed:
+                    raise QuestionBoardError(LOCKED_LINE, 403)
+            elif board_key != f"solo:{int(student_id)}":
+                raise QuestionBoardError(LOCKED_LINE, 403)
+            school.conn.execute(
+                """
+                UPDATE board_answer_copies
+                SET student_edit_unlocked = 1,
+                    feedback_text = '',
+                    updated_at = ?
+                WHERE class_id = ? AND run_key = ? AND board_key = ?
+                """,
+                (now, int(session["class_id"]), run_key, board_key),
+            )
+            _finish_write(school, started)
+        finally:
+            _abort_write(school, started)
+    return {"ok": True, "editing_locked": False, "feedback": ""}
+
+
 def read_student_question_board(
     school: Any,
     session_id: int,
@@ -1983,6 +2250,10 @@ def read_student_question_board(
         ).fetchone()
     saved = dict(copy) if copy is not None else {}
     submitted_at = str(saved.get("submitted_at") or "").strip()
+    try:
+        edit_unlocked = int(saved.get("student_edit_unlocked") or 0)
+    except (TypeError, ValueError):
+        edit_unlocked = 0
     if closed and submitted_at:
         view = _loads(saved.get("strokes_json"))
         if "strokes" not in view:
@@ -2007,7 +2278,7 @@ def read_student_question_board(
         "snapshot": True,
         "canvas_view": view,
         "read_only": closed or str(session.get("status") or "") != "active",
-        "editing_locked": bool(submitted_at),
+        "editing_locked": bool(submitted_at) and not edit_unlocked,
         "group": group,
         "viewer_id": int(student_id),
         "answer_with": answer_with_of(payload),
@@ -2076,26 +2347,40 @@ def append_question_board_ops(
         if not str(board_key).startswith(("solo:", "team:")):
             raise QuestionBoardError("Board not found", 404)
     else:
-        board_key, _group = _resolve_board_key(
-            school, int(session_id), int(student_id), item
-        )
+        # Team lookup reads school.conn. Hold the school lock for that
+        # read only. append_live_board_ops may then take the board-image
+        # lock, and that lock must not be taken while this one is held.
+        with school._lock:
+            board_key, _group = _resolve_board_key(
+                school, int(session_id), int(student_id), item
+            )
     run_key = question_run_key(base, int(prompt_id))
-    cleaned = []
+    scrubbed: list[dict[str, Any]] = []
     for op in ops:
         if not isinstance(op, dict):
             continue
         item_op = scrub_op(op)
         item_op.pop("layer", None)
-        cleaned.append(item_op)
-    who = "teacher" if owner == "teacher" else str(int(student_id))
-    saved = school.append_live_board_ops(
-        int(session_id),
-        board_key,
-        owner=who,
-        ops=cleaned,
-        client_batch_id=client_batch_id,
-        claimed_run_key=run_key,
+        scrubbed.append(item_op)
+    try:
+        from board_student_images import BoardImageMissing, sanitize_board_image_ops
+    except ImportError:
+        from lms.board_student_images import BoardImageMissing, sanitize_board_image_ops
+    cleaned = sanitize_board_image_ops(
+        scrubbed, int(_session["class_id"]), str(run_key), str(board_key)
     )
+    who = "teacher" if owner == "teacher" else str(int(student_id))
+    try:
+        saved = school.append_live_board_ops(
+            int(session_id),
+            board_key,
+            owner=who,
+            ops=cleaned,
+            client_batch_id=client_batch_id,
+            claimed_run_key=run_key,
+        )
+    except BoardImageMissing as exc:
+        raise QuestionBoardError(str(exc), 404) from exc
     if owner != "teacher" and _ops_award_participation(cleaned):
         from board_poll_score import note_contribution
 
@@ -2166,7 +2451,13 @@ def body_is_presence(body: Any) -> bool:
     if str(body.get("equation_id") or "").strip():
         return True
     kind = str(body.get("op") or body.get("type") or "")
-    if kind in {"stroke_remove", "board_wipe", "board_unwipe"}:
+    if kind in {
+        "stroke_remove",
+        "board_wipe",
+        "board_unwipe",
+        "board_image_set",
+        "board_image_remove",
+    }:
         return True
     return isinstance(body.get("points"), list)
 
@@ -2271,6 +2562,16 @@ def apply_question_presence(
         school, int(session_id), int(student_id), item
     )
     run_key = _require_claimed_run(body.get("run_key"), question_run_key(base, int(prompt_id)))
+    op_kind = str(body.get("op") or body.get("type") or "").strip()
+    if op_kind in {"board_image_set", "board_image_remove"}:
+        return append_question_board_ops(
+            school,
+            int(session_id),
+            int(prompt_id),
+            int(student_id),
+            [body],
+            client_batch_id=str(body.get("client_batch_id") or "").strip() or None,
+        )
     boards = getattr(school, "boards", None)
     if boards is None:
         raise QuestionBoardError(DOWN_LINE, 503)
@@ -2511,16 +2812,69 @@ def _purge_prefix_sql(exec_: Any, base: str) -> None:
     exec_("DELETE FROM board_sessions WHERE run_key LIKE ?", (pattern,))
 
 
-def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
-    """Delete one question's ink on both stores. Copies are separate.
+def lock_question_board_edits_for_prompt(
+    school: Any, session_id: int, prompt_id: int
+) -> None:
+    """Clear reopen flags for one question while the item is closing.
 
-    A store failure raises so the caller can refuse the removal instead
-    of reusing the prompt id over leftover ink.
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+        prompt_id: ``live_session_prompts.id``.
+    """
+    try:
+        session, base = _session_base(school, int(session_id))
+    except QuestionBoardError:
+        return
+    run_key = question_run_key(base, int(prompt_id))
+    with school._lock:
+        school.conn.execute(
+            """
+            UPDATE board_answer_copies
+            SET student_edit_unlocked = 0
+            WHERE class_id = ? AND run_key = ?
+            """,
+            (int(session["class_id"]), str(run_key)),
+        )
+
+
+def lock_question_board_edits_for_session(school: Any, session_id: int) -> None:
+    """Clear every reopen flag for boards on this live session.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+    """
+    try:
+        session, base = _session_base(school, int(session_id))
+    except QuestionBoardError:
+        return
+    clause = run_key_match_sql("run_key")
+    with school._lock:
+        school.conn.execute(
+            f"""
+            UPDATE board_answer_copies
+            SET student_edit_unlocked = 0
+            WHERE class_id = ? AND {clause}
+            """,
+            [int(session["class_id"]), *purge_like_params(base)],
+        )
+
+
+def delete_question_ink_rows(school: Any, base: str, prompt_id: int) -> str:
+    """Delete one question's ink rows and return its run key.
+
+    Does not delete image files. Safe while the caller already holds
+    ``school._lock``: the board write joins that transaction, and the
+    file purge stays outside it.
 
     Args:
         school: Open school database.
         base: Session run key.
         prompt_id: ``live_session_prompts.id``.
+
+    Returns:
+        The question run key.
 
     Raises:
         QuestionBoardError: The board store could not delete the ink.
@@ -2534,14 +2888,53 @@ def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
         exec_("DELETE FROM board_batches WHERE run_key = ?", (run_key,))
         exec_("DELETE FROM board_sessions WHERE run_key = ?", (run_key,))
 
+    with school._lock:
+        try:
+            _board_write(school, work)
+        except QuestionBoardError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise QuestionBoardError(
+                "Couldn't remove that question's board. Try again.", 503
+            ) from exc
+    return run_key
+
+
+def purge_question_ink(school: Any, base: str, prompt_id: int) -> None:
+    """Delete one question's ink on both stores. Copies are separate.
+
+    A store failure raises so the caller can refuse the removal instead
+    of reusing the prompt id over leftover ink. Image files are removed
+    only after ``school._lock`` is released.
+
+    Args:
+        school: Open school database.
+        base: Session run key.
+        prompt_id: ``live_session_prompts.id``.
+
+    Raises:
+        QuestionBoardError: The board store could not delete the ink.
+    """
+    run_key = delete_question_ink_rows(school, base, int(prompt_id))
+    class_id: int | None = None
+    with school._lock:
+        session = school.conn.execute(
+            """
+            SELECT class_id FROM live_session_prompts AS p
+            JOIN live_class_sessions AS s ON s.id = p.live_session_id
+            WHERE p.id = ?
+            """,
+            (int(prompt_id),),
+        ).fetchone()
+        if session is not None:
+            class_id = int(session["class_id"])
+    if class_id is None:
+        return
     try:
-        _board_write(school, work)
-    except QuestionBoardError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise QuestionBoardError(
-            "Couldn't remove that question's board. Try again.", 503
-        ) from exc
+        from board_student_images import purge_board_images_for_run
+    except ImportError:
+        from lms.board_student_images import purge_board_images_for_run
+    purge_board_images_for_run(school, class_id, run_key)
 
 
 def delete_question_copies(school: Any, class_id: int, run_key: str) -> None:
@@ -2560,6 +2953,11 @@ def delete_question_copies(school: Any, class_id: int, run_key: str) -> None:
             """,
             (int(class_id), str(run_key)),
         )
+    try:
+        from board_student_images import purge_board_images_for_run
+    except ImportError:
+        from lms.board_student_images import purge_board_images_for_run
+    purge_board_images_for_run(school, int(class_id), str(run_key))
 
 
 def purge_run_copies(school: Any, session_id: int, *, keep_submitted: bool) -> None:
@@ -2582,6 +2980,12 @@ def purge_run_copies(school: Any, session_id: int, *, keep_submitted: bool) -> N
         sql += " AND submitted_at IS NULL AND TRIM(COALESCE(feedback_text, '')) = ''"
     with school._lock:
         school.conn.execute(sql, values)
+    if not keep_submitted:
+        try:
+            from board_student_images import purge_board_images_for_run_family
+        except ImportError:
+            from lms.board_student_images import purge_board_images_for_run_family
+        purge_board_images_for_run_family(school, int(session["class_id"]), str(base))
 
 
 def count_run_copies(school: Any, class_id: int, base: str) -> int:
@@ -3026,12 +3430,14 @@ def append_group_catchup_board_ops(
 
     try:
         assert_board_run_key(run_key)
-        return boards.append_ops(
+        return _append_board_ops_keeping_images(
+            school,
+            int(link["class_id"]),
             run_key,
             board_key,
-            owner=str(int(student_id)),
-            ops=cleaned,
-            client_batch_id=client_batch_id,
+            str(int(student_id)),
+            cleaned,
+            client_batch_id,
         )
     except QuestionBoardError:
         raise
@@ -3386,12 +3792,14 @@ def append_catchup_board_ops(
 
     try:
         assert_board_run_key(run_key)
-        return boards.append_ops(
+        return _append_board_ops_keeping_images(
+            school,
+            int(link["class_id"]),
             run_key,
             board_key,
-            owner=str(int(student_id)),
-            ops=cleaned,
-            client_batch_id=client_batch_id,
+            str(int(student_id)),
+            cleaned,
+            client_batch_id,
         )
     except QuestionBoardError:
         raise

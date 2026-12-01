@@ -1330,7 +1330,7 @@ function makeEl(tag) {
     releasePointerCapture() {},
     getContext() {
       return {
-        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+        setTransform() {}, clearRect() {}, fillRect() {}, drawImage() {}, beginPath() {}, moveTo() {},
         lineTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
       };
     },
@@ -1574,7 +1574,7 @@ function makeEl(tag) {
     releasePointerCapture() {},
     getContext() {
       return {
-        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+        setTransform() {}, clearRect() {}, fillRect() {}, drawImage() {}, beginPath() {}, moveTo() {},
         lineTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
       };
     },
@@ -1851,7 +1851,7 @@ function makeEl() {
     setPointerCapture() {},
     getContext() {
       return {
-        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+        setTransform() {}, clearRect() {}, fillRect() {}, drawImage() {}, beginPath() {}, moveTo() {},
         lineTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
       };
     },
@@ -1988,7 +1988,7 @@ function makeEl(tag) {
     setPointerCapture() {},
     getContext() {
       return {
-        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+        setTransform() {}, clearRect() {}, fillRect() {}, drawImage() {}, beginPath() {}, moveTo() {},
         lineTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
       };
     },
@@ -2186,7 +2186,7 @@ function makeEl() {
     setPointerCapture() {},
     getContext() {
       return {
-        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+        setTransform() {}, clearRect() {}, fillRect() {}, drawImage() {}, beginPath() {}, moveTo() {},
         lineTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
       };
     },

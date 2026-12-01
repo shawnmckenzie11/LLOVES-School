@@ -16,7 +16,11 @@ import {
   normalizeBoardPoint,
   WHITEBOARD_TOOL_SVG,
 } from "./live_whiteboard.js";
-import { applyCanvasBoardBackground } from "./board_background.js";
+import {
+  applyCanvasBoardBackground,
+  normalizedFittedBoardImage,
+  safeStudentBoardImageUrl,
+} from "./board_background.js";
 import { mountTeacherGrid } from "./formative_live_board.js";
 import { STUDENT_BOARD_FEEDBACK_LEAD } from "./live_question_card.js";
 import { studentShownMembers } from "./whiteboard_formative.js";
@@ -89,7 +93,7 @@ function batchId() {
  * Show a line under the board.
  * @param {HTMLElement} slot
  * @param {string} line
- * @param {"error" | "status"} [tone]
+ * @param {"error" | "status" | "notice"} [tone]
  */
 function showLine(slot, line, tone) {
   let note = slot.querySelector(".qboard-note");
@@ -101,6 +105,7 @@ function showLine(slot, line, tone) {
   note.textContent = line;
   note.hidden = !line;
   note.classList.toggle("error", tone === "error");
+  note.classList.toggle("notice", tone === "notice");
 }
 
 /**
@@ -137,6 +142,7 @@ function toolBar() {
     `<button type="button" data-tool="line" aria-pressed="false" aria-label="Line" title="Line">${WHITEBOARD_TOOL_SVG.line}</button>`,
     `<button type="button" data-tool="text" aria-pressed="false" aria-label="Text" title="Text">${WHITEBOARD_TOOL_SVG.text}</button>`,
     `<button type="button" data-tool="equation" class="wb-tool-eq" aria-pressed="false" aria-label="Equation" title="Equation">${WHITEBOARD_TOOL_SVG.equation}</button>`,
+    `<button type="button" data-tool="picture" class="wb-tool-picture" aria-pressed="false" aria-label="Insert image" title="Insert image">${WHITEBOARD_TOOL_SVG.picture}</button>`,
     `</div>`,
     `<div class="live-canvas-toolbar live-canvas-toolbar-corner" role="toolbar" aria-label="Board actions">`,
     `<button type="button" data-tool="undo" aria-label="Undo" title="Undo" disabled>${WHITEBOARD_TOOL_SVG.undo}</button>`,
@@ -144,6 +150,71 @@ function toolBar() {
     `</div>`,
   ].join("");
   return tools;
+}
+
+/**
+ * On phone width, park Insert image in the corner "more" slot so Pen–Equation
+ * stay in the vertical column (MCK-573 / MCK-532).
+ *
+ * @param {HTMLElement} tools Toolbar cluster root.
+ */
+function wirePhonePictureOverflow(tools) {
+  const vertical = tools.querySelector(".live-canvas-toolbar-vertical");
+  const corner = tools.querySelector(".live-canvas-toolbar-corner");
+  const picture = tools.querySelector('[data-tool="picture"]');
+  if (!(vertical instanceof HTMLElement) || !(corner instanceof HTMLElement) || !(picture instanceof HTMLButtonElement)) {
+    return;
+  }
+  let more = corner.querySelector('[data-tool="more"]');
+  if (!(more instanceof HTMLButtonElement)) {
+    more = document.createElement("button");
+    more.type = "button";
+    more.dataset.tool = "more";
+    more.className = "qboard-tool-more";
+    more.setAttribute("aria-label", "More tools");
+    more.title = "More tools";
+    more.textContent = "⋯";
+    const menu = document.createElement("div");
+    menu.className = "qboard-tool-more-menu";
+    menu.hidden = true;
+    menu.setAttribute("role", "menu");
+    more.append(menu);
+    corner.insertBefore(more, corner.firstChild);
+  }
+  const menu = more.querySelector(".qboard-tool-more-menu");
+  const narrow = window.matchMedia("(max-width: 719.98px)");
+  /**
+   * Move picture between the vertical column and the overflow menu.
+   */
+  const sync = () => {
+    if (!narrow.matches) {
+      vertical.append(picture);
+      picture.hidden = false;
+      more.hidden = true;
+      if (menu instanceof HTMLElement) menu.hidden = true;
+      return;
+    }
+    if (picture.parentElement !== menu) {
+      menu?.append(picture);
+    }
+    more.hidden = false;
+  };
+  sync();
+  narrow.addEventListener("change", sync);
+  more.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (menu instanceof HTMLElement) menu.hidden = !menu.hidden;
+  });
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (!(menu instanceof HTMLElement) || menu.hidden) return;
+      const target = event.target;
+      if (target instanceof Node && more.contains(target)) return;
+      menu.hidden = true;
+    },
+    true
+  );
 }
 
 /**
@@ -222,7 +293,7 @@ function escapeBoardFeedback(value) {
  *   tools?: ParentNode | null,
  * }} parts
  */
-export function lockSubmittedQuestionBoard(parts) {
+export function lockSubmittedQuestionBoard(parts, options = {}) {
   const board = parts?.board;
   if (board && typeof board.closeTextEntry === "function") board.closeTextEntry();
   if (board && typeof board.lockEditing === "function") board.lockEditing();
@@ -230,9 +301,14 @@ export function lockSubmittedQuestionBoard(parts) {
   const root = parts?.root;
   if (root instanceof HTMLElement) root.classList.add("is-locked");
   const submit = parts?.submit;
+  const change = parts?.change;
   if (submit) {
     submit.hidden = true;
     submit.disabled = true;
+  }
+  if (change instanceof HTMLButtonElement) {
+    change.hidden = !options.allowChange;
+    change.disabled = !options.allowChange;
   }
   const typed = parts?.typed;
   if (typed) typed.readOnly = true;
@@ -300,6 +376,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   canvas.setAttribute("aria-label", "Whiteboard");
   applyCanvasBoardBackground(canvas, slot.getAttribute("data-qboard-image") || "");
   const tools = toolBar();
+  wirePhonePictureOverflow(tools);
   stage.append(tools, canvas);
   const workspace = document.createElement("div");
   workspace.className = "live-canvas-workspace";
@@ -309,9 +386,18 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   submit.className = "prompt-submit";
   submit.textContent = options.team ? "Submit our board" : "Submit";
   submit.disabled = Boolean(options.team);
+  const change = document.createElement("button");
+  change.type = "button";
+  change.className = "secondary qboard-change";
+  change.textContent = "Change answer";
+  change.hidden = true;
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.accept = "image/*";
+  fileInput.hidden = true;
   const submitRow = document.createElement("div");
   submitRow.className = "qboard-tools";
-  submitRow.appendChild(submit);
+  submitRow.append(submit, change, fileInput);
   root.append(text, feedbackSlot, workspace, submitRow);
   /** Current card. Live sync swaps the slot; the poll and notes follow it. */
   const place = { slot };
@@ -363,13 +449,13 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       applyCanvasBoardBackground(canvas, data.image_url);
       place.slot.setAttribute("data-qboard-image", data.image_url);
     }
-    if (data.editing_locked) freezePhone();
+    if (data.editing_locked) freezePhone(Boolean(data.read_only));
     const locked = Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";
     if (locked) {
-      lockSubmittedQuestionBoard({ board, submit, typed: text, tools, root });
+      lockSubmittedQuestionBoard({ board, submit, change, typed: text, tools, root });
       poll.stop();
     }
-    if (root._editingLocked) {
+    if (root._editingLocked && !root._awaitingChange) {
       submit.hidden = true;
       submit.disabled = true;
     }
@@ -377,10 +463,33 @@ async function ensurePhoneBoard(slot, key, urls, options) {
 
   /**
    * Hide Submit and stop every edit control on this phone.
+   * @param {boolean} [readOnly]
    */
-  function freezePhone() {
+  function freezePhone(readOnly) {
     root._editingLocked = true;
-    lockSubmittedQuestionBoard({ board, submit, typed: text, tools, root });
+    root._awaitingChange = !readOnly;
+    lockSubmittedQuestionBoard(
+      { board, submit, change, typed: text, tools, root },
+      { allowChange: !readOnly }
+    );
+  }
+
+  /**
+   * Restore editing after the server unlocks a submitted board.
+   */
+  function thawPhone() {
+    root._editingLocked = false;
+    root._awaitingChange = false;
+    root.classList.remove("is-locked");
+    if (typeof board.unlockEditing === "function") board.unlockEditing();
+    if (typeof board.setEnabled === "function") board.setEnabled(true);
+    submit.hidden = false;
+    submit.disabled = Boolean(options.team);
+    change.hidden = true;
+    tools.querySelectorAll("button").forEach((btn) => {
+      if (btn instanceof HTMLButtonElement) btn.disabled = false;
+    });
+    typed.readOnly = false;
   }
 
   const queue = createPresenceQueue({
@@ -446,11 +555,37 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     if (!root._editingLocked) submit.disabled = false;
   }
 
+  const pictureBtn = tools.querySelector('[data-tool="picture"]');
+
+  /**
+   * Resize a picked file to JPEG near 1600px on the long side.
+   * @param {File} file
+   * @returns {Promise<{blob: Blob, width: number, height: number}>}
+   */
+  async function encodeBoardUpload(file) {
+    const bitmap = await createImageBitmap(file);
+    const longSide = 1600;
+    const scale = Math.min(1, longSide / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const scratch = document.createElement("canvas");
+    scratch.width = w;
+    scratch.height = h;
+    const sctx = scratch.getContext("2d");
+    if (!sctx) throw new Error("canvas");
+    sctx.drawImage(bitmap, 0, 0, w, h);
+    const blob = await new Promise((resolve, reject) => {
+      scratch.toBlob((b) => (b ? resolve(b) : reject(new Error("encode"))), "image/jpeg", 0.88);
+    });
+    return { blob, width: w, height: h };
+  }
+
   const board = bindWhiteboard(canvas, {
     penBtn: tools.querySelector('[data-tool="pen"]'),
     lineBtn: tools.querySelector('[data-tool="line"]'),
     textBtn: tools.querySelector('[data-tool="text"]'),
     equationBtn: tools.querySelector('[data-tool="equation"]'),
+    pictureBtn,
     clearBtn: tools.querySelector('[data-tool="clear"]'),
     undoBtn: tools.querySelector('[data-tool="undo"]'),
     color: "#12202e",
@@ -514,8 +649,90 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       if (root._editingLocked || !stroke?.id) return;
       postPoints(stroke.points || [], true, stroke.id);
     },
+    onBoardImage: (payload) => {
+      if (root._editingLocked) return;
+      queue.push({
+        type: payload?.remove ? "board_image_remove" : "board_image_set",
+        ...(payload?.remove ? {} : payload),
+      });
+      submit.disabled = false;
+    },
   });
   board.setCollab(true);
+
+  pictureBtn?.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", async () => {
+    if (root._editingLocked) return;
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (!(file instanceof File)) return;
+    const ink = board.getInk?.() || {};
+    if (ink.boardImage) {
+      const ok = window.confirm("Replace the picture on this board?");
+      if (!ok) return;
+    }
+    try {
+      const encoded = await encodeBoardUpload(file);
+      const body = new FormData();
+      body.append("image", encoded.blob, "board.jpg");
+      const upload = await fetch(
+        `${urls.read}/image`,
+        studentInit({ method: "POST", body })
+      );
+      const data = await upload.json().catch(() => ({}));
+      if (!upload.ok || !data.image_url) {
+        const message = String(data.error || "Image upload failed.");
+        const calm =
+          message === "Your team just added a few pictures. Try again in a minute." ||
+          message === "You just added a few pictures. Try again in a minute.";
+        showLine(root, message, calm ? "notice" : "error");
+        return;
+      }
+      const boardW = Number(canvas.dataset.logicalWidth) || 720;
+      const boardH = Number(canvas.dataset.logicalHeight) || 360;
+      const normRect = normalizedFittedBoardImage(
+        boardW,
+        boardH,
+        encoded.width,
+        encoded.height
+      );
+      if (!normRect) return;
+      const norm = {
+        url: safeStudentBoardImageUrl(data.image_url),
+        x: normRect.x,
+        y: normRect.y,
+        w: normRect.w,
+        h: normRect.h,
+      };
+      board.setBoardImage?.(norm, true);
+      board.rememberBoardImageUndo?.(norm);
+      queue.push({ type: "board_image_set", id: "board-image", ...norm });
+      submit.disabled = false;
+    } catch {
+      showLine(root, "Image upload failed.", "error");
+    }
+  });
+
+  change.addEventListener("click", async () => {
+    const reopenUrl = `${urls.read}/reopen`;
+    const response = await fetch(
+      reopenUrl,
+      studentInit({
+        method: "POST",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      })
+    );
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      showLine(root, String(payload.error || DOWN_LINE), "error");
+      return;
+    }
+    paintBoardFeedback(place.slot, "");
+    thawPhone();
+    since = 0;
+    poll.kick(true);
+  });
 
   const poll = createBoardDeltaPoll({
     isShown: () => place.slot.isConnected && !place.slot.hidden,
@@ -560,7 +777,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
       showLine(root, String(payload.error || DOWN_LINE), "error");
       return;
     }
-    if (options.lockOnSubmit || payload.editing_locked) freezePhone();
+    if (options.lockOnSubmit || payload.editing_locked) freezePhone(false);
     const fallback = options.submittedLine || "Submitted ✓";
     showLine(root, String(payload.status_line || fallback), "status");
     since = 0;

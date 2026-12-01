@@ -103,6 +103,7 @@ from app import (
     resolve_student_live_context,
     reward_appearances,
     reward_title,
+    send_file,
     send_from_directory,
     session,
     set_dashboard_focus_catchup,
@@ -5804,7 +5805,7 @@ def register_live(app, school, shared):
             return board_write_closed(exc)
         except BoardOpRejected as exc:
             return jsonify({"ok": False, "error": str(exc)}), 403
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, FileNotFoundError) as exc:
             return _json_error(exc)
         return jsonify(reply)
 
@@ -6245,6 +6246,122 @@ def register_live(app, school, shared):
             return _question_board_error(exc)
         return jsonify(reply)
 
+    @bp.route(
+        "/api/classes/<int:class_id>/board-images/<path:relpath>",
+        methods=["GET"],
+    )
+    def serve_student_board_image(class_id: int, relpath: str):
+        """Serve one confined student board upload."""
+        try:
+            from board_student_images import (
+                BOARD_IMAGES_DIR,
+                board_image_file,
+                can_read_board_image,
+                parse_board_image_api_path,
+            )
+        except ImportError:
+            from lms.board_student_images import (
+                BOARD_IMAGES_DIR,
+                board_image_file,
+                can_read_board_image,
+                parse_board_image_api_path,
+            )
+        path = f"/api/classes/{int(class_id)}/{BOARD_IMAGES_DIR}/{relpath}"
+        parsed = parse_board_image_api_path(path)
+        if parsed is None:
+            abort(404)
+        cid, run_segment, board_segment, filename = parsed
+        if int(cid) != int(class_id):
+            abort(404)
+        user = current_user()
+        student_id = None
+        teacher_user_id = None
+        if user is not None:
+            role = str(user.get("role") or "")
+            if role in {"teacher", "staff"}:
+                teacher_user_id = int(user["id"])
+            elif role == "student":
+                try:
+                    student_id = int(user.get("student_id") or 0) or None
+                except (TypeError, ValueError):
+                    student_id = None
+        ctx = _student_live_context()
+        if ctx is not None:
+            try:
+                student_id = int(ctx["student_id"])
+            except (TypeError, ValueError, KeyError):
+                pass
+        try:
+            from board_student_images import can_read_board_image_path
+        except ImportError:
+            from lms.board_student_images import can_read_board_image_path
+        if not can_read_board_image_path(
+            school,
+            int(class_id),
+            student_id,
+            run_segment,
+            board_segment,
+            teacher_user_id=teacher_user_id,
+        ):
+            abort(403)
+        target = board_image_file(
+            school, int(class_id), run_segment, board_segment, filename
+        )
+        if target is None or not target.is_file():
+            abort(404)
+        resp = send_file(
+            target,
+            mimetype="image/jpeg",
+            max_age=0,
+            conditional=True,
+        )
+        resp.headers["Cache-Control"] = "private"
+        return resp
+
+    @bp.route("/api/student/question-board/<int:prompt_id>/image", methods=["POST"])
+    @student_required
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_student_question_board_image(prompt_id: int):
+        """Upload one student board image for this question."""
+        from question_board import QuestionBoardError
+
+        ctx, denied = _joined_student_board()
+        if denied is not None:
+            return denied
+        file = request.files.get("image") or request.files.get("file")
+        try:
+            reply = school.store_student_question_board_image(
+                int(ctx["live_session_id"]),
+                int(prompt_id),
+                int(ctx["student_id"]),
+                file,
+            )
+        except ValueError as exc:
+            return _json_error(exc)
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        return jsonify(reply)
+
+    @bp.route("/api/student/question-board/<int:prompt_id>/reopen", methods=["POST"])
+    @student_required
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_student_question_board_reopen(prompt_id: int):
+        """Unlock editing on a submitted board while the question is open."""
+        from question_board import QuestionBoardError
+
+        ctx, denied = _joined_student_board()
+        if denied is not None:
+            return denied
+        try:
+            reply = school.reopen_student_question_board(
+                int(ctx["live_session_id"]),
+                int(prompt_id),
+                int(ctx["student_id"]),
+            )
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        return jsonify(reply)
+
     @bp.route("/api/student/question-board/<int:prompt_id>/submit", methods=["POST"])
     @student_required
     @feature_required_any("whiteboard", "whiteboard_submit")
@@ -6390,6 +6507,30 @@ def register_live(app, school, shared):
                     ops,
                     client_batch_id=str(body.get("client_batch_id") or "").strip() or None,
                 )
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        return jsonify(reply)
+
+    @bp.route(
+        "/api/catchup/<token>/questions/<int:item_id>/board/image",
+        methods=["POST"],
+    )
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_catchup_question_board_image(token: str, item_id: int):
+        """Upload one student image onto this catch-up question board."""
+        from question_board import QuestionBoardError
+
+        found, denied = _catchup_board_student(token)
+        if denied is not None:
+            return denied
+        _link, student_id = found
+        file = request.files.get("image") or request.files.get("file")
+        try:
+            reply = school.store_student_catchup_board_image(
+                token, int(student_id), int(item_id), file
+            )
+        except ValueError as exc:
+            return _json_error(exc)
         except QuestionBoardError as exc:
             return _question_board_error(exc)
         return jsonify(reply)
@@ -6663,7 +6804,7 @@ def register_live(app, school, shared):
                 return board_write_closed(exc)
             except BoardOpRejected as exc:
                 return jsonify({"ok": False, "error": str(exc)}), 403
-            except (KeyError, ValueError) as exc:
+            except (KeyError, ValueError, FileNotFoundError) as exc:
                 return _json_error(exc)
             return jsonify(reply)
         student_id, rejected = _student_for_board(session_id)
@@ -6701,7 +6842,7 @@ def register_live(app, school, shared):
             return board_write_closed(exc)
         except BoardOpRejected as exc:
             return jsonify({"ok": False, "error": str(exc)}), 403
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, FileNotFoundError) as exc:
             return _json_error(exc)
         return jsonify(reply)
 
