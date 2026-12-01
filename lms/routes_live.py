@@ -5689,7 +5689,7 @@ def register_live(app, school, shared):
             return board_write_closed(exc)
         except BoardOpRejected as exc:
             return jsonify({"ok": False, "error": str(exc)}), 403
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, FileNotFoundError) as exc:
             return _json_error(exc)
         return jsonify(reply)
 
@@ -6688,7 +6688,7 @@ def register_live(app, school, shared):
                 return board_write_closed(exc)
             except BoardOpRejected as exc:
                 return jsonify({"ok": False, "error": str(exc)}), 403
-            except (KeyError, ValueError) as exc:
+            except (KeyError, ValueError, FileNotFoundError) as exc:
                 return _json_error(exc)
             return jsonify(reply)
         student_id, rejected = _student_for_board(session_id)
@@ -6726,7 +6726,7 @@ def register_live(app, school, shared):
             return board_write_closed(exc)
         except BoardOpRejected as exc:
             return jsonify({"ok": False, "error": str(exc)}), 403
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, FileNotFoundError) as exc:
             return _json_error(exc)
         return jsonify(reply)
 

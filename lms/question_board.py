@@ -188,6 +188,58 @@ def catchup_run_key(link_run_key: str, item_id: int) -> str:
 
 
 
+def _append_board_ops_keeping_images(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    board_key: str,
+    owner: str,
+    ops: list[dict[str, Any]],
+    client_batch_id: str | None,
+) -> dict[str, Any]:
+    """Append ops, refuse a missing image, and prune with the grace window.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Board run key.
+        board_key: Destination board.
+        owner: Writer stored on each row.
+        ops: Client ops.
+        client_batch_id: Retry token.
+
+    Returns:
+        The board store's append result.
+
+    Raises:
+        QuestionBoardError: The image file is gone (404) or the board store is down.
+    """
+    boards = getattr(school, "boards", None)
+    if boards is None:
+        raise QuestionBoardError(DOWN_LINE, 503)
+    try:
+        from board_student_images import BoardImageMissing, finish_board_image_ops
+    except ImportError:
+        from lms.board_student_images import BoardImageMissing, finish_board_image_ops
+
+    def _append() -> dict[str, Any]:
+        return boards.append_ops(
+            run_key,
+            board_key,
+            owner=str(owner),
+            ops=ops,
+            client_batch_id=client_batch_id,
+            class_id=int(class_id),
+        )
+
+    try:
+        return finish_board_image_ops(
+            school, int(class_id), str(run_key), str(board_key), list(ops), _append
+        )
+    except BoardImageMissing as exc:
+        raise QuestionBoardError(str(exc), 404) from exc
+
+
 def _retain_submitted_board_images(
     school: Any,
     class_id: int,
@@ -2307,30 +2359,24 @@ def append_question_board_ops(
         item_op.pop("layer", None)
         scrubbed.append(item_op)
     try:
-        from board_student_images import sanitize_board_image_ops
+        from board_student_images import BoardImageMissing, sanitize_board_image_ops
     except ImportError:
-        from lms.board_student_images import sanitize_board_image_ops
+        from lms.board_student_images import BoardImageMissing, sanitize_board_image_ops
     cleaned = sanitize_board_image_ops(
         scrubbed, int(_session["class_id"]), str(run_key), str(board_key)
     )
     who = "teacher" if owner == "teacher" else str(int(student_id))
-    saved = school.append_live_board_ops(
-        int(session_id),
-        board_key,
-        owner=who,
-        ops=cleaned,
-        client_batch_id=client_batch_id,
-        claimed_run_key=run_key,
-    )
-    if any(str(op.get("type") or "") == "board_image_remove" for op in cleaned):
-        try:
-            from board_student_images import purge_board_images_for_board
-        except ImportError:
-            from lms.board_student_images import purge_board_images_for_board
-
-        purge_board_images_for_board(
-            school, int(_session["class_id"]), run_key, board_key
+    try:
+        saved = school.append_live_board_ops(
+            int(session_id),
+            board_key,
+            owner=who,
+            ops=cleaned,
+            client_batch_id=client_batch_id,
+            claimed_run_key=run_key,
         )
+    except BoardImageMissing as exc:
+        raise QuestionBoardError(str(exc), 404) from exc
     if owner != "teacher" and _ops_award_participation(cleaned):
         from board_poll_score import note_contribution
 
@@ -3354,18 +3400,15 @@ def append_group_catchup_board_ops(
 
     try:
         assert_board_run_key(run_key)
-        saved = boards.append_ops(
+        return _append_board_ops_keeping_images(
+            school,
+            int(link["class_id"]),
             run_key,
             board_key,
-            owner=str(int(student_id)),
-            ops=cleaned,
-            client_batch_id=client_batch_id,
-            class_id=int(link["class_id"]),
+            str(int(student_id)),
+            cleaned,
+            client_batch_id,
         )
-        _retain_submitted_board_images(
-            school, int(link["class_id"]), run_key, board_key, cleaned
-        )
-        return saved
     except QuestionBoardError:
         raise
     except BoardSessionClosed as exc:
@@ -3719,18 +3762,15 @@ def append_catchup_board_ops(
 
     try:
         assert_board_run_key(run_key)
-        saved = boards.append_ops(
+        return _append_board_ops_keeping_images(
+            school,
+            int(link["class_id"]),
             run_key,
             board_key,
-            owner=str(int(student_id)),
-            ops=cleaned,
-            client_batch_id=client_batch_id,
-            class_id=int(link["class_id"]),
+            str(int(student_id)),
+            cleaned,
+            client_batch_id,
         )
-        _retain_submitted_board_images(
-            school, int(link["class_id"]), run_key, board_key, cleaned
-        )
-        return saved
     except QuestionBoardError:
         raise
     except BoardSessionClosed as exc:

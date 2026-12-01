@@ -7,9 +7,11 @@ import hashlib
 import io
 import json
 import multiprocessing
+import os
 import sqlite3
 import subprocess
 import threading
+import time
 import unittest
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -19,7 +21,8 @@ from PIL import Image
 
 from board_ops import SqliteBoardOps
 from board_snapshot import resolve_snapshot_file, snapshot_id_v2, snapshot_path
-from board_student_images import store_student_board_image
+import board_student_images as board_images
+from board_student_images import MAX_UNREFERENCED_BOARD_IMAGES, store_student_board_image
 from question_board import question_run_key
 from test_question_board_mck31 import QuestionBoardTests, _stroke
 
@@ -68,11 +71,91 @@ def _parallel_board_upload(payload: tuple[str, str, int, str, str, bytes]) -> tu
         saved = store_student_board_image(
             school, int(class_id), run_key, board_key, jpeg
         )
+    except ValueError as exc:
+        return 400, str(exc)
     except Exception as exc:  # noqa: BLE001 - the test records the 500
         return 500, f"{type(exc).__name__}: {exc}"
     finally:
         conn.close()
     return 200, str(saved.get("image_url") or "")
+
+
+def _marked_jpeg(index: int) -> bytes:
+    """One JPEG whose pixels stay distinct after re-encoding.
+
+    Args:
+        index: Sequence number painted into the corner.
+    """
+    img = Image.new("RGB", (64, 64), ((index * 37) % 256, (index * 91) % 256, (index * 17) % 256))
+    img.putpixel((0, 0), (index % 256, 255, 0))
+    img.putpixel((1, 0), (0, index % 256, 255))
+    img.putpixel((2, 0), (255, 0, index % 256))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95)
+    return buf.getvalue()
+
+
+def _parallel_upload_and_attach(
+    payload: tuple[str, str, int, str, str, str, bytes],
+) -> tuple[int, str]:
+    """Upload a JPEG and attach it from a separate process.
+
+    Attach goes through ``finish_board_image_ops``, the same lock that
+    checks the file and prunes with the grace window.
+
+    Args:
+        payload: Database path, data dir, class id, run key, board key,
+            owner, and JPEG bytes.
+
+    Returns:
+        Status and the image URL, or the error text.
+    """
+    images = board_images
+    db_path, data_dir, class_id, run_key, board_key, owner, jpeg = payload
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.isolation_level = None
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+
+    class _BoardSchool:
+        """School stand-in with its own sqlite connection."""
+
+    school = _BoardSchool()
+    school.conn = conn
+    school.data_dir = Path(data_dir)
+    school.db_path = Path(db_path)
+    school._lock = threading.Lock()
+    school.boards = SqliteBoardOps(conn, school._lock)
+    try:
+        saved = images.store_student_board_image(
+            school, int(class_id), run_key, board_key, jpeg
+        )
+        url = str(saved.get("image_url") or "")
+        op = _image_op(url)
+
+        def _append() -> dict[str, Any]:
+            """Store this worker's board_image_set."""
+            return school.boards.append_ops(
+                run_key,
+                board_key,
+                owner=str(owner),
+                ops=[op],
+                class_id=int(class_id),
+            )
+
+        try:
+            images.finish_board_image_ops(
+                school, int(class_id), run_key, board_key, [op], _append
+            )
+        except images.BoardImageMissing as exc:
+            return 404, str(exc)
+        return 200, url
+    except ValueError as exc:
+        return 400, str(exc)
+    except Exception as exc:  # noqa: BLE001 - the test records the 500
+        return 500, f"{type(exc).__name__}: {exc}"
+    finally:
+        conn.close()
 
 
 def _image_op(url: str) -> dict[str, Any]:
@@ -156,7 +239,7 @@ class MainV2SnapshotTests(QuestionBoardTests):
 
 
 class ImageRetentionTests(QuestionBoardTests):
-    """Only the current image and the submitted copy stay on disk."""
+    """Referenced images stay. Recent unattached uploads stay until the grace window."""
 
     def _phone(self, index: int = 0) -> Any:
         sid = self.ids[index]
@@ -181,13 +264,51 @@ class ImageRetentionTests(QuestionBoardTests):
         )
         self.assertEqual(rv.status_code, 200, rv.get_json())
 
+    def _jpeg_cap(self) -> int:
+        """Unreferenced JPEGs one board may keep."""
+        return int(MAX_UNREFERENCED_BOARD_IMAGES)
+
+    def _age_image(self, url: str, seconds: float = 121) -> None:
+        """Move one stored JPEG's mtime earlier than the grace window.
+
+        Args:
+            url: Board image URL returned by an upload.
+            seconds: How far back to set the mtime.
+        """
+        name = url.rstrip("/").split("/")[-1]
+        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
+        matches = list(root.rglob(name))
+        self.assertEqual(len(matches), 1, name)
+        old = time.time() - seconds
+        os.utime(matches[0], (old, old))
+
+    def _board_image_urls(self, run_key: str, board_key: str) -> list[str]:
+        """Stored board_image_set URLs that are still the current image.
+
+        Args:
+            run_key: Question run key.
+            board_key: Board the ops were written to.
+        """
+        rows = self.school.boards.load_keys(run_key, [board_key])
+        latest = ""
+        ordered = sorted(rows or [], key=lambda row: int(row["board_seq"] or 0))
+        for row in ordered:
+            payload = json.loads(str(row["op"] or "{}"))
+            kind = str(payload.get("type") or "")
+            if kind == "board_image_remove":
+                latest = ""
+            elif kind == "board_image_set":
+                latest = str(payload.get("url") or "")
+        return [latest] if latest else []
+
     def test_replaced_upload_deletes_previous_file(self) -> None:
-        """A new board_image_set removes the JPEG it replaced."""
+        """A board_image_set removes the JPEG it replaced after the grace window."""
         prompt_id = self._add("Replace", answer_with="board")
         phone = self._phone(0)
         first = self._upload(phone, prompt_id, (10, 20, 30))
         self._set_image(phone, prompt_id, first)
         second = self._upload(phone, prompt_id, (40, 50, 60))
+        self._age_image(first)
         self._set_image(phone, prompt_id, second)
         root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
         files = list(root.rglob("*.jpg"))
@@ -210,6 +331,7 @@ class ImageRetentionTests(QuestionBoardTests):
         second = self._upload(phone, prompt_id, (70, 80, 90))
         self.assertEqual(phone.get(first).status_code, 200)
         self._set_image(phone, prompt_id, second)
+        self._age_image(first)
         self.school.submit_question_board(self.session_id, prompt_id, sid, "")
         root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
         self.assertEqual(len(list(root.rglob("*.jpg"))), 1)
@@ -217,11 +339,11 @@ class ImageRetentionTests(QuestionBoardTests):
         self.assertEqual(phone.get(second).status_code, 200)
 
     def test_parallel_team_uploads_keep_every_ok_file(self) -> None:
-        """Six simultaneous uploads to one team board keep every 200 file.
+        """Simultaneous uploads to one team board keep every file that saved.
 
         Each upload runs in its own process, the way gunicorn workers share
-        a board folder. Retention then leaves exactly the current image and
-        the submitted copy.
+        a board folder. The cap may refuse the extras. A later attach does
+        not delete the ones that saved until the grace window ends.
         """
         prompt_id = self._add("Parallel team", answer_with="board", group=True)
         phone = self._phone(0)
@@ -252,11 +374,16 @@ class ImageRetentionTests(QuestionBoardTests):
         context = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(max_workers=6, mp_context=context) as pool:
             results = list(pool.map(_parallel_board_upload, payloads))
-        self.assertEqual([status for status, _url in results], [200] * 6, results)
-        urls = [url for _status, url in results]
-        self.assertEqual(len(set(urls)), 6)
+        self.assertTrue(all(status in (200, 400) for status, _url in results), results)
+        urls = [url for status, url in results if status == 200 and url.startswith("/")]
+        self.assertGreaterEqual(len(urls), 1, results)
+        self.assertEqual(len(urls), len(set(urls)))
         for url in urls:
             self.assertEqual(phone.get(url).status_code, 200, url)
+        self.assertLessEqual(
+            len(list((Path(self.school.data_dir) / "board-images" / str(self.class_id)).rglob("*.jpg"))),
+            self._jpeg_cap(),
+        )
         submitted = {
             "strokes": [{"id": "c0", "points": [[0.1, 0.2]]}],
             "texts": [],
@@ -287,17 +414,140 @@ class ImageRetentionTests(QuestionBoardTests):
                 ),
             )
             self.school.conn.commit()
-        self._set_image(phone, prompt_id, urls[1])
+        self._set_image(phone, prompt_id, urls[0] if len(urls) == 1 else urls[1])
+        kept = [probe, *urls]
+        for url in kept:
+            self.assertEqual(phone.get(url).status_code, 200, url)
+
+
+    def test_thirty_uploads_without_an_image_op_stay_within_cap(self) -> None:
+        """Thirty uploads and no image op leave at most the unreferenced cap."""
+        prompt_id = self._add("Cap uploads", answer_with="board")
+        phone = self._phone(0)
+        statuses = []
+        for index in range(30):
+            rv = phone.post(
+                f"/api/student/question-board/{prompt_id}/image",
+                data={"image": (io.BytesIO(_marked_jpeg(index)), "pic.jpg")},
+                content_type="multipart/form-data",
+            )
+            statuses.append(rv.status_code)
         root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
-        names = sorted(path.name for path in root.rglob("*.jpg"))
-        self.assertEqual(
-            names,
-            sorted(url.rstrip("/").split("/")[-1] for url in urls[:2]),
+        files = list(root.rglob("*.jpg"))
+        self.assertLessEqual(len(files), self._jpeg_cap(), statuses)
+        self.assertIn(400, statuses)
+        self.assertTrue(all(code in (200, 400) for code in statuses), statuses)
+
+    def test_end_class_without_quit_leaves_at_most_the_cap(self) -> None:
+        """Close and End Class leave the capped uploads. Quit is not required."""
+        prompt_id = self._add("End bound", answer_with="board")
+        phone = self._phone(0)
+        for index in range(30):
+            phone.post(
+                f"/api/student/question-board/{prompt_id}/image",
+                data={"image": (io.BytesIO(_marked_jpeg(index + 40)), "pic.jpg")},
+                content_type="multipart/form-data",
+            )
+        item = self._item_by_text("End bound")
+        self.school.close_live_session_item(self.session_id, int(item["id"]))
+        self.school.end_live_class_session(self.session_id)
+        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
+        files = list(root.rglob("*.jpg"))
+        self.assertGreaterEqual(len(files), 1)
+        self.assertLessEqual(len(files), self._jpeg_cap())
+
+    def test_set_inside_grace_keeps_the_other_upload(self) -> None:
+        """Setting the second image inside the grace window keeps the first file."""
+        prompt_id = self._add("Grace keep", answer_with="board")
+        phone = self._phone(0)
+        first = self._upload(phone, prompt_id, (255, 0, 0))
+        second = self._upload(phone, prompt_id, (0, 255, 0))
+        self._set_image(phone, prompt_id, second)
+        self.assertEqual(phone.get(first).status_code, 200)
+        self.assertEqual(phone.get(second).status_code, 200)
+
+    def test_teammate_attach_keeps_the_other_upload(self) -> None:
+        """A uploads, B uploads, B attaches, A attaches, and A's file still resolves."""
+        prompt_id = self._add("Teammate attach", answer_with="board", group=True)
+        phone_a = self._phone(0)
+        phone_b = self._phone(1)
+        url_a = self._upload(phone_a, prompt_id, (255, 0, 0))
+        url_b = self._upload(phone_b, prompt_id, (0, 0, 255))
+        self._set_image(phone_b, prompt_id, url_b)
+        self.assertEqual(phone_a.get(url_a).status_code, 200, url_a)
+        self._set_image(phone_a, prompt_id, url_a)
+        self.assertEqual(phone_a.get(url_a).status_code, 200, url_a)
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
+        board_key = url_a.rstrip("/").split("/")[-2].replace("~", ":", 1)
+        current = self._board_image_urls(run_key, board_key)
+        self.assertEqual(current, [url_a])
+        self.assertEqual(phone_a.get(url_a).status_code, 200)
+
+    def test_attach_missing_file_is_not_200(self) -> None:
+        """Attaching a deleted JPEG is a 404 and does not become the current image."""
+        prompt_id = self._add("Missing attach", answer_with="board")
+        phone = self._phone(0)
+        url = self._upload(phone, prompt_id, (255, 255, 0))
+        self._age_image(url, seconds=0)
+        name = url.rstrip("/").split("/")[-1]
+        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
+        matches = list(root.rglob(name))
+        self.assertEqual(len(matches), 1)
+        matches[0].unlink()
+        rv = phone.post(
+            f"/api/student/question-board/{prompt_id}/ops",
+            json={"ops": [_image_op(url)]},
         )
-        self.assertEqual(phone.get(urls[0]).status_code, 200)
-        self.assertEqual(phone.get(urls[1]).status_code, 200)
-        for url in urls[2:]:
-            self.assertEqual(phone.get(url).status_code, 404, url)
+        self.assertIn(rv.status_code, (404, 409), rv.get_json())
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
+        board_key = f"solo:{self.ids[0]}"
+        self.assertEqual(self._board_image_urls(run_key, board_key), [])
+
+    def test_parallel_upload_and_attach_final_image_resolves(self) -> None:
+        """Six parallel upload-and-attach runs leave a current image that loads."""
+        prompt_id = self._add("Parallel attach", answer_with="board", group=True)
+        phone = self._phone(0)
+        probe = self._upload(phone, prompt_id, (9, 9, 9))
+        board_seg = probe.rstrip("/").split("/")[-2]
+        board_key = board_seg.replace("~", ":", 1)
+        base, _gen = self.school._live_board_base_run_key(self.session_id)
+        run_key = question_run_key(base, prompt_id)
+        colors = (
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 0),
+            (0, 255, 255),
+            (255, 0, 255),
+        )
+        payloads = [
+            (
+                str(self.school.db_path),
+                str(self.school.data_dir),
+                int(self.class_id),
+                run_key,
+                board_key,
+                str(self.ids[0]),
+                _jpeg(color),
+            )
+            for color in colors
+        ]
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=6, mp_context=context) as pool:
+            results = list(pool.map(_parallel_upload_and_attach, payloads))
+        self.assertTrue(all(status != 500 for status, _url in results), results)
+        ok_urls = [url for status, url in results if status == 200 and str(url).startswith("/")]
+        self.assertGreaterEqual(len(ok_urls), 1, results)
+        for url in ok_urls:
+            self.assertEqual(phone.get(url).status_code, 200, (url, results))
+        current = self._board_image_urls(run_key, board_key)
+        self.assertEqual(len(current), 1, results)
+        self.assertIn(current[0], ok_urls)
+        self.assertEqual(phone.get(current[0]).status_code, 200, (current, results))
+        root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
+        self.assertGreater(len(list(root.rglob("*.jpg"))), 0)
 
 class ClassImagePurgeTests(QuestionBoardTests):
     """Permanent class delete clears the class folder; a session delete does not."""
@@ -436,8 +686,11 @@ class ClassImagePurgeTests(QuestionBoardTests):
                 "SELECT id FROM users WHERE role = 'it' ORDER BY id LIMIT 1"
             ).fetchone()[0]
         )
+        locks = Path(self.school.data_dir) / "board-image-locks" / str(self.class_id)
+        self.assertTrue(locks.is_dir())
         self.school.delete_staff_permanently(int(self.teacher["id"]), it_id)
         self.assertFalse(root.exists())
+        self.assertFalse(locks.exists())
 
 
 class CatchupImageTests(QuestionBoardTests):
@@ -569,6 +822,12 @@ _OWN = {
         "test_replaced_upload_deletes_previous_file",
         "test_resubmit_after_reopen_leaves_no_orphan",
         "test_parallel_team_uploads_keep_every_ok_file",
+        "test_thirty_uploads_without_an_image_op_stay_within_cap",
+        "test_end_class_without_quit_leaves_at_most_the_cap",
+        "test_set_inside_grace_keeps_the_other_upload",
+        "test_teammate_attach_keeps_the_other_upload",
+        "test_attach_missing_file_is_not_200",
+        "test_parallel_upload_and_attach_final_image_resolves",
     },
     ClassImagePurgeTests: {
         "test_session_delete_keeps_another_runs_image",

@@ -40966,6 +40966,7 @@ class SchoolDB(LovesDB):
 
         Raises:
             BoardSessionClosed: The session is ended or the claim is stale.
+            BoardImageMissing: A board_image_set file is no longer on disk.
         """
         run_key = self._require_live_board_open(session_id, claimed_run_key)
         session = self.get_live_session(int(session_id))
@@ -40981,25 +40982,24 @@ class SchoolDB(LovesDB):
                 str(run_key),
                 str(board_key),
             )
-        saved = self.boards.append_ops(
-            run_key,
-            board_key,
-            owner=owner,
-            ops=ops,
-            client_batch_id=client_batch_id,
-            class_id=class_id,
+        try:
+            from board_student_images import finish_board_image_ops
+        except ImportError:
+            from lms.board_student_images import finish_board_image_ops
+
+        def _append() -> dict[str, Any]:
+            return self.boards.append_ops(
+                run_key,
+                board_key,
+                owner=owner,
+                ops=ops,
+                client_batch_id=client_batch_id,
+                class_id=class_id,
+            )
+
+        return finish_board_image_ops(
+            self, class_id, str(run_key), str(board_key), list(ops), _append
         )
-        if class_id is not None and any(
-            isinstance(op, dict)
-            and str(op.get("type") or "") in {"board_image_set", "board_image_remove"}
-            for op in ops
-        ):
-            try:
-                from board_student_images import retain_board_images
-            except ImportError:
-                from lms.board_student_images import retain_board_images
-            retain_board_images(self, class_id, str(run_key), str(board_key))
-        return saved
 
     def _delete_live_board_feedback(self, session_id: int) -> None:
         """Leave team-board pins in place when a live class ends.

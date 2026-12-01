@@ -14,6 +14,7 @@ import json
 import io
 import os
 import re
+import shutil
 import struct
 import threading
 import time
@@ -40,6 +41,12 @@ BOARD_IMAGE_API_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 MAX_PIXEL_AREA = MAX_PIXEL_DIMENSION * MAX_PIXEL_DIMENSION
+# A teammate can still be placing an upload. Do not delete it until this
+# many seconds after it was written, and do not let a board collect more
+# unreferenced files than the cap.
+BOARD_IMAGE_GRACE_SECONDS = 120
+MAX_UNREFERENCED_BOARD_IMAGES = 5
+BOARD_IMAGE_LOCKS_DIR = "board-image-locks"
 
 
 
@@ -71,7 +78,7 @@ def board_image_lock(school: Any, class_id: int, board_key: str):
     Gunicorn workers are separate processes, so this takes an exclusive
     ``fcntl.flock`` on a lock file outside the image tree. Threads in the
     worker that already holds that flock also take a ``threading.Lock``.
-    A purge of ``board-images/`` does not remove the lock file.
+    Deleting a class removes the lock directory after those locks are released.
 
     Args:
         school: Open school database. ``data_dir`` is the lock parent.
@@ -85,7 +92,7 @@ def board_image_lock(school: Any, class_id: int, board_key: str):
     try:
         data = Path(getattr(school, "data_dir", "") or "")
         if str(data):
-            lock_dir = data / "board-image-locks" / str(int(class_id))
+            lock_dir = data / BOARD_IMAGE_LOCKS_DIR / str(int(class_id))
             lock_dir.mkdir(parents=True, exist_ok=True)
             handle = open(lock_dir / f"{_safe_board_segment(board_key)}.lock", "a+")
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
@@ -377,6 +384,213 @@ def _delete_stale_board_images(
             pass
 
 
+
+class BoardImageMissing(FileNotFoundError):
+    """A board_image_set names a JPEG that is not on disk.
+
+    The attach is refused and the previous image stays current.
+    """
+
+
+def _class_still_stored(school: Any, class_id: int) -> bool:
+    """True when ``classes`` still has this id.
+
+    A missing table or a read error leaves the upload allowed. A missing
+    row refuses it, so a delete that already committed cannot be followed
+    by a new file once this process gets the board lock.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+    """
+    conn = getattr(school, "conn", None)
+    if conn is None:
+        return True
+    lock = getattr(school, "_lock", None) or _NullLock()
+    try:
+        with lock:
+            row = conn.execute(
+                "SELECT 1 FROM classes WHERE id = ?",
+                (int(class_id),),
+            ).fetchone()
+    except Exception:
+        return True
+    return row is not None
+
+
+def _unreferenced_jpegs(folder: Path, keep_names: set[str]) -> list[Path]:
+    """Stored JPEGs in ``folder`` that retention may drop.
+
+    Args:
+        folder: Confined board directory.
+        keep_names: Current image and submitted-copy basenames.
+    """
+    if not folder.is_dir():
+        return []
+    found: list[Path] = []
+    for child in folder.iterdir():
+        if not child.is_file():
+            continue
+        name = child.name
+        if name in keep_names or name.startswith(".") or name.endswith(".tmp"):
+            continue
+        if not _STORED_IMAGE.match(name):
+            continue
+        found.append(child)
+    return found
+
+
+def prune_unreferenced_board_images(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    board_key: str,
+    *,
+    written_at: float,
+) -> None:
+    """Delete unreferenced JPEGs older than the grace window.
+
+    The caller holds ``board_image_lock`` for this board. A file newer
+    than ``written_at`` minus ``BOARD_IMAGE_GRACE_SECONDS`` stays, so a
+    teammate's upload is still there when they attach it.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Run key for this board.
+        board_key: Destination board.
+        written_at: POSIX time of the request that is pruning.
+    """
+    try:
+        folder = board_image_root(school, int(class_id), run_key, board_key)
+    except ValueError:
+        return
+    keep = _referenced_board_image_filenames(
+        school, int(class_id), run_key, board_key
+    )
+    _delete_stale_board_images(
+        folder,
+        keep,
+        not_after=float(written_at) - BOARD_IMAGE_GRACE_SECONDS,
+    )
+
+
+def _stored_board_image_path(
+    school: Any, class_id: int, run_key: str, board_key: str, url: str
+) -> Path | None:
+    """Path of an allowed board image URL.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Run key the op is for.
+        board_key: Board the op is for.
+        url: Client ``board_image_set`` URL.
+
+    Returns:
+        The JPEG path, or None when the URL is not for this board.
+    """
+    if not board_image_url_allowed(url, int(class_id), str(run_key), str(board_key)):
+        return None
+    parsed = parse_board_image_api_path(url)
+    if parsed is None:
+        return None
+    try:
+        folder = board_image_root(school, int(class_id), run_key, board_key)
+    except ValueError:
+        return None
+    return folder / str(parsed[3])
+
+
+def require_attached_board_images(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    board_key: str,
+    ops: list[dict[str, Any]],
+) -> None:
+    """Refuse a board_image_set whose JPEG is not on disk.
+
+    The caller holds ``board_image_lock``. A URL for another board is
+    left for sanitize to drop.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_key: Run key the op is for.
+        board_key: Board the op is for.
+        ops: Ops about to be stored.
+
+    Raises:
+        BoardImageMissing: An allowed image URL has no file.
+    """
+    for op in ops:
+        if not isinstance(op, dict) or str(op.get("type") or "") != "board_image_set":
+            continue
+        path = _stored_board_image_path(
+            school,
+            int(class_id),
+            str(run_key),
+            str(board_key),
+            str(op.get("url") or ""),
+        )
+        if path is None:
+            continue
+        if not path.is_file():
+            raise BoardImageMissing(
+                "That picture isn't on the board anymore. Upload it again."
+            )
+
+
+def finish_board_image_ops(
+    school: Any,
+    class_id: int | None,
+    run_key: str,
+    board_key: str,
+    ops: list[dict[str, Any]],
+    append: Any,
+) -> Any:
+    """Store ops and prune under one board lock when the batch changes an image.
+
+    The file check, the append, and the grace prune share the lock so a
+    second attach cannot delete the JPEG between the check and the commit.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``. ``None`` stores without an image check.
+        run_key: Run key.
+        board_key: Destination board.
+        ops: Ops about to be stored.
+        append: Zero-arg callable that stores ``ops``.
+
+    Returns:
+        Whatever ``append`` returns.
+
+    Raises:
+        BoardImageMissing: A board_image_set file is gone. ``append`` is not called.
+    """
+    image_batch = any(
+        isinstance(op, dict)
+        and str(op.get("type") or "") in {"board_image_set", "board_image_remove"}
+        for op in ops
+    )
+    if class_id is None or not image_batch:
+        return append()
+    with board_image_lock(school, int(class_id), board_key):
+        require_attached_board_images(
+            school, int(class_id), str(run_key), str(board_key), ops
+        )
+        saved = append()
+        prune_unreferenced_board_images(
+            school,
+            int(class_id),
+            str(run_key),
+            str(board_key),
+            written_at=time.time(),
+        )
+        return saved
+
+
 def store_student_board_image(
     school: Any,
     class_id: int,
@@ -397,7 +611,9 @@ def store_student_board_image(
         Dict with ``image_url`` and ``filename``.
 
     Raises:
-        ValueError: When the upload is missing or invalid.
+        ValueError: The upload is missing or invalid, the class is gone,
+            or this board already has ``MAX_UNREFERENCED_BOARD_IMAGES``
+            pictures waiting.
     """
     raw = b""
     if hasattr(uploaded, "read"):
@@ -414,13 +630,30 @@ def store_student_board_image(
     digest = hashlib.sha256(encoded).hexdigest()
     stored_name = f"{digest}{ext}"
     folder = board_image_root(school, int(class_id), run_key, board_key)
-    # Uploads do not delete sibling files. Another request's JPEG or
-    # ``.tmp`` can still be the file a 200 response just returned.
-    # ``retain_board_images`` removes unreferenced images after the board
-    # records the current image or the submitted copy.
     with board_image_lock(school, int(class_id), board_key):
+        if not _class_still_stored(school, int(class_id)):
+            raise ValueError("This class is no longer available.")
+        written_at = time.time()
         folder.mkdir(parents=True, exist_ok=True)
+        # Aged unreferenced files free a slot before the cap is applied.
+        # The new JPEG is not on disk yet, so this prune cannot remove it.
+        prune_unreferenced_board_images(
+            school,
+            int(class_id),
+            run_key,
+            board_key,
+            written_at=written_at,
+        )
         target = folder / stored_name
+        keep = _referenced_board_image_filenames(
+            school, int(class_id), run_key, board_key
+        )
+        waiting = _unreferenced_jpegs(folder, keep)
+        if not target.is_file() and len(waiting) >= MAX_UNREFERENCED_BOARD_IMAGES:
+            raise ValueError(
+                "This board already has enough pictures waiting. "
+                "Attach one or wait a moment, then try again."
+            )
         if not target.is_file():
             tmp = folder / f".{stored_name}.tmp"
             tmp.write_bytes(encoded)
@@ -797,7 +1030,10 @@ def _members_for_board_key(
 def retain_board_images(
     school: Any, class_id: int, run_key: str, board_key: str
 ) -> None:
-    """Delete JPEGs that are neither the current image nor the submitted copy.
+    """Delete unreferenced JPEGs older than the grace window.
+
+    The current image and the submitted copy stay. A teammate's upload
+    from the last ``BOARD_IMAGE_GRACE_SECONDS`` stays too.
 
     Args:
         school: Open school database.
@@ -806,15 +1042,17 @@ def retain_board_images(
         board_key: Destination board.
     """
     try:
-        folder = board_image_root(school, int(class_id), run_key, board_key)
+        board_image_root(school, int(class_id), run_key, board_key)
     except ValueError:
         return
     with board_image_lock(school, int(class_id), board_key):
-        written_at = time.time()
-        keep = _referenced_board_image_filenames(
-            school, int(class_id), run_key, board_key
+        prune_unreferenced_board_images(
+            school,
+            int(class_id),
+            run_key,
+            board_key,
+            written_at=time.time(),
         )
-        _delete_stale_board_images(folder, keep, not_after=written_at)
 
 
 
@@ -903,16 +1141,78 @@ def clear_deleted_run_copy_images(school: Any, class_id: int, run_key: str) -> N
         school.conn.commit()
 
 
+def _purge_one_board_dir(school: Any, class_id: int, folder: Path) -> None:
+    """Delete one board directory while holding that board's lock.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        folder: ``board-images/{class}/{run}/{board}``.
+    """
+    board_key = _board_key_from_segment(folder.name)
+    with board_image_lock(school, int(class_id), board_key):
+        if folder.is_dir():
+            shutil.rmtree(folder, ignore_errors=True)
+        elif folder.is_file():
+            try:
+                folder.unlink()
+            except OSError:
+                pass
+
+
+def _purge_run_dir(school: Any, class_id: int, run_dir: Path) -> None:
+    """Delete every board under one run, each under its own lock.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+        run_dir: ``board-images/{class}/{run}``.
+    """
+    if not run_dir.exists():
+        return
+    if run_dir.is_file():
+        try:
+            run_dir.unlink()
+        except OSError:
+            pass
+        return
+    for board_dir in list(run_dir.iterdir()):
+        if board_dir.is_dir():
+            _purge_one_board_dir(school, int(class_id), board_dir)
+        elif board_dir.is_file():
+            try:
+                board_dir.unlink()
+            except OSError:
+                pass
+    shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def _remove_board_image_locks(school: Any, class_id: int) -> None:
+    """Remove ``board-image-locks/{class_id}`` after its locks are released.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+    """
+    data = Path(getattr(school, "data_dir", "") or "")
+    if not str(data):
+        return
+    target = data / BOARD_IMAGE_LOCKS_DIR / str(int(class_id))
+    if target.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
+
+
 def purge_board_images_for_run_family(school: Any, class_id: int, run_key: str) -> None:
     """Delete image folders for one run key and its ``~`` suffixes.
+
+    Each board directory is removed while that board's lock is held, so an
+    upload cannot land a file in the middle of the delete.
 
     Args:
         school: Open school database.
         class_id: ``classes.id``.
         run_key: Session or link run key, without a question suffix.
     """
-    import shutil
-
     anchor = _board_images_anchor(school)
     if anchor is None:
         return
@@ -935,7 +1235,7 @@ def purge_board_images_for_run_family(school: Any, class_id: int, run_key: str) 
         except ValueError:
             continue
         if child.is_dir():
-            shutil.rmtree(child, ignore_errors=True)
+            _purge_run_dir(school, int(class_id), child)
         elif child.is_file():
             try:
                 child.unlink()
@@ -944,15 +1244,33 @@ def purge_board_images_for_run_family(school: Any, class_id: int, run_key: str) 
 
 
 def purge_board_images_for_class(school: Any, class_id: int) -> None:
-    """Delete board-images/{class_id} after class delete commits."""
-    anchor = _board_images_anchor(school)
-    if anchor is None:
-        return
-    target = anchor / str(int(class_id))
-    if target.is_dir():
-        import shutil
+    """Delete one class's board images and its lock directory.
 
-        shutil.rmtree(target, ignore_errors=True)
+    Called after the class row is gone. Each board is deleted under its
+    lock. The lock directory is removed only after those locks are released.
+
+    Args:
+        school: Open school database.
+        class_id: ``classes.id``.
+    """
+    anchor = _board_images_anchor(school)
+    if anchor is not None:
+        target = (anchor / str(int(class_id))).resolve()
+        try:
+            target.relative_to(anchor.resolve())
+        except ValueError:
+            target = None
+        if target is not None and target.is_dir():
+            for child in list(target.iterdir()):
+                if child.is_dir():
+                    _purge_run_dir(school, int(class_id), child)
+                elif child.is_file():
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+            shutil.rmtree(target, ignore_errors=True)
+    _remove_board_image_locks(school, int(class_id))
 
 
 class _NullLock:
@@ -980,18 +1298,19 @@ def purge_board_images_for_board(
         folder = board_image_root(school, int(class_id), run_key, board_key)
     except ValueError:
         return
-    if not folder.is_dir():
-        return
-    for child in folder.iterdir():
-        if child.is_file():
-            try:
-                child.unlink()
-            except OSError:
-                pass
-    try:
-        folder.rmdir()
-    except OSError:
-        pass
+    with board_image_lock(school, int(class_id), board_key):
+        if not folder.is_dir():
+            return
+        for child in list(folder.iterdir()):
+            if child.is_file():
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
 
 
 def purge_board_images_for_run(school: Any, class_id: int, run_key: str) -> None:
@@ -1006,26 +1325,4 @@ def purge_board_images_for_run(school: Any, class_id: int, run_key: str) -> None
         folder = board_run_root(school, int(class_id), run_key)
     except ValueError:
         return
-    if not folder.is_dir():
-        return
-    for board_dir in sorted(folder.iterdir(), reverse=True):
-        if board_dir.is_dir():
-            for child in board_dir.iterdir():
-                if child.is_file():
-                    try:
-                        child.unlink()
-                    except OSError:
-                        pass
-            try:
-                board_dir.rmdir()
-            except OSError:
-                pass
-        elif board_dir.is_file():
-            try:
-                board_dir.unlink()
-            except OSError:
-                pass
-    try:
-        folder.rmdir()
-    except OSError:
-        pass
+    _purge_run_dir(school, int(class_id), folder)
