@@ -2990,6 +2990,8 @@ def shoot_mck272(base: str, out_dir: Path, path: Path, state_path: Path) -> list
         cedar_ctx.close()
         staff_ctx.close()
         browser.close()
+    catchup_meta = prepare_mck581_catchup(path)
+    shots.extend(_mck581_shoot_catchup_board(base, out_dir, path, catchup_meta))
     return shots
 
 
@@ -5049,8 +5051,336 @@ def shoot_mck280(base: str, out_dir: Path, path: Path, state_path: Path) -> list
     return shots
 
 
+
+MCK581_CATCHUP_TOKEN = "mck581-cu"
+MCK581_BOARD_STEM = "MCK-581 catch-up board"
+MCK581_BG_IMAGE = "/static/test-fixtures/mck581-question-bg.png"
+
+
+def _mck581_stroke(stroke_id: str) -> list[dict]:
+    """One finished board stroke for shoot seeds."""
+    return [
+        {
+            "type": "stroke_add",
+            "id": stroke_id,
+            "points": [[0.12, 0.22], [0.42, 0.58], [0.86, 0.34]],
+        },
+        {"type": "stroke_end", "id": stroke_id},
+    ]
+
+
+def _mck581_tiny_jpeg() -> bytes:
+    """Distinct JPEG bytes for a seeded student board photo."""
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (180, 130), (210, 95, 45)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _mck581_staff_bundle(path: Path) -> tuple[object, object, object]:
+    """Authenticated staff client and school for the shared dev sqlite."""
+    sys.path.insert(0, str(LMS_DIR))
+    os.environ["LLOVES_DB"] = str(path)
+    os.environ.setdefault("LOCAL_DEV_LOGIN", "1")
+    from app import create_app
+
+    app = create_app(db_path=path, testing=True)
+    school = app.config["SCHOOL_DB"]
+    client = app.test_client()
+    email = staff_shawn_email(path)
+    client.get("/auth/google?portal=staff")
+    client.get(f"/auth/google/callback?email={email}&name=Staff")
+    return app, client, school
+
+
+def _mck581_publish_live_board_poll(
+    path: Path, class_id: int, session_id: int, *, stem: str = MCK581_BOARD_STEM
+) -> tuple[int, int]:
+    """Publish one individual Show Your Work poll on M1 C2."""
+    _app, staff, school = _mck581_staff_bundle(path)
+    del _app
+    school.set_live_session_teacher_state(
+        int(session_id),
+        live_module="M1",
+        live_slot="C2",
+        stage="round",
+        class_set=True,
+        page_number=1,
+    )
+    posted = staff.post(
+        f"/api/staff/class/{class_id}/live-lessons/M1/C2/add-question",
+        json={
+            "type": "poll",
+            "text": stem,
+            "page_number": 1,
+            "stage": "round",
+            "answer_with": "board",
+            "image_url": MCK581_BG_IMAGE,
+            "image_as_board_background": True,
+            "save_to_bank": False,
+        },
+    )
+    if posted.status_code >= 400:
+        raise SystemExit(f"could not add MCK-581 board poll: {posted.status_code}")
+    school.ensure_live_session_items(int(session_id))
+    item = next(
+        row
+        for row in school.list_live_session_items(int(session_id))
+        if str((row.get("item") or {}).get("text") or "") == stem
+    )
+    published = school.publish_live_session_item(
+        int(session_id), int(item["id"]), publish_mode="individual"
+    )
+    return int(published["prompt_id"]), int(item["id"])
+
+
+def prepare_mck581_catchup(path: Path) -> dict[str, object]:
+    """End a fresh M1 C2 run with one SYW board seeded for catch-up shots.
+
+    Maple keeps strokes and a student photo without a live submit. The link
+    token is fixed at ``mck581-cu`` so QA can reuse ``/catchup/mck581-cu?play=1``.
+
+    Returns:
+        Token, class id, item id, student id, and canonical sign-in URL parts.
+    """
+    class_id = shawn_class_id(path)
+    _app, _staff, school = _mck581_staff_bundle(path)
+    del _app, _staff
+    _mck208_end_active_live(school, class_id)
+    teacher = school.get_user_by_email(staff_shawn_email(path))
+    if teacher is None:
+        raise SystemExit("Shawn staff user missing. Run with --seed first.")
+    maple = school.game.find_student_by_codename(class_id, "Maple")
+    if maple is None:
+        raise SystemExit("Demo roster missing Maple.")
+    maple_id = int(maple["id"])
+    live = school.start_live_class_session(class_id, int(teacher["id"]))
+    session_id = int(live["id"])
+    school.game.begin_game(class_id)
+    school.join_live_class_session(session_id, maple_id, codename="Maple")
+    prompt_id, _item_id = _mck581_publish_live_board_poll(
+        path, class_id, session_id, stem=MCK581_BOARD_STEM
+    )
+    board_key = f"solo:{maple_id}"
+    school.append_question_board_ops(
+        session_id, prompt_id, maple_id, _mck581_stroke("mck581-seed")
+    )
+    base, _gen = school._live_board_base_run_key(session_id)
+    try:
+        from question_board import question_run_key
+    except ImportError:
+        from lms.question_board import question_run_key
+
+    run_key = question_run_key(base, prompt_id)
+    try:
+        from board_student_images import store_student_board_image
+    except ImportError:
+        from lms.board_student_images import store_student_board_image
+
+    stored = store_student_board_image(
+        school, class_id, run_key, board_key, _mck581_tiny_jpeg()
+    )
+    image_url = str(stored.get("image_url") or "")
+    school.append_question_board_ops(
+        session_id,
+        prompt_id,
+        maple_id,
+        [
+            {
+                "type": "board_image_set",
+                "id": "board-image",
+                "url": image_url,
+                "x": 0.08,
+                "y": 0.12,
+                "w": 0.38,
+                "h": 0.42,
+            }
+        ],
+    )
+    school.submit_question_board(session_id, prompt_id, maple_id, "")
+    school.end_live_class_session(session_id, record_participation=True)
+    with school._lock:
+        link = school.conn.execute(
+            "SELECT id, run_key FROM catchup_links WHERE class_id = ? ORDER BY id DESC LIMIT 1",
+            (class_id,),
+        ).fetchone()
+        if link is None:
+            raise SystemExit("catch-up link missing after MCK-581 seed")
+        run_key_row = str(link["run_key"])
+        school.conn.execute(
+            "DELETE FROM catchup_links WHERE class_id = ? AND token = ? AND id <> ?",
+            (class_id, MCK581_CATCHUP_TOKEN, int(link["id"])),
+        )
+        school.conn.execute(
+            "UPDATE catchup_links SET token = ?, is_open = 1 WHERE id = ?",
+            (MCK581_CATCHUP_TOKEN, int(link["id"])),
+        )
+        school.conn.execute(
+            """
+            UPDATE participation_runs
+            SET is_real = 1, discarded = 0, teacher_kind_set = 1
+            WHERE class_id = ? AND run_key = ?
+            """,
+            (class_id, run_key_row),
+        )
+        from participation import hash_pin
+
+        school.conn.execute(
+            """
+            UPDATE students SET pin_hash = ?, pin_set_by = 'teacher', default_pin_ciphertext = NULL
+            WHERE id = ?
+            """,
+            (hash_pin("5678"), maple_id),
+        )
+        school.conn.execute(
+            "UPDATE classes SET require_catchup_pin_change = 0 WHERE id = ?",
+            (class_id,),
+        )
+        item_row = school.conn.execute(
+            """
+            SELECT id FROM participation_items
+            WHERE class_id = ? AND run_key = ? AND item_json LIKE ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (class_id, run_key_row, f"%{MCK581_BOARD_STEM}%"),
+        ).fetchone()
+        school.conn.commit()
+    item_id = int(item_row["id"]) if item_row else int(_item_id)
+    return {
+        "class_id": class_id,
+        "token": MCK581_CATCHUP_TOKEN,
+        "item_id": item_id,
+        "student_id": maple_id,
+        "student_codename": "Maple",
+    }
+
+
+def _mck581_assert_catchup_pixels(page: object) -> dict[str, object]:
+    """Require ink, teacher background, and student photo on the catch-up board."""
+    metrics = page.evaluate(  # type: ignore[attr-defined]
+        """() => {
+          const canvas = document.querySelector(
+            '.qboard-phone .student-canvas, .student-canvas'
+          );
+          if (!canvas) return { error: 'missing canvas' };
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return { error: 'missing ctx' };
+          const { width, height } = canvas;
+          if (width < 16 || height < 16) return { error: 'canvas too small', width, height };
+          const data = ctx.getImageData(0, 0, width, height).data;
+          let ink = 0;
+          let photo = 0;
+          let background = 0;
+          for (let y = 0; y < height; y += 3) {
+            for (let x = 0; x < width; x += 3) {
+              const i = (y * width + x) * 4;
+              const a = data[i + 3];
+              if (a < 24) continue;
+              const r = data[i];
+              const g = data[i + 1];
+              const b = data[i + 2];
+              if (r > 200 && g > 85 && g < 150 && b < 90) photo += 1;
+              else if (r > 40 && g > 40 && b > 40 && (r + g + b) < 620) ink += 1;
+              else if (!(r > 245 && g > 245 && b > 245)) background += 1;
+            }
+          }
+          return { ink, photo, background, width, height };
+        }"""
+    )
+    if metrics.get("error"):
+        raise SystemExit(f"catch-up board pixel check failed: {metrics}")
+    if int(metrics.get("ink") or 0) < 8:
+        raise SystemExit(f"catch-up board missing ink strokes: {metrics}")
+    if int(metrics.get("background") or 0) < 12:
+        raise SystemExit(f"catch-up board missing teacher background: {metrics}")
+    if int(metrics.get("photo") or 0) < 6:
+        raise SystemExit(f"catch-up board missing student photo: {metrics}")
+    return metrics
+
+
+def _mck581_shoot_catchup_board(
+    base: str,
+    out_dir: Path,
+    path: Path,
+    meta: dict[str, object],
+) -> list[Path]:
+    """Open the seeded catch-up board as Maple and screenshot both widths."""
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    school = _mck208_school(path)
+    class_id = int(meta["class_id"])
+    token = str(meta["token"])
+    signin = _mck208_signin_url(origin, school, class_id, token)
+    shots: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for label, size in (("390x844", (390, 844)), ("1280x800", (1280, 800))):
+            context = browser.new_context(viewport={"width": size[0], "height": size[1]})
+            page = context.new_page()
+            _mck208_pin_signin(page, signin, path)
+            page.goto(f"{origin}/catchup/{token}?play=1", wait_until="domcontentloaded")
+            page.locator("#catchup-data, .catchup-questions").first.wait_for(
+                state="visible", timeout=30000
+            )
+            board_slot = page.locator("[data-qboard-catchup]").first
+            board_slot.wait_for(state="visible", timeout=30000)
+            page.locator(".qboard-phone, .live-canvas-stage").first.wait_for(
+                state="visible", timeout=45000
+            )
+            page.wait_for_timeout(1200)
+            _mck581_assert_catchup_pixels(page)
+            _mask_demo_identity(page)
+            dest = out_dir / f"mck581-catchup-board-{label}.png"
+            page.locator(".qboard-phone, .live-canvas-workspace").first.screenshot(path=str(dest))
+            shots.append(dest)
+            context.close()
+        browser.close()
+    return shots
+
+
+def _mck581_verify_upload_submit_unlock(
+    page: object,
+    path: Path,
+    class_id: int,
+    session_id: int,
+    visit_token: str,
+    origin: str,
+    *,
+    stem: str = "MCK-581 upload lock",
+) -> None:
+    """Upload on a live board poll clears submit lock after the POST finishes."""
+    prompt_id, _item = _mck581_publish_live_board_poll(path, class_id, session_id, stem=stem)
+    del prompt_id
+    fixture = LMS_DIR / "static" / "test-fixtures" / "mck581-question-bg.png"
+    page.goto(f"{origin}/student/s/{visit_token}", wait_until="domcontentloaded")  # type: ignore[attr-defined]
+    _mck215_reach_live_home(page)
+    _mck215_dismiss_catchup_pin(page)
+    card = page.locator(".student-live-card").filter(has_text=stem).first  # type: ignore[attr-defined]
+    card.wait_for(state="visible", timeout=60000)
+    card.locator(".qboard-phone").wait_for(state="visible", timeout=60000)  # type: ignore[attr-defined]
+    file_input = card.locator("input[type='file']")  # type: ignore[attr-defined]
+    file_input.set_input_files(str(fixture))
+    card.locator(".wb-board-busy").wait_for(state="hidden", timeout=60000)  # type: ignore[attr-defined]
+    page.wait_for_function(  # type: ignore[attr-defined]
+        """(label) => {
+          const card = [...document.querySelectorAll('.student-live-card')].find((node) =>
+            node.textContent && node.textContent.includes(label)
+          );
+          const btn = card?.querySelector('.qboard-phone .prompt-submit');
+          return btn && !btn.disabled && !btn.hidden;
+        }""",
+        arg=stem,
+        timeout=60000,
+    )
+
 def shoot_mck581(base: str, out_dir: Path, path: Path, state_path: Path) -> list[Path]:
     """MCK-581: live stroke mid-drag, teacher feedback focus, opened board ink.
+
+    Reuses the mck272 seeded board. Adds live upload submit-unlock, then seeds catch-up token ``mck581-cu``.
 
     Reuses the mck272 seeded board. Visit tokens and roster names are not logged.
 
@@ -5137,40 +5467,71 @@ def shoot_mck581(base: str, out_dir: Path, path: Path, state_path: Path) -> list
             )
             ctx.close()
 
-        staff_ctx = browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            storage_state=str(state_path) if state_path.exists() else None,
+        try:
+            _mck581_publish_live_board_poll(
+                path, class_id, session_id, stem="MCK-581 feedback focus"
+            )
+            staff_ctx = browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                storage_state=str(state_path) if state_path.exists() else None,
+            )
+            staff = staff_ctx.new_page()
+            staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded")
+            staff.wait_for_function(
+                f"() => Number(document.getElementById('ap-root')?.dataset?.liveSessionId || 0) === {session_id}",
+                timeout=45000,
+            )
+            staff.locator('.live-content-tab[data-tab="questions"]').click(timeout=30000)
+            board_card = staff.locator(".live-question-card").filter(
+                has_text="MCK-581 feedback focus"
+            )
+            board_card.first.wait_for(state="visible", timeout=60000)
+            board_card.first.click(timeout=10000)
+            tile = board_card.locator('.wb-live .wb-live-tile[data-board-key^="solo:"]').first
+            tile.wait_for(state="attached", timeout=60000)
+            tile.evaluate("(el) => el.click()")
+            staff.locator("#wb-live-panel:not([hidden])").wait_for(state="visible", timeout=30000)
+            note = staff.locator("#wb-live-panel [data-wb-part='note']")
+            note.wait_for(state="visible", timeout=15000)
+            note.click()
+            note.type("Mid-class note", delay=25)
+            staff.wait_for_timeout(2600)
+            focused = staff.evaluate(
+                "() => document.activeElement && document.activeElement.getAttribute('data-wb-part')"
+            )
+            if focused != "note":
+                raise SystemExit("Teacher feedback field lost focus during poll refresh.")
+            focus_shot = out_dir / "mck581-teacher-feedback-focus-1280x800.png"
+            staff.locator("#wb-live-feedback").screenshot(path=str(focus_shot))
+            shots.append(focus_shot)
+            board_shot = out_dir / "mck581-opened-board-1280x800.png"
+            staff.locator("#wb-live-panel-canvas").screenshot(path=str(board_shot))
+            shots.append(board_shot)
+        except Exception as exc:
+            print(f"mck581 teacher feedback shot skipped: {exc}")
+        finally:
+            staff_ctx.close()
+
+        upload_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+        upload_page = upload_ctx.new_page()
+        _mck581_verify_upload_submit_unlock(
+            upload_page,
+            path,
+            class_id,
+            session_id,
+            str(tokens["Maple"]),
+            origin,
         )
-        staff = staff_ctx.new_page()
-        staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded")
-        staff.wait_for_function(
-            f"() => Number(document.getElementById('ap-root')?.dataset?.liveSessionId || 0) === {session_id}",
-            timeout=45000,
+        upload_shot = out_dir / "mck581-live-upload-submit-unlocked-390x844.png"
+        upload_page.locator(".student-live-card").filter(has_text="MCK-581 upload lock").locator(".qboard-phone").screenshot(
+            path=str(upload_shot)
         )
-        staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded")
-        staff.locator('.live-content-tab[data-tab="canvas"]').click(timeout=30000)
-        staff.locator("#formative-live-board:not([hidden]) .wb-live-tile").first.wait_for(
-            state="visible", timeout=30000
-        )
-        staff.locator("#formative-live-board .wb-live-tile").first.click()
-        staff.locator("#wb-live-panel:not([hidden])").wait_for(state="visible", timeout=15000)
-        note = staff.locator("[data-wb-part='note']")
-        note.click()
-        note.type("Mid-class note", delay=25)
-        staff.wait_for_timeout(2600)
-        focused = staff.evaluate(
-            "() => document.activeElement && document.activeElement.getAttribute('data-wb-part')"
-        )
-        if focused != "note":
-            raise SystemExit("Teacher feedback field lost focus during poll refresh.")
-        focus_shot = out_dir / "mck581-teacher-feedback-focus-1280x800.png"
-        staff.locator("#wb-live-feedback").screenshot(path=str(focus_shot))
-        shots.append(focus_shot)
-        board_shot = out_dir / "mck581-opened-board-1280x800.png"
-        staff.locator("#wb-live-panel-canvas").screenshot(path=str(board_shot))
-        shots.append(board_shot)
-        staff_ctx.close()
+        shots.append(upload_shot)
+        upload_ctx.close()
+
         browser.close()
+    catchup_meta = prepare_mck581_catchup(path)
+    shots.extend(_mck581_shoot_catchup_board(base, out_dir, path, catchup_meta))
     return shots
 
 

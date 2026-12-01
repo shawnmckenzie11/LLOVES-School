@@ -58,7 +58,8 @@ class BoardPaintSourceTests(unittest.TestCase):
         ui = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
         self.assertIn("sync(tile)", ui)
         review = (LMS_DIR / "static" / "lesson_review_panel.js").read_text(encoding="utf-8")
-        self.assertIn("document.activeElement === existing", review)
+        self.assertIn("slot.contains", review)
+        self.assertIn("feedbackField", review)
 
 
 class EquationCssTests(unittest.TestCase):
