@@ -5049,6 +5049,131 @@ def shoot_mck280(base: str, out_dir: Path, path: Path, state_path: Path) -> list
     return shots
 
 
+def shoot_mck581(base: str, out_dir: Path, path: Path, state_path: Path) -> list[Path]:
+    """MCK-581: live stroke mid-drag, teacher feedback focus, opened board ink.
+
+    Reuses the mck272 seeded board. Visit tokens and roster names are not logged.
+
+    Args:
+        base: Loopback LMS origin.
+        out_dir: Artifact directory.
+        path: LMS sqlite path.
+        state_path: Staff Playwright storageState.
+
+    Returns:
+        Screenshot paths at 390×844 and 1280×800.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    prepared = prepare_mck272(path)
+    class_id = int(prepared["class_id"])
+    session_id = int(prepared["session_id"])
+    tokens = prepared["tokens"]
+    if not isinstance(tokens, dict):
+        raise SystemExit("Demo visit tokens were not prepared.")
+    publish_mck272_whiteboard(path, session_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shots: list[Path] = []
+
+    def _midstroke_shot(page: object, width: int, height: int, name: str) -> None:
+        canvas = page.locator("#student-canvas, .student-canvas").first  # type: ignore[attr-defined]
+        canvas.wait_for(state="visible", timeout=30000)
+        pen = page.locator('[data-tool="pen"]').first  # type: ignore[attr-defined]
+        if pen.count():
+            pen.click(timeout=5000)
+        box = canvas.bounding_box()
+        if not box or box["height"] < 40:
+            raise SystemExit("Student board has no drawable area.")
+        x = box["x"] + box["width"] * 0.32
+        y = box["y"] + box["height"] * 0.45
+        page.mouse.move(x, y)  # type: ignore[attr-defined]
+        page.mouse.down()  # type: ignore[attr-defined]
+        page.mouse.move(x + min(100, box["width"] * 0.22), y + 12, steps=10)  # type: ignore[attr-defined]
+        page.wait_for_timeout(200)  # type: ignore[attr-defined]
+        metrics = page.evaluate(  # type: ignore[attr-defined]
+            """(pointer) => {
+              const canvas = document.querySelector('.student-canvas');
+              const ink = document.querySelector('canvas.live-canvas-ink');
+              if (!canvas || !ink) return { error: 'missing layers' };
+              const liveCtx = ink.getContext('2d');
+              let near = 0;
+              if (liveCtx) {
+                const data = liveCtx.getImageData(0, 0, ink.width, ink.height).data;
+                for (let i = 3; i < data.length; i += 16) {
+                  if (data[i] < 24) continue;
+                  const px = ((i / 4) % ink.width) / ink.width;
+                  const py = Math.floor((i / 4) / ink.width) / ink.height;
+                  const rect = ink.getBoundingClientRect();
+                  const cssX = rect.left + px * rect.width;
+                  const cssY = rect.top + py * rect.height;
+                  if (Math.abs(cssY - pointer.y) < 18 && Math.abs(cssX - pointer.x) < 120) near += 1;
+                  if (near > 3) break;
+                }
+              }
+              return { near, z: getComputedStyle(ink).zIndex };
+            }""",
+            {"x": x + 50, "y": y + 6},
+        )
+        if metrics.get("error") or int(metrics.get("near") or 0) < 1:
+            raise SystemExit(f"Live ink missing during stroke: {metrics}")
+        dest = out_dir / name
+        page.locator(".live-canvas-stage").first.screenshot(path=str(dest))  # type: ignore[attr-defined]
+        shots.append(dest)
+        page.mouse.up()  # type: ignore[attr-defined]
+
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for label, size in (("390x844", (390, 844)), ("1280x800", (1280, 800))):
+            ctx = browser.new_context(viewport={"width": size[0], "height": size[1]})
+            student = ctx.new_page()
+            _mck272_open_student(student, origin, str(tokens["Maple"]))
+            student.locator("#canvas-pane:not([hidden])").wait_for(state="visible", timeout=30000)
+            _midstroke_shot(
+                student,
+                size[0],
+                size[1],
+                f"mck581-student-midstroke-{label}.png",
+            )
+            ctx.close()
+
+        staff_ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            storage_state=str(state_path) if state_path.exists() else None,
+        )
+        staff = staff_ctx.new_page()
+        staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded")
+        staff.wait_for_function(
+            f"() => Number(document.getElementById('ap-root')?.dataset?.liveSessionId || 0) === {session_id}",
+            timeout=45000,
+        )
+        staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded")
+        staff.locator('.live-content-tab[data-tab="canvas"]').click(timeout=30000)
+        staff.locator("#formative-live-board:not([hidden]) .wb-live-tile").first.wait_for(
+            state="visible", timeout=30000
+        )
+        staff.locator("#formative-live-board .wb-live-tile").first.click()
+        staff.locator("#wb-live-panel:not([hidden])").wait_for(state="visible", timeout=15000)
+        note = staff.locator("[data-wb-part='note']")
+        note.click()
+        note.type("Mid-class note", delay=25)
+        staff.wait_for_timeout(2600)
+        focused = staff.evaluate(
+            "() => document.activeElement && document.activeElement.getAttribute('data-wb-part')"
+        )
+        if focused != "note":
+            raise SystemExit("Teacher feedback field lost focus during poll refresh.")
+        focus_shot = out_dir / "mck581-teacher-feedback-focus-1280x800.png"
+        staff.locator("#wb-live-feedback").screenshot(path=str(focus_shot))
+        shots.append(focus_shot)
+        board_shot = out_dir / "mck581-opened-board-1280x800.png"
+        staff.locator("#wb-live-panel-canvas").screenshot(path=str(board_shot))
+        shots.append(board_shot)
+        staff_ctx.close()
+        browser.close()
+    return shots
+
+
 def _mck291_mask_secrets(page: object) -> None:
     """Hide join codes and roster labels before a Set Class screenshot.
 
@@ -8300,6 +8425,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck289",
             "mck290",
             "mck280",
+            "mck581",
             "mck291",
             "mck293",
             "mck497",
@@ -8436,6 +8562,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck290(args.base, state, out, path, widths))
         if args.scenario == "mck280":
             written.extend(shoot_mck280(args.base, out, path, state))
+        if args.scenario == "mck581":
+            written.extend(shoot_mck581(args.base, out, path, state))
         if args.scenario == "mck291":
             written.extend(shoot_mck291(args.base, state, out, path))
         if args.scenario == "mck293":
