@@ -67,7 +67,6 @@ except ImportError:
         teacher_course_title,
     )
 
-from gradebook import session_meeting_date
 
 MCK542_WINDOW_START = date(2026, 10, 21)
 MIN_ANNOUNCE_DAYS = 7
@@ -223,7 +222,7 @@ def gather_class_stats_for_window(
         sid = int(session["id"])
         if sid in skip_sessions:
             continue
-        meeting = session_meeting_date(session.get("starts_at"))
+        meeting = award_periods.school_date(session.get("starts_at"))
         if meeting is None:
             continue
         if meeting < start_day or meeting > end_day:
@@ -233,7 +232,7 @@ def gather_class_stats_for_window(
                 award_periods.server_local_to_school(session.get("begun_at")),
             ):
                 continue
-            meeting = session_meeting_date(session.get("starts_at"))
+            meeting = award_periods.school_date(session.get("starts_at"))
             if meeting is None or meeting < start_day or meeting > end_day:
                 continue
         counted.add(sid)
@@ -284,8 +283,8 @@ def gather_class_stats_for_window(
     return stats
 
 
-def prior_engaged_keys(school: Any, semester_id: int) -> set[tuple[int, int]]:
-    """``(class_id, student_id)`` pairs who already won Most Engaged this semester."""
+def prior_engaged_student_ids(school: Any, semester_id: int) -> tuple[set[int], set[str]]:
+    """Student ids who already won Most Engaged anywhere this semester."""
     keys: set[tuple[int, int]] = set()
     try:
         with school._lock:
@@ -324,10 +323,35 @@ def prior_engaged_keys(school: Any, semester_id: int) -> set[tuple[int, int]]:
                         keys.add((int(ref["class_id"]), int(ref["student_id"])))
     except Exception:  # noqa: BLE001
         pass
-    return keys
+    student_ids: set[int] = set()
+    row_uids: set[str] = set()
+    for cid, sid in keys:
+        student_ids.add(int(sid))
+        row = _roster_row(school, int(cid), int(sid))
+        token = _roster_token(row)
+        if token:
+            row_uids.add(str(token))
+    return student_ids, row_uids
 
 
-def rank_with_skip(stats: list[dict[str, Any]], skip: set[tuple[int, int]]) -> tuple[list[dict[str, Any]], int]:
+def _stat_is_skipped(
+    school: Any, stat: dict[str, Any], skip_ids: set[int], skip_uids: set[str]
+) -> bool:
+    """True when this roster row already won Most Engaged school-wide."""
+    sid = int(stat["student_id"])
+    if sid in skip_ids:
+        return True
+    row = _roster_row(school, int(stat["class_id"]), sid)
+    token = _roster_token(row)
+    return bool(token and token in skip_uids)
+
+
+def rank_with_skip(
+    school: Any,
+    stats: list[dict[str, Any]],
+    skip_ids: set[int],
+    skip_uids: set[str],
+) -> tuple[list[dict[str, Any]], int]:
     """Most Engaged leaders, walking down tiers when the top tier is skipped.
 
     Returns:
@@ -344,7 +368,7 @@ def rank_with_skip(stats: list[dict[str, Any]], skip: set[tuple[int, int]]) -> t
         kept = [
             s
             for s in tier
-            if (int(s["class_id"]), int(s["student_id"])) not in skip
+            if not _stat_is_skipped(school, s, skip_ids, skip_uids)
         ]
         skipped += len(tier) - len(kept)
         if kept:
@@ -466,7 +490,7 @@ def _announce_impl(
     first_day = award_periods.semester_first_day(semester)
     now = award_periods.school_now()
     mck542_ok = mck542_correction_applied(school)
-    skip_keys = prior_engaged_keys(school, int(semester_id))
+    skip_student_ids, skip_row_uids = prior_engaged_student_ids(school, int(semester_id))
     previews: list[ClassPreview] = []
     blocked_any = False
 
@@ -529,7 +553,7 @@ def _announce_impl(
             window_end=win_end,
             period_id=int(open_row.get("id") or 0) if open_row else 0,
         )
-        leaders, skipped_n = rank_with_skip(stats, skip_keys)
+        leaders, skipped_n = rank_with_skip(school, stats, skip_student_ids, skip_row_uids)
         empty = not leaders and not any(s["present"] or s["points"] for s in stats)
         winner_rows = [
             {
@@ -572,7 +596,8 @@ def _announce_impl(
         course_of=course_of,
         first_day=first_day,
         now=now,
-        skip_keys=skip_keys,
+        skip_student_ids=skip_student_ids,
+        skip_row_uids=skip_row_uids,
     )
     clear_public_celebration_memo()
     return {
@@ -634,7 +659,8 @@ def _commit_announce(
     course_of: dict[int, str],
     first_day: date | None,
     now: datetime,
-    skip_keys: set[tuple[int, int]],
+    skip_student_ids: set[int],
+    skip_row_uids: set[str],
 ) -> list[dict[str, Any]]:
     """Write periods, winners, snapshot cards, and grants in one transaction."""
     stamp = now.replace(microsecond=0).isoformat()
@@ -684,7 +710,7 @@ def _commit_announce(
                         ),
                         period_id=0,
                     )
-                    leaders0, _ = rank_with_skip(stats0, skip_keys)
+                    leaders0, _ = rank_with_skip(school, stats0, skip_student_ids, skip_row_uids)
                     cur = conn.execute(
                         """
                         INSERT INTO celebration_award_periods
@@ -762,7 +788,7 @@ def _commit_announce(
                     window_end=now,
                     period_id=close_id or 0,
                 )
-                leaders, _ = rank_with_skip(stats, skip_keys)
+                leaders, _ = rank_with_skip(school, stats, skip_student_ids, skip_row_uids)
                 conn.execute(
                     """
                     UPDATE celebration_award_periods
@@ -887,6 +913,84 @@ def _sync_grants_for_period(
                 datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             ),
         )
+
+
+def scrub_celebration_storage_for_deleted_students(
+    school: Any, class_id: int, student_ids: list[int]
+) -> None:
+    """Remove deleted students from snapshot and held Most Engaged cards."""
+    ids = {int(x) for x in student_ids or [] if int(x) > 0}
+    if not ids:
+        return
+    cid = int(class_id)
+    try:
+        from celebration import (  # noqa: PLC0415
+            SETTING_HELD_CARDS,
+            SETTING_PUBLIC_SNAPSHOT,
+            _held_payload,
+            _parse_snapshot,
+            _prune_cards,
+            _write_held,
+            clear_public_celebration_memo,
+        )
+    except ImportError:  # ``lms`` package import
+        from lms.celebration import (
+            SETTING_HELD_CARDS,
+            SETTING_PUBLIC_SNAPSHOT,
+            _held_payload,
+            _parse_snapshot,
+            _prune_cards,
+            _write_held,
+            clear_public_celebration_memo,
+        )
+
+    import json  # noqa: PLC0415
+
+    changed = False
+    for setting, load in (
+        (SETTING_PUBLIC_SNAPSHOT, _parse_snapshot),
+        (SETTING_HELD_CARDS, lambda raw: _held_payload(school)[1]),
+    ):
+        if setting == SETTING_PUBLIC_SNAPSHOT:
+            raw = school.get_school_setting(setting, None)
+            payload = load(raw)
+        else:
+            raw, payload = _held_payload(school)
+        if not payload:
+            continue
+        cards = list(payload.get("cards") or [])
+        patched: list[dict] = []
+        touched = False
+        for card in cards:
+            if not isinstance(card, dict):
+                touched = True
+                continue
+            refs = list(card.get("students") or [])
+            kept = [
+                ref
+                for ref in refs
+                if not (
+                    int(ref.get("class_id") or 0) == cid
+                    and int(ref.get("student_id") or 0) in ids
+                )
+            ]
+            if len(kept) != len(refs):
+                touched = True
+                card = {**card, "students": kept}
+            patched.append(card)
+        pruned, pruned_changed = _prune_cards(school, patched)
+        if not touched and not pruned_changed:
+            continue
+        changed = True
+        text = json.dumps({**payload, "cards": pruned})
+        if setting == SETTING_HELD_CARDS:
+            _write_held(school, raw, pruned)
+        elif raw is None:
+            school.add_school_setting_if_missing(setting, text)
+        else:
+            school.compare_and_set_school_setting(setting, raw, text)
+    if changed:
+        clear_public_celebration_memo()
 
 
 def purge_class_celebration_settings(school: Any, course_titles: set[str]) -> None:

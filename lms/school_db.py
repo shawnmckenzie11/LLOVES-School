@@ -2939,7 +2939,15 @@ class LovesDB:
                 (int(class_id), *ids),
             )
             self.conn.commit()
-        return int(cur.rowcount or 0)
+        removed = int(cur.rowcount or 0)
+        if removed:
+            try:
+                from celebration_mck579 import scrub_celebration_storage_for_deleted_students
+            except ImportError:  # ``lms`` package import
+                from lms.celebration_mck579 import scrub_celebration_storage_for_deleted_students
+
+            scrub_celebration_storage_for_deleted_students(self, int(class_id), ids)
+        return removed
 
     def _install_sqlite_board_ops(self) -> None:
         """Create the sqlite board-op tables and use them until Postgres attaches.
@@ -7396,6 +7404,7 @@ class LovesDB:
         self._delete_live_session_children(session_ids, present)
         self._delete_staff_observations(uid, class_ids, session_ids, present)
         slide_relpaths = self._course_slide_relpaths(class_ids, present)
+        self._purge_celebration_settings_for_classes(class_ids)
         self._delete_class_owned_rows(class_ids, present)
         self._delete_board_rows(board_keys, present)
         self._delete_seq_floors(class_ids, session_ids, present)
@@ -8786,6 +8795,25 @@ class LovesDB:
                 """,
                 (now, str(job_id)),
             )
+
+
+    def _purge_celebration_settings_for_classes(self, class_ids: list[int]) -> None:
+        """Strip celebration snapshot and held cards for classes about to be deleted."""
+        if not class_ids:
+            return
+        titles = {
+            str(self._section_code_for_class(int(class_id)) or "").strip()
+            for class_id in class_ids
+        }
+        titles.discard("")
+        if not titles:
+            return
+        try:
+            from celebration_mck579 import purge_class_celebration_settings
+        except ImportError:  # ``lms`` package import
+            from lms.celebration_mck579 import purge_class_celebration_settings
+
+        purge_class_celebration_settings(self, titles)
 
     def _delete_class_owned_rows(self, class_ids: list[int], present: set[str]) -> None:
         """Delete per-class rows that have no foreign key to ``classes``.

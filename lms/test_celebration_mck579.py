@@ -124,6 +124,26 @@ class Mck579AnnounceTests(unittest.TestCase):
         )
         self.assertEqual(preview["previews"][0].get("blocked", ""), "")
 
+
+    def test_mck542_blocked_refuses_announce_without_apply(self) -> None:
+        """Announce is refused with the staff message until MCK-542 is applied."""
+        class_id = self._populate(["Student A"])
+        ids = self._ids(class_id)
+        self._at("2026-11-10T12:00:00")
+        self._log_day(class_id, "2026-10-09", [ids["Student A"]], {ids["Student A"]: 3})
+        self.assertFalse(mck542_correction_applied(self.school))
+        preview = preview_announce_classes(
+            self.school, teacher_user_id=self._teacher_id(), class_id=class_id
+        )
+        row = preview["previews"][0]
+        self.assertIn(MCK542_BLOCK_MESSAGE, row.get("blocked", ""))
+        rv = self.client.post(
+            "/api/staff/celebrations/start-fresh",
+            json={"scope": "class", "class_id": class_id},
+        )
+        self.assertEqual(rv.status_code, 400)
+        self.assertIn(MCK542_BLOCK_MESSAGE, rv.get_json().get("error", ""))
+
     def test_gap_window_span_from_oct_2(self) -> None:
         """Implicit first period: gap preview spans from Oct 2 to now."""
         class_id = self._populate(["Student A"])
@@ -210,6 +230,50 @@ class Mck579AnnounceTests(unittest.TestCase):
         names = [w.get("name") for w in row.get("winners", [])]
         self.assertIn("Student B", names)
 
+
+    _three_sections = periods_tests.StartFreshTests._three_sections
+
+    def test_school_wide_skip_prior_winners_across_classes(self) -> None:
+        """A prior Most Engaged winner in another course is skipped school-wide."""
+        offerings = self._three_sections()
+        mcf_id = self._populate(["Leader", "Runner"], offerings["MCF3M"])
+        mcr_id = self._populate(["Leader", "Runner"], offerings["MCR3U"])
+        mcf = self._ids(mcf_id)
+        mcr = self._ids(mcr_id)
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        self._log_day(mcf_id, "2026-10-09", [mcf["Leader"]], {mcf["Leader"]: 6})
+        self.assertEqual(self._announce(scope="class", class_id=mcf_id).status_code, 200)
+        semester_id = int(self.school.get_active_semester()["id"])
+        period_id = int(
+            self.school.conn.execute(
+                "SELECT id FROM celebration_award_periods WHERE class_id = ? ORDER BY id DESC LIMIT 1",
+                (mcf_id,),
+            ).fetchone()[0]
+        )
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO celebration_period_winners
+                    (period_id, class_id, semester_id, student_id, award_key, rank, fp, created_at)
+                VALUES (?, ?, ?, ?, 'engaged', 1, 'test-cross', '2026-10-10T12:00:00')
+                """,
+                (period_id, mcf_id, semester_id, int(mcr["Leader"])),
+            )
+            self.school.conn.commit()
+        self._log_day(
+            mcr_id,
+            "2026-10-13",
+            [mcr["Leader"], mcr["Runner"]],
+            {mcr["Leader"]: 9, mcr["Runner"]: 1},
+        )
+        self._at("2026-10-20T12:00:00")
+        preview = preview_announce_classes(
+            self.school, teacher_user_id=self._teacher_id(), class_id=mcr_id
+        )
+        names = [w.get("name") for w in preview["previews"][0].get("winners", [])]
+        self.assertEqual(names, ["Runner"])
+
     def test_public_board_memo_cache(self) -> None:
         """Public board memo suppresses duplicate reads within 60 seconds."""
         import celebration as celebration_mod
@@ -231,6 +295,190 @@ class Mck579AnnounceTests(unittest.TestCase):
             celebration_mod.public_celebration_board(self.school)
         self.assertEqual(calls["n"], 1)
 
+
+
+    def _board(self) -> dict[str, dict]:
+        """Public Most Engaged cards by course."""
+        from celebration import clear_public_celebration_memo
+
+        clear_public_celebration_memo()
+        cards = self.app.test_client().get("/api/celebrations").get_json()["cards"]
+        return {c["course"]: c for c in cards if c["key"] == "engaged"}
+
+    def _winner_student_ids(self, class_id: int) -> list[int]:
+        with self.school._lock:
+            rows = self.school.conn.execute(
+                """
+                SELECT student_id FROM celebration_period_winners
+                WHERE class_id = ?
+                ORDER BY rank, student_id
+                """,
+                (int(class_id),),
+            ).fetchall()
+        return [int(r[0]) for r in rows]
+
+    def _insert_utc_session(
+        self, class_id: int, student_id: int, starts_at_utc: str, *, points: float = 5.0
+    ) -> int:
+        """Insert one ended game session scored in UTC (ET wall-clock tests)."""
+        game = self.school.game
+        with game._lock:
+            game.conn.execute(
+                """
+                INSERT INTO sessions (class_id, starts_at, header_label, status, source)
+                VALUES (?, ?, 'ET', 'ended', 'game')
+                """,
+                (int(class_id), starts_at_utc),
+            )
+            sid = int(game.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+            game.conn.execute(
+                """
+                INSERT INTO session_scores (session_id, student_id, present, points)
+                VALUES (?, ?, 1, ?)
+                """,
+                (sid, int(student_id), float(points)),
+            )
+            game.conn.commit()
+        return sid
+
+    def test_late_edits_after_announce_stay_frozen(self) -> None:
+        """Attendance/participation edits in a closed window do not change winners."""
+        from celebration import celebrated_students
+
+        class_id = self._populate(["Student A", "Student B"])
+        ids = self._ids(class_id)
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-08", [ids["Student B"]], {ids["Student B"]: 1})
+        self._log_day(class_id, "2026-10-09", [ids["Student A"]], {ids["Student A"]: 8})
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        board = self._board()
+        self.assertEqual(board["MCF3M"]["names"], ["Student A"])
+        winners_before = self._winner_student_ids(class_id)
+        self.assertEqual(winners_before, [ids["Student A"]])
+        with self.school.game._lock:
+            self.school.game.conn.execute(
+                """
+                UPDATE session_scores
+                SET points = 99, present = 1
+                WHERE student_id = ? AND session_id IN (
+                    SELECT id FROM sessions WHERE class_id = ?
+                )
+                """,
+                (ids["Student B"], class_id),
+            )
+            self.school.game.conn.execute(
+                """
+                UPDATE session_scores SET points = 0
+                WHERE student_id = ? AND session_id IN (
+                    SELECT id FROM sessions WHERE class_id = ?
+                )
+                """,
+                (ids["Student A"], class_id),
+            )
+            self.school.game.conn.commit()
+        board = self._board()
+        self.assertEqual(board["MCF3M"]["names"], ["Student A"])
+        self.assertEqual(self._winner_student_ids(class_id), winners_before)
+        engaged = {
+            r["course"]: r for r in celebrated_students(self.school) if r["card"] == "engaged"
+        }
+        self.assertEqual(engaged["MCF3M"]["student_id"], ids["Student A"])
+
+    def test_delete_cleanup_purges_winners_and_snapshot_cards(self) -> None:
+        """Class and student delete remove stored winners and celebration cards."""
+        import json
+
+        from celebration import SETTING_HELD_CARDS, SETTING_PUBLIC_SNAPSHOT
+
+        class_id = self._populate(["Student A", "Student B"])
+        ids = self._ids(class_id)
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-09", [ids["Student A"]], {ids["Student A"]: 4})
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        self.assertEqual(self._winner_student_ids(class_id), [ids["Student A"]])
+        snap_before = json.loads(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, "{}"))
+        self.assertTrue(any(c.get("course") == "MCF3M" for c in snap_before.get("cards") or []))
+
+        deleted_student = self.client.post(
+            f"/api/classes/{class_id}/students/delete",
+            json={"student_id": ids["Student A"]},
+        )
+        self.assertEqual(deleted_student.status_code, 200, deleted_student.get_json())
+        self.assertEqual(self._winner_student_ids(class_id), [])
+        snap_mid = json.loads(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, "{}"))
+        for card in snap_mid.get("cards") or []:
+            self.assertNotIn(ids["Student A"], [s.get("student_id") for s in card.get("students") or []])
+
+        actor_id = int(
+            self.school.conn.execute(
+                "SELECT id FROM users WHERE role = 'it' ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+        )
+        self.school.delete_staff_permanently(int(self.teacher["id"]), actor_id)
+        with self.school._lock:
+            leftover = self.school.conn.execute(
+                "SELECT COUNT(*) FROM celebration_period_winners WHERE class_id = ?",
+                (class_id,),
+            ).fetchone()[0]
+            periods = self.school.conn.execute(
+                "SELECT COUNT(*) FROM celebration_award_periods WHERE class_id = ?",
+                (class_id,),
+            ).fetchone()[0]
+        self.assertEqual(int(leftover), 0)
+        self.assertEqual(int(periods), 0)
+        snap_after = json.loads(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, "{}"))
+        held_after = self.school.get_school_setting(SETTING_HELD_CARDS, "{}")
+        self.assertFalse(any(c.get("course") == "MCF3M" for c in snap_after.get("cards") or []))
+        self.assertNotIn("MCF3M", held_after or "")
+
+    def test_et_date_boundary_inclusive_across_dst(self) -> None:
+        """Midnight ET sessions use Toronto wall dates inside award windows."""
+        class_id = self._populate(["Student A"])
+        ids = self._ids(class_id)
+        self._insert_utc_session(
+            class_id, ids["Student A"], "2026-10-02T04:00:00+00:00", points=3
+        )
+        self._insert_utc_session(
+            class_id, ids["Student A"], "2026-11-01T04:00:00+00:00", points=7
+        )
+        oct_stats = gather_class_stats_for_window(
+            self.school,
+            class_id,
+            "MCF3M",
+            window_start=datetime(2026, 10, 2),
+            window_end=datetime(2026, 10, 31, 18, 0),
+        )
+        row = next(s for s in oct_stats if int(s["student_id"]) == ids["Student A"])
+        self.assertEqual(int(row["present"]), 1)
+        self.assertEqual(row["points"], 3.0)
+        nov_stats = gather_class_stats_for_window(
+            self.school,
+            class_id,
+            "MCF3M",
+            window_start=datetime(2026, 11, 1),
+            window_end=datetime(2026, 11, 7, 18, 0),
+        )
+        row_nov = next(s for s in nov_stats if int(s["student_id"]) == ids["Student A"])
+        self.assertEqual(int(row_nov["present"]), 1)
+        self.assertEqual(row_nov["points"], 7.0)
+        # Oct 1 23:59 ET must stay out of an Oct 2-started window.
+        class_b = self._populate(["Student B"])
+        ids_b = self._ids(class_b)
+        self._insert_utc_session(
+            class_b, ids_b["Student B"], "2026-10-02T03:59:00+00:00", points=9
+        )
+        edge = gather_class_stats_for_window(
+            self.school,
+            class_b,
+            "MCF3M",
+            window_start=datetime(2026, 10, 2),
+            window_end=datetime(2026, 10, 5, 18, 0),
+        )
+        row_edge = next(s for s in edge if int(s["student_id"]) == ids_b["Student B"])
+        self.assertEqual(int(row_edge["present"]), 0)
+        self.assertEqual(row_edge["points"], 0.0)
 
 if __name__ == "__main__":
     unittest.main()

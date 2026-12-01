@@ -1435,6 +1435,15 @@
       "staff_celebration_award"
     ],
     [
+      "/api/staff/celebrations/announce-preview",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "staff_celebration_announce_preview"
+    ],
+    [
       "/api/staff/celebrations/periods",
       [
         "GET",
