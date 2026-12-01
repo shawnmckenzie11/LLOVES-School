@@ -17,6 +17,7 @@ from sentry_wire import (
     DEFAULT_TRACES_SAMPLE_RATE,
     LIVE_TRACE_SAMPLE_RATE,
     SENTRY_CONNECT_SRC,
+    _scrub_identity,
     before_send,
     environment_name,
     init_flask_sentry,
@@ -403,6 +404,17 @@ console.log("ok");
         )
         self.assertIn("ok", completed.stdout)
 
+
+    def test_scrub_keeps_twelve_hex_email_hash_on_wire(self) -> None:
+        """Staff email_hash stays when it matches the HMAC wire shape."""
+        cleaned = _scrub_identity({"user": {"id": "1", "email_hash": "a1b2c3d4e5f6"}})
+        self.assertEqual(cleaned["user"]["email_hash"], "a1b2c3d4e5f6")
+
+    def test_scrub_redacts_pin_like_email_hash(self) -> None:
+        """A four-digit PIN disguised as email_hash is still scrubbed."""
+        cleaned = _scrub_identity({"user": {"id": "1", "email_hash": "pin 4321"}})
+        self.assertNotIn("4321", str(cleaned))
+        self.assertIn("[redacted]", str(cleaned))
 
     def test_before_send_scrubs_address_and_confirm_field(self) -> None:
         """Address text and confirm fields never leave the process."""

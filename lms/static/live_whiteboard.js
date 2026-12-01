@@ -1,5 +1,10 @@
 import { wireFormativeWhiteboard, colorForOwner, cursorChipInkStyle } from "./whiteboard_formative.js";
-import { drawnBoardImageRect, loadBoardBackgroundImage, safeStudentBoardImageUrl } from "./board_background.js";
+import {
+  loadBoardBackgroundImage,
+  paintBoardLayers,
+  safeBoardImageUrl,
+  safeStudentBoardImageUrl,
+} from "./board_background.js";
 
 const KATEX_LOCAL = "/static/vendor/katex";
 const KATEX_CDN = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist";
@@ -1055,6 +1060,9 @@ export function bindWhiteboard(canvas, opts = {}) {
   let boardImage = null;
   /** @type {HTMLImageElement | null} */
   let boardImageBitmap = null;
+  let questionBackgroundUrl = "";
+  /** @type {HTMLImageElement | null} */
+  let questionBackgroundBitmap = null;
   /** @type {{id: string, x: number, y: number, text: string, color: string, mine: boolean, bold?: boolean, underline?: boolean, script?: string, size?: number}[]} */
   let texts = [];
   let selectedTextId = "";
@@ -1691,19 +1699,45 @@ export function bindWhiteboard(canvas, opts = {}) {
    * Repaint finished ink. Pointer moves do not call this.
    */
   const paintBoardImageLayer = () => {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = "#f5f5f5";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    if (!boardImage || !boardImageBitmap) return;
-    const placed = drawnBoardImageRect(
+    const size = logicalBoardSize(canvas);
+    const studentSpec = boardImage
+      ? { x: boardImage.x, y: boardImage.y, w: boardImage.w, h: boardImage.h }
+      : null;
+    paintBoardLayers(
+      ctx,
       canvas.width,
       canvas.height,
-      logicalW,
-      logicalH,
-      boardImage
+      size.w,
+      size.h,
+      questionBackgroundBitmap,
+      studentSpec,
+      boardImageBitmap
     );
-    if (!placed) return;
-    ctx.drawImage(boardImageBitmap, placed.x, placed.y, placed.w, placed.h);
+    applyTransform(ctx);
+  };
+
+  /**
+   * Load the question art that sits under ink and the student photo.
+   *
+   * @param {unknown} raw Public question ``image_url``.
+   */
+  const setQuestionBackground = (raw) => {
+    const url = safeBoardImageUrl(raw);
+    if (!url) {
+      if (!questionBackgroundUrl && !questionBackgroundBitmap) return;
+      questionBackgroundUrl = "";
+      questionBackgroundBitmap = null;
+      replayCommitted();
+      return;
+    }
+    if (url === questionBackgroundUrl) return;
+    questionBackgroundUrl = url;
+    questionBackgroundBitmap = null;
+    void loadBoardBackgroundImage(url).then((img) => {
+      if (!img || questionBackgroundUrl !== url) return;
+      questionBackgroundBitmap = img;
+      replayCommitted();
+    });
   };
 
   const setBoardImage = (raw, mine = false) => {
@@ -1711,8 +1745,10 @@ export function bindWhiteboard(canvas, opts = {}) {
     if (!url) {
       boardImage = null;
       boardImageBitmap = null;
+      replayCommitted();
       return;
     }
+    const sameUrl = boardImage && boardImage.url === url;
     boardImage = {
       url,
       x: Number(raw.x),
@@ -1721,6 +1757,8 @@ export function bindWhiteboard(canvas, opts = {}) {
       h: Number(raw.h),
       mine: Boolean(mine) || Boolean(raw?.mine),
     };
+    if (!sameUrl) boardImageBitmap = null;
+    replayCommitted();
     void loadBoardBackgroundImage(url).then((img) => {
       if (!img || !boardImage || boardImage.url !== url) return;
       boardImageBitmap = img;
@@ -3046,18 +3084,21 @@ commitEditor();
      */
     importRemote: (view, options = {}) => {
       if (options.collab != null) collab = Boolean(options.collab);
+      let structural = false;
       if (view && typeof view === "object" && "board_image" in view) {
         const raw = view.board_image;
         if (raw && typeof raw === "object") setBoardImage(raw, String(raw.owner || "") === ownerNow());
         else {
           boardImage = null;
           boardImageBitmap = null;
+          replayCommitted();
         }
+        structural = true;
       }
       const textChanged = applyTexts(view);
       const eqChanged = applyEquations(view);
       paintCursors(view?.cursors);
-      let structural = textChanged || eqChanged;
+      structural = structural || textChanged || eqChanged;
       if (collab && Array.isArray(view?.strokes)) {
         structural = mergeRemoteStrokes(view.strokes) || structural;
       }
@@ -3076,6 +3117,7 @@ commitEditor();
       boardImage: boardImage ? { ...boardImage } : null,
     }),
   setBoardImage,
+    setQuestionBackground,
   rememberBoardImageUndo: (item) => {
     if (!item) return;
     rememberUndo("board_image", "board-image", item);
