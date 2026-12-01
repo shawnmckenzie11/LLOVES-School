@@ -229,6 +229,7 @@
         {% endif %}
       </div>
       <p id="award-fresh-toast" class="award-fresh-success" role="status" hidden></p>
+      <p id="award-announced-panel" class="award-fresh-success" role="status" hidden></p>
       <form id="celebrate-form">
         <label class="field" for="celebrate-student">{{ 'Student' if plain_teacher else 'Name' }}</label>
         <select id="celebrate-student" required>
@@ -258,7 +259,7 @@
             <li data-class-id="{{ c.class_id }}"{% if c.shared %} data-shared="1"{% endif %}>{{ c.course }} · {{ c.closing_label }}</li>
             {% endfor %}
           </ul>
-          <p class="award-fresh-restarts">Awards start counting again from today.</p>
+          <p class="award-fresh-restarts">Winners appear on the public board until your next announce.</p>
           <p class="award-fresh-stays">Attendance and participation records stay in each course.</p>
           <div class="end-live-dialog-actions">
             <button type="submit" class="secondary" value="cancel" id="award-fresh-cancel" autofocus>Cancel</button>

@@ -44,15 +44,15 @@ eq(joinCourses(["MCF3M", "MCR3U", "SBI3U"]), "MCF3M, MCR3U and SBI3U", "join thr
 
 // successText
 eq(successText({ value: "all" }), FRESH_COPY.toastAll, "all, nothing skipped");
-eq(successText({ value: "7", name: "MCF3M" }), "Celebrations started fresh for MCF3M. Past records are kept.", "one class");
+eq(successText({ value: "7", name: "MCF3M" }), "Winners announced for MCF3M.", "one class");
 eq(
   successText({ value: "all", started: ["MCF3M"], skipped: ["MCR3U"] }),
-  "Celebrations started fresh for MCF3M. Past records are kept. MCR3U skipped: shared with another teacher's class.",
+  "Winners announced for MCF3M. MCR3U skipped: shared with another teacher's class.",
   "all with one skipped names what started",
 );
 eq(
   successText({ value: "all", started: ["MCF3M"], skipped: ["MCR3U", "SBI3U"] }),
-  "Celebrations started fresh for MCF3M. Past records are kept. MCR3U and SBI3U skipped: shared with other teachers' classes.",
+  "Winners announced for MCF3M. MCR3U and SBI3U skipped: shared with other teachers' classes.",
   "all with two skipped",
 );
 

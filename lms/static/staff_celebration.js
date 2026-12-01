@@ -1,5 +1,12 @@
 import { api, hideError, showError } from "/static/common.js";
-import { FRESH_COPY, errorText, postStartFresh, successText } from "/static/start_fresh_logic.js";
+import {
+  FRESH_COPY,
+  errorText,
+  fetchAnnouncePreview,
+  postStartFresh,
+  previewLineText,
+  successText,
+} from "/static/start_fresh_logic.js";
 
 /**
  * Wire the staff-home Shoutout picker (featured Codename + optional blurb).
@@ -52,7 +59,6 @@ function bindCelebrateForm() {
   }
 }
 
-/** MCK-133 Start fresh copy (Wonder v1). */
 /**
  * LOW-7: bring a message into view (at 390 px it can sit far above).
  * @param {Element | null} el
@@ -61,28 +67,53 @@ function revealMessage(el) {
   if (!el || typeof el.scrollIntoView !== "function") return;
   el.scrollIntoView({ block: "center", behavior: "smooth" });
 }
-const FRESH_TOAST_KEY = "mck133-start-fresh-toast";
+
+const FRESH_TOAST_FLAGS = {
+  all: "mck579-announce-all",
+  one: "mck579-announce-one",
+};
 
 /**
- * Ask in the page's dialog (Cancel / Start fresh); resolves true on confirm.
- * The dialog names the scope and the period each class closes
- * ("MCR3U · Sep 8 – Oct 1, 2026"); Cancel has focus. Falls back to the
- * browser confirm where <dialog> is missing.
+ * Ask in the page's dialog; resolves true on confirm.
  * @param {string} value "all" or a class id
  * @returns {Promise<boolean>}
  */
-function confirmStartFresh(value) {
+async function confirmStartFresh(value) {
   const dialog = document.getElementById("award-fresh-dialog");
-  const rows = dialog ? Array.from(dialog.querySelectorAll("#award-fresh-summary li")) : [];
-  // "All" skips courses shared with another teacher (the server does too).
-  const shown = rows.filter((row) => (value === "all" ? !row.dataset.shared : row.dataset.classId === value));
-  rows.forEach((row) => {
-    row.hidden = !shown.includes(row);
-  });
+  const summary = document.getElementById("award-fresh-summary");
+  const confirmBtn = document.getElementById("award-fresh-confirm");
   if (!(dialog instanceof HTMLDialogElement) || typeof dialog.showModal !== "function") {
-    const scopeLines = shown.map((row) => (row.textContent || "").trim()).join("\n");
-    return Promise.resolve(window.confirm(`${FRESH_COPY.title}\n\n${scopeLines}\n\n${FRESH_COPY.body}`));
+    return Promise.resolve(
+      window.confirm(`${FRESH_COPY.title}\n\n${FRESH_COPY.body}`),
+    );
   }
+  let blocked = false;
+  if (summary) {
+    const payload =
+      value === "all" ? { scope: "all" } : { scope: "class", class_id: Number(value) };
+    try {
+      const preview = await fetchAnnouncePreview(window.fetch.bind(window), payload);
+      const rows = Array.isArray(preview.previews) ? preview.previews : [];
+      const shown =
+        value === "all"
+          ? rows.filter((row) => !row.blocked || row.winners?.length)
+          : rows.filter((row) => String(row.class_id) === String(value));
+      summary.replaceChildren();
+      for (const row of shown) {
+        const item = document.createElement("li");
+        item.dataset.classId = String(row.class_id || "");
+        if (row.blocked) {
+          item.dataset.blocked = "1";
+          blocked = true;
+        }
+        item.textContent = previewLineText(row);
+        summary.appendChild(item);
+      }
+    } catch {
+      // Server-rendered lines stay when preview fails.
+    }
+  }
+  if (confirmBtn) confirmBtn.disabled = blocked;
   return new Promise((resolve) => {
     dialog.returnValue = "";
     dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
@@ -92,38 +123,39 @@ function confirmStartFresh(value) {
   });
 }
 
-/** Show the success toast saved before the reload, once. */
+/** Show the success toast from non-name session flags, once. */
 function showStartFreshToast() {
   const toast = document.getElementById("award-fresh-toast");
+  if (!toast) return;
   let text = "";
   try {
-    text = window.sessionStorage.getItem(FRESH_TOAST_KEY) || "";
-    window.sessionStorage.removeItem(FRESH_TOAST_KEY);
+    if (window.sessionStorage.getItem(FRESH_TOAST_FLAGS.all)) {
+      text = FRESH_COPY.toastAll;
+      window.sessionStorage.removeItem(FRESH_TOAST_FLAGS.all);
+    } else if (window.sessionStorage.getItem(FRESH_TOAST_FLAGS.one)) {
+      text = FRESH_COPY.toastOne.replace("{class}", FRESH_TOAST_FLAGS.one);
+      window.sessionStorage.removeItem(FRESH_TOAST_FLAGS.one);
+    }
   } catch {
     text = "";
   }
-  if (!toast || !text) return;
+  if (!text) return;
   toast.textContent = text;
   toast.hidden = false;
   revealMessage(toast);
 }
 
 /**
- * MCK-133: "Start fresh" restarts the Celebrations award tally for all of
- * this teacher's classes or one class.
+ * MCK-579: monthly announce for one or all classes.
  */
 function bindStartFresh() {
   const button = document.getElementById("award-fresh-go");
   const scope = document.getElementById("award-fresh-scope");
   if (!button || !scope) return;
   showStartFreshToast();
-  // MCK-160 LOW-10: every course is shared, so the server rendered the
-  // control disabled with a reason; never wire it up.
   if (button.dataset.unavailable) return;
   /**
-   * Re-enable the trigger and give it focus back (MCK-160 LOW-9). Native
-   * focus restore skips it while it is still disabled at dialog close.
-   * @param {boolean} [keepScroll] don't scroll (an error was just revealed)
+   * @param {boolean} [keepScroll]
    */
   const release = (keepScroll = false) => {
     busy = false;
@@ -132,15 +164,12 @@ function bindStartFresh() {
   };
   let busy = false;
   button.addEventListener("click", async () => {
-    // LOW-5: one request at a time; disabled before the confirm so a double
-    // click cannot open two dialogs.
     if (busy) return;
     busy = true;
     button.disabled = true;
     const value = scope.value || "all";
     const option = scope.options[scope.selectedIndex];
     const name = (option && option.dataset.className) || "";
-    // The button stays disabled from the first click until the dialog closes.
     let ok = false;
     try {
       ok = await confirmStartFresh(value);
@@ -166,15 +195,27 @@ function bindStartFresh() {
         .filter(Boolean);
       const toast = successText({ value, name, started, skipped });
       try {
-        window.sessionStorage.setItem(FRESH_TOAST_KEY, toast);
+        if (value !== "all" && name) {
+          window.sessionStorage.setItem(FRESH_TOAST_FLAGS.one, name);
+        } else {
+          window.sessionStorage.setItem(FRESH_TOAST_FLAGS.all, "1");
+        }
       } catch {
-        // No storage: reload without the toast.
+        // Reload without toast.
       }
-      window.location.reload();
+      const panel = document.getElementById("award-announced-panel");
+      if (panel) {
+        panel.textContent = FRESH_COPY.announcedPanel;
+        panel.hidden = false;
+      } else {
+        const toastEl = document.getElementById("award-fresh-toast");
+        if (toastEl) {
+          toastEl.textContent = toast;
+          toastEl.hidden = false;
+        }
+      }
+      window.setTimeout(() => window.location.reload(), 400);
     } catch (err) {
-      // Server reasons (a class is running, a shared course) are shown as
-      // sent; HTML pages, proxy text and network errors get Wonder's
-      // generic error (MCK-160 LOW-11).
       showError("#error", errorText(err));
       revealMessage(document.getElementById("error"));
       release(true);
