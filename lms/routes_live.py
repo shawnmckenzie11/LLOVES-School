@@ -135,7 +135,7 @@ def register_live(app, school, shared):
         school: Open school database for this process.
         shared: Helpers used by more than one lane.
     """
-    from school_db import client_json_true
+    from school_db import client_json_true, staff_form_replace_saved
 
     bp = LaneBlueprint('live', __name__)
     try:
@@ -401,7 +401,7 @@ def register_live(app, school, shared):
             return _already_ended_page()
         # Test or Live was chosen at Start. A posted end-time run_mode is ignored.
         live_run = True
-        replace_saved = client_json_true(request.form.get("replace_saved")) or client_json_true(
+        replace_saved = staff_form_replace_saved(request.form.get("replace_saved")) or client_json_true(
             (request.get_json(silent=True) or {}).get("replace_saved")
         )
         try:
@@ -8373,21 +8373,21 @@ def register_live(app, school, shared):
         """
 
         def run(body):
-            """Apply End Game, then save the live class unless preserved."""
+            """Save the live class first, then close the scoring game."""
             chosen = _optional_date(body.get("meeting_date"))
             replace_saved = client_json_true(body.get("replace_saved"))
             school.award_pending_rank_races_for_class(class_id)
-            result = school.game.end_game(class_id, meeting_date=chosen)
             preserve = bool((body or {}).get("preserve_live_session"))
+            live_ended: list[int] = []
             if not preserve:
-                ended = school.end_active_live_sessions_for_class(
+                ended_rows = school.end_active_live_sessions_for_class(
                     class_id,
                     record_participation=True,
                     replace_saved=replace_saved,
                 )
-                result["live_sessions_ended"] = [row["id"] for row in ended]
-            else:
-                result["live_sessions_ended"] = []
+                live_ended = [int(row["id"]) for row in ended_rows if row and row.get("id") is not None]
+            result = school.game.end_game(class_id, meeting_date=chosen)
+            result["live_sessions_ended"] = live_ended
             return result
 
         return _staff_post(class_id, run)

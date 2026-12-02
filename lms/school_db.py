@@ -2369,6 +2369,19 @@ def client_json_true(value: object) -> bool:
     return value is True
 
 
+def staff_form_replace_saved(value: object) -> bool:
+    """Parse ``replace_saved`` on the header End Class HTML form only.
+
+    Accepts JSON boolean true and the form value ``true``. Other routes stay on
+    :func:`client_json_true`.
+    """
+    if client_json_true(value):
+        return True
+    if isinstance(value, str) and value.strip().lower() == "true":
+        return True
+    return False
+
+
 class SlideCountMismatch(ValueError):
     """A re-pulled slide deck does not match the page count fixed at class start.
 
@@ -11738,6 +11751,7 @@ class LovesDB:
             session_id: ``live_class_sessions.id``.
         """
         try:
+            stored = self._stored_teacher_state_dict(int(session_id))
             state = self.live_session_teacher_state_payload(int(session_id))
         except KeyError:
             return
@@ -11758,6 +11772,7 @@ class LovesDB:
         state["fixed_page_count"] = int(count)
         if state.get("page_number") in (None, ""):
             state["page_number"] = 1
+        self._carry_replace_saved_confirmations(stored, state)
         self._write_teacher_state(int(session_id), state)
 
     def save_course_slide_deck(
@@ -38699,6 +38714,24 @@ class SchoolDB(LovesDB):
         _ = (class_id, new_stage)
         return None
 
+    def _stored_teacher_state_dict(self, session_id: int) -> dict[str, Any]:
+        """Return the persisted teacher-state JSON for staff mutations."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT teacher_state_json FROM live_class_sessions WHERE id = ?",
+                (int(session_id),),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"live session {session_id}")
+        raw = row["teacher_state_json"]
+        if not isinstance(raw, str) or not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
     def live_session_teacher_state_payload(
         self, session_id: int
     ) -> dict[str, Any]:
@@ -43361,7 +43394,7 @@ class SchoolDB(LovesDB):
         )
         assign = kwargs.pop("assign", None)
         meet_action = kwargs.pop("meet_action", None)
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self._stored_teacher_state_dict(session_id)
         class_id = int(session_row["class_id"])
         session_is_test = bool(int(session_row.get("is_test") or 0))
         next_module = str(
@@ -43484,6 +43517,7 @@ class SchoolDB(LovesDB):
             self._stamp_page_number_for_legacy_stage(
                 session_id, payload, prev_stage=prev_stage
             )
+        self._carry_replace_saved_confirmations(current, payload)
         written = self._write_teacher_state(session_id, payload)
         if payload.get("page_number") != current.get("page_number"):
             self._sync_slide_index_to_page(
@@ -46573,6 +46607,25 @@ class SchoolDB(LovesDB):
                 (int(class_id), mod, sl),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    @staticmethod
+    def _carry_replace_saved_confirmations(
+        current: dict[str, Any] | None, payload: dict[str, Any]
+    ) -> None:
+        """Keep server-side replace confirms across public teacher-state patches."""
+        if not isinstance(current, dict) or not isinstance(payload, dict):
+            return
+        prior = current.get("replace_saved_slots")
+        if not isinstance(prior, list) or not prior:
+            return
+        merged = [str(row) for row in prior]
+        existing = payload.get("replace_saved_slots")
+        if isinstance(existing, list):
+            for token in existing:
+                key = str(token or "").strip().upper()
+                if key and key not in merged:
+                    merged.append(key)
+        payload["replace_saved_slots"] = merged
 
     def _replace_saved_confirmed_for_slot(
         self, teacher: dict[str, Any] | None, module: str, slot: str

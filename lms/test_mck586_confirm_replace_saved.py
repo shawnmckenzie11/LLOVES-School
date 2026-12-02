@@ -60,6 +60,93 @@ class _Mck586Fixture(unittest.TestCase):
         self.school.close()
         self.tmp.cleanup()
 
+    def _roster_student_id(self) -> int:
+        """First roster student on this class."""
+        row = self.school.conn.execute(
+            "SELECT id FROM students WHERE class_id = ? ORDER BY id LIMIT 1",
+            (int(self.class_id),),
+        ).fetchone()
+        if row is None:
+            raise AssertionError("expected a roster student")
+        return int(row["id"])
+
+    def _leave_one_answer(self, sid: int, *, at: str = "2026-11-05T20:00:00") -> None:
+        """Publish one answered individual item so End captures Lesson Slides."""
+        student_id = self._roster_student_id()
+        payload = {
+            "text": "q0",
+            "type": "mc",
+            "options": [{"text": "A"}],
+            "correct_answer": "A",
+            "key": "A",
+        }
+        with self.school._lock:
+            pid = self.school.conn.execute(
+                """
+                INSERT INTO live_session_prompts (
+                    live_session_id, slide_index, kind, payload, created_at, updated_at
+                ) VALUES (?, 1, 'poll', ?, ?, ?)
+                """,
+                (int(sid), __import__("json").dumps(payload), at, at),
+            ).lastrowid
+            self.school.conn.execute(
+                """
+                INSERT INTO live_session_items (
+                    live_session_id, placement_key, item_id, stage, kind, item_json,
+                    prompt_id, status, publish_mode, response_mode, published_at,
+                    created_at, updated_at
+                ) VALUES (?, 'q0', 'q0', 'round', 'poll', ?, ?, 'closed',
+                          'individual', 'individual', ?, ?, ?)
+                """,
+                (
+                    int(sid),
+                    __import__("json").dumps(payload),
+                    int(pid),
+                    at,
+                    at,
+                    at,
+                ),
+            )
+            self.school.conn.execute(
+                """
+                INSERT INTO live_session_responses (
+                    prompt_id, student_id, response_json, created_at, updated_at
+                ) VALUES (?, ?, '{}', ?, ?)
+                """,
+                (int(pid), student_id, at, at),
+            )
+            self.school.conn.commit()
+
+    def _open_scoring_game(self) -> None:
+        """Open the scoring game so ``/game/end`` is valid."""
+        self.school.game.begin_game(self.class_id)
+        self.school.game.conn.execute(
+            """
+            UPDATE games
+            SET status = 'live'
+            WHERE class_id = ? AND status != 'ended'
+            """,
+            (self.class_id,),
+        )
+        self.school.game.conn.commit()
+
+
+    def _clear_replace_confirmations(self, sid: int) -> None:
+        """Drop server replace confirms (simulates public /state omitting the list)."""
+        stored = self.school._stored_teacher_state_dict(int(sid))
+        stored.pop("replace_saved_slots", None)
+        with self.school._lock:
+            import json
+            self.school.conn.execute(
+                "UPDATE live_class_sessions SET teacher_state_json = ? WHERE id = ?",
+                (json.dumps(stored), int(sid)),
+            )
+            self.school.conn.commit()
+
+    def _stored_teacher(self, sid: int) -> dict:
+        """Persisted teacher JSON (includes server-side replace confirms)."""
+        return self.school._stored_teacher_state_dict(sid)
+
     def _save_real_class(self, module: str, slot: str, ended_utc: str, run_key: str) -> None:
         """Store one real Lesson Slides row."""
         with self.school._lock:
@@ -269,10 +356,44 @@ if (failed.length) { console.error(failed.join("\n")); process.exit(1); }
 class RunLiveReplaceEndClassTests(_Mck586Fixture):
     """QA: replace confirm must persist when the session mints before class_set."""
 
-    def test_early_session_start_replace_saved_via_class_set(self) -> None:
-        """Begin-module start, then class_set with replace_saved, updates the saved row on End."""
-        from school_db import client_json_true
+    def test_start_replace_class_set_then_end_empty_body_updates_row(self) -> None:
+        """HTTP Start confirm + class_set (no flag) + scoring End updates the saved row."""
+        self._save_real_class("M1", "C1", "2026-11-04T20:00:00", "run-m1c1-old")
+        start = self.client.post(
+            f"/api/classes/{self.class_id}/live-session/start",
+            json={
+                "live_module": "M1",
+                "live_slot": "C1",
+                "replace_saved": True,
+            },
+        )
+        self.assertEqual(start.status_code, 200, start.get_data(as_text=True))
+        sid = int(start.get_json()["live_session_id"])
+        patch = self.client.post(
+            f"/api/live-sessions/{sid}/teacher-state",
+            json={"class_set": True},
+        )
+        self.assertEqual(patch.status_code, 200, patch.get_data(as_text=True))
+        stored = self._stored_teacher(sid)
+        self.assertTrue(
+            self.school._replace_saved_confirmed_for_slot(stored, "M1", "C1")
+        )
+        self._leave_one_answer(sid)
+        self._open_scoring_game()
+        run_key = str(self.school.get_live_session(sid).get("run_key") or "")
+        ended = self.client.post(f"/api/classes/{self.class_id}/game/end", json={})
+        self.assertEqual(ended.status_code, 200, ended.get_data(as_text=True))
+        after = dict(
+            self.school.conn.execute(
+                "SELECT run_key FROM lesson_slides_latest WHERE class_id=? AND live_module=? AND live_slot=?",
+                (self.class_id, "M1", "C1"),
+            ).fetchone()
+        )
+        self.assertEqual(after["run_key"], run_key)
+        self.assertNotEqual(after["run_key"], "run-m1c1-old")
 
+    def test_start_replace_begin_module_class_set_then_end_empty_body(self) -> None:
+        """Begin-module mint, replace on class_set, then End without resending replace."""
         self._save_real_class("M1", "C1", "2026-11-04T20:00:00", "run-m1c1-old")
         start = self.client.post(
             f"/api/classes/{self.class_id}/live-session/start",
@@ -280,7 +401,6 @@ class RunLiveReplaceEndClassTests(_Mck586Fixture):
                 "live_module": "M1",
                 "live_slot": "C3",
                 "begin_module": True,
-                "is_test": False,
             },
         )
         self.assertEqual(start.status_code, 200, start.get_data(as_text=True))
@@ -295,14 +415,20 @@ class RunLiveReplaceEndClassTests(_Mck586Fixture):
             },
         )
         self.assertEqual(patch.status_code, 200, patch.get_data(as_text=True))
-        row = self.school.conn.execute(
-            "SELECT run_key FROM lesson_slides_latest WHERE class_id=? AND live_module=? AND live_slot=?",
-            (self.class_id, "M1", "C1"),
-        ).fetchone()
-        self.assertEqual(row["run_key"], "run-m1c1-old")
-        session = self.school.get_live_session(sid)
-        run_key = str(session.get("run_key") or "")
-        self.school.finish_live_class(self.class_id, celebrate=True, live_run=True)
+        follow = self.client.post(
+            f"/api/live-sessions/{sid}/teacher-state",
+            json={"class_set": True},
+        )
+        self.assertEqual(follow.status_code, 200, follow.get_data(as_text=True))
+        stored = self._stored_teacher(sid)
+        self.assertTrue(
+            self.school._replace_saved_confirmed_for_slot(stored, "M1", "C1")
+        )
+        self._leave_one_answer(sid)
+        self._open_scoring_game()
+        run_key = str(self.school.get_live_session(sid).get("run_key") or "")
+        ended = self.client.post(f"/api/classes/{self.class_id}/game/end", json={})
+        self.assertEqual(ended.status_code, 200, ended.get_data(as_text=True))
         after = dict(
             self.school.conn.execute(
                 "SELECT run_key FROM lesson_slides_latest WHERE class_id=? AND live_module=? AND live_slot=?",
@@ -310,7 +436,6 @@ class RunLiveReplaceEndClassTests(_Mck586Fixture):
             ).fetchone()
         )
         self.assertEqual(after["run_key"], run_key)
-        self.assertNotEqual(after["run_key"], "run-m1c1-old")
 
     def test_client_json_true_rejects_yes(self) -> None:
         """Strict replace_saved parsing rejects yes strings."""
@@ -412,6 +537,7 @@ class EndClassKeepOpenTests(_Mck586Fixture):
                 ("2099-01-01T00:00:00", self.class_id, "M1", "C1"),
             )
             self.school.conn.commit()
+        self._clear_replace_confirmations(sid)
         self._leave_one_answer(sid)
         self._open_scoring_game()
         res = self.client.post(f"/api/classes/{self.class_id}/game/end", json={})
@@ -446,6 +572,7 @@ class EndClassKeepOpenTests(_Mck586Fixture):
             )
             self.school.conn.commit()
         self._leave_one_answer(sid)
+        self._clear_replace_confirmations(sid)
         self._open_scoring_game()
         first = self.client.post(f"/api/classes/{self.class_id}/game/end", json={})
         self.assertEqual(first.status_code, 409)
@@ -514,12 +641,83 @@ class EndClassKeepOpenTests(_Mck586Fixture):
                 ("2099-01-01T00:00:00", self.class_id, "M1", "C1"),
             )
             self.school.conn.commit()
+        self._clear_replace_confirmations(sid)
         self._leave_one_answer(sid)
         self.school.game.begin_game(self.class_id)
         res = self.client.post(f"/staff/class/{self.class_id}/end-live")
         self.assertEqual(res.status_code, 409, res.get_data(as_text=True))
         self.assertIn(b"still open", res.data)
         self.assertEqual(self.school.get_live_session(sid).get("status"), "active")
+
+
+class GameEndRetryAfterBlockTests(_Mck586Fixture):
+    """MCK-586: scoring End keeps the game open when capture is blocked."""
+
+    def test_game_end_409_retry_empty_body_succeeds(self) -> None:
+        """First /game/end 409 leaves the game live; the retry closes without reopening."""
+        self._save_real_class("M1", "C1", "2026-11-04T20:00:00", "run-m1c1-old")
+        start = self.client.post(
+            f"/api/classes/{self.class_id}/live-session/start",
+            json={"live_module": "M1", "live_slot": "C1", "replace_saved": True},
+        )
+        self.assertEqual(start.status_code, 200)
+        sid = int(start.get_json()["live_session_id"])
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE lesson_slides_latest SET updated_at=? WHERE class_id=? AND live_module=? AND live_slot=?",
+                ("2099-01-01T00:00:00", self.class_id, "M1", "C1"),
+            )
+            self.school.conn.commit()
+        self._clear_replace_confirmations(sid)
+        self._leave_one_answer(sid)
+        self._open_scoring_game()
+        first = self.client.post(f"/api/classes/{self.class_id}/game/end", json={})
+        self.assertEqual(first.status_code, 409, first.get_data(as_text=True))
+        self.assertEqual(self.school.get_live_session(sid).get("status"), "active")
+        self.school.game.conn.execute(
+            "SELECT status FROM games WHERE class_id=?", (self.class_id,)
+        ).fetchone()
+        row = self.school.game.conn.execute(
+            "SELECT status FROM games WHERE class_id=?", (self.class_id,)
+        ).fetchone()
+        self.assertEqual(str(row[0]), "live")
+        second = self.client.post(
+            f"/api/classes/{self.class_id}/game/end",
+            json={"replace_saved": True},
+        )
+        self.assertEqual(second.status_code, 200, second.get_data(as_text=True))
+        self.assertEqual(self.school.get_live_session(sid).get("status"), "ended")
+
+
+class StaffEndLiveFormReplaceTests(_Mck586Fixture):
+    """Header End Class form posts replace_saved=true."""
+
+    def test_staff_end_live_form_replace_true_succeeds(self) -> None:
+        """HTML form replace_saved=true is accepted on staff end-live only."""
+        self._save_real_class("M1", "C1", "2026-11-04T20:00:00", "run-m1c1-old")
+        start = self.client.post(
+            f"/api/classes/{self.class_id}/live-session/start",
+            json={"live_module": "M1", "live_slot": "C1", "replace_saved": True},
+        )
+        sid = int(start.get_json()["live_session_id"])
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE lesson_slides_latest SET updated_at=? WHERE class_id=? AND live_module=? AND live_slot=?",
+                ("2099-01-01T00:00:00", self.class_id, "M1", "C1"),
+            )
+            self.school.conn.commit()
+        self._leave_one_answer(sid)
+        self._clear_replace_confirmations(sid)
+        self.school.game.begin_game(self.class_id)
+        blocked = self.client.post(f"/staff/class/{self.class_id}/end-live")
+        self.assertEqual(blocked.status_code, 409)
+        self.assertEqual(self.school.get_live_session(sid).get("status"), "active")
+        ok = self.client.post(
+            f"/staff/class/{self.class_id}/end-live",
+            data={"replace_saved": "true"},
+        )
+        self.assertEqual(ok.status_code, 302, ok.get_data(as_text=True))
+        self.assertEqual(self.school.get_live_session(sid).get("status"), "ended")
 
 if __name__ == "__main__":
     unittest.main()
