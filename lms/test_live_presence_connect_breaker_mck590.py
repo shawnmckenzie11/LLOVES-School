@@ -91,10 +91,50 @@ class PresenceConnectBreakerTests(unittest.TestCase):
             self.store._dial_postgres()
         self.assertEqual(connect.call_args.kwargs["connect_timeout"], 2)
 
+    def test_healthy_empty_pool_concurrent_dials(self) -> None:
+        """Cold pool with live Postgres may dial concurrently."""
+        self.store._pool_size = 8
+        self.store._sem = threading.BoundedSemaphore(8)
+        with self.store._idle_lock:
+            self.store._idle.clear()
+        calls = {"n": 0}
+        dial_sync = threading.Barrier(6)
+
+        def live_connect(*_a: Any, **_k: Any) -> _Conn:
+            calls["n"] += 1
+            dial_sync.wait(timeout=5)
+            return _Conn(f"c{calls['n']}")
+
+        circuits: list[LivePresenceCircuitOpen] = []
+        ok: list[int] = []
+        gate = threading.Barrier(6)
+
+        def worker() -> None:
+            gate.wait()
+            try:
+                with self.store._conn() as conn:
+                    conn.execute("SELECT 1")
+                ok.append(1)
+            except LivePresenceCircuitOpen as exc:
+                circuits.append(exc)
+
+        with mock.patch("psycopg.connect", live_connect):
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+        self.assertEqual(circuits, [])
+        self.assertEqual(len(ok), 6)
+        self.assertEqual(calls["n"], 6)
+
     def test_single_flight_dial_while_one_connect_in_flight(self) -> None:
         """Only one thread dials; peers fail fast like the breaker-open path."""
         self.store._pool_size = 8
         self.store._sem = threading.BoundedSemaphore(8)
+        with self.store._breaker_lock:
+            self.store._consecutive_connect_fails = 1
+            self.store._recent_connect_fail_at.append(time.monotonic())
         hold = threading.Event()
         release = threading.Event()
         calls = {"n": 0}

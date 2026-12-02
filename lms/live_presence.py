@@ -611,6 +611,24 @@ class LivePresenceStore:
         if trip:
             self._breaker_trip_open(detail)
 
+    def _dial_singleflight_active(self) -> bool:
+        """Return whether fresh dials must be single-flight.
+
+        After a recent connect failure, only one thread may call
+        ``psycopg.connect`` at a time so peers fail fast during outage
+        onset. A healthy store allows concurrent cold-pool dials.
+        """
+        if not presence_breaker_enabled() or presence_force_open():
+            return False
+        now = time.monotonic()
+        with self._breaker_lock:
+            if self._consecutive_connect_fails > 0:
+                return True
+            cutoff = now - _BREAKER_FAIL_WINDOW_S
+            return any(
+                stamp >= cutoff for stamp in self._recent_connect_fail_at
+            )
+
     def _breaker_record_connect_success(self) -> None:
         """Close the circuit after a fresh dial succeeds."""
         if not presence_breaker_enabled():
@@ -1454,7 +1472,10 @@ class LivePresenceStore:
             raw = self._take_idle()
             if raw is None:
                 own_dial = False
-                if not bypass_breaker:
+                if (
+                    not bypass_breaker
+                    and self._dial_singleflight_active()
+                ):
                     own_dial = self._dial_lock.acquire(blocking=False)
                     if not own_dial:
                         raise LivePresenceCircuitOpen("dial in flight")
