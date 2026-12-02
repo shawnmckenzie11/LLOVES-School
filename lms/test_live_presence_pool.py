@@ -106,6 +106,7 @@ def _bare_store(connect: Any) -> LivePresenceStore:
     store._breaker_open = False
     store._breaker_open_until = 0.0
     store._probe_in_flight = False
+    store._probe_owner = None
     store._probe_lease_until = 0.0
     store._consecutive_connect_fails = 0
     store._recent_connect_fail_at = []

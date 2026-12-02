@@ -216,6 +216,9 @@ def presence_force_open() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+_CONNECT_TIMEOUT_WARNED = False
+
+
 def presence_connect_timeout_seconds() -> int:
     """Whole seconds for ``psycopg.connect(connect_timeout=…)``.
 
@@ -224,10 +227,32 @@ def presence_connect_timeout_seconds() -> int:
     Returns:
         ``LIVE_PG_CONNECT_TIMEOUT``, default 2, minimum 2.
     """
-    return max(
+    global _CONNECT_TIMEOUT_WARNED
+    import os
+
+    raw = os.getenv("LIVE_PG_CONNECT_TIMEOUT", "").strip()
+    used = max(
         _MIN_CONNECT_TIMEOUT_S,
         _env_int("LIVE_PG_CONNECT_TIMEOUT", _DEFAULT_CONNECT_TIMEOUT_S),
     )
+    if raw and not _CONNECT_TIMEOUT_WARNED:
+        warn = False
+        try:
+            parsed = float(raw)
+            if parsed < _MIN_CONNECT_TIMEOUT_S or abs(parsed - used) > 0.001:
+                warn = True
+        except ValueError:
+            warn = True
+        if warn:
+            logger.warning(
+                "LIVE_PG_CONNECT_TIMEOUT=%r uses connect_timeout=%s "
+                "(libpq requires a whole number, minimum %s)",
+                raw,
+                used,
+                _MIN_CONNECT_TIMEOUT_S,
+            )
+        _CONNECT_TIMEOUT_WARNED = True
+    return used
 
 
 def presence_connect_cooldown_seconds() -> float:
@@ -243,12 +268,18 @@ def presence_connect_cooldown_seconds() -> float:
 def presence_retry_after_seconds() -> int:
     """HTTP ``Retry-After`` hint while the connect breaker is open.
 
-    Clients may jitter within ±25% of this value so polls do not align.
+    The value jitters within ±25% of the configured open cooldown so
+    clients do not realign on the same second.
 
     Returns:
         Whole seconds, at least 1.
     """
-    return max(1, int(round(presence_connect_cooldown_seconds())))
+    import random
+
+    base = max(1, int(round(presence_connect_cooldown_seconds())))
+    low = max(1, int(round(base * 0.75)))
+    high = max(low, int(round(base * 1.25)))
+    return random.randint(low, high)
 
 
 def _note_breaker_transition(state: str, detail: str) -> None:
@@ -372,12 +403,7 @@ class _PresenceConnection:
             self.connection = None
             if self._store.connect_breaker_is_open():
                 raise LivePresenceCircuitOpen("circuit open")
-            try:
-                self.connection = self._store._connect()
-            except Exception as dial_exc:
-                if _is_connect_phase_error(dial_exc):
-                    self._store._breaker_record_connect_failure(type(dial_exc).__name__)
-                raise
+            self.connection = self._store._connect()
             return self.connection.execute(query, params, **kwargs)
 
 
@@ -503,6 +529,7 @@ class LivePresenceStore:
         self._breaker_open = False
         self._breaker_open_until = 0.0
         self._probe_in_flight = False
+        self._probe_owner: int | None = None
         self._probe_lease_until = 0.0
         self._consecutive_connect_fails = 0
         self._recent_connect_fail_at: list[float] = []
@@ -524,6 +551,7 @@ class LivePresenceStore:
             self._breaker_open = False
             self._breaker_open_until = 0.0
             self._probe_in_flight = False
+            self._probe_owner = None
             self._probe_lease_until = 0.0
             self._consecutive_connect_fails = 0
             self._recent_connect_fail_at.clear()
@@ -568,44 +596,53 @@ class LivePresenceStore:
             if was_open:
                 _note_breaker_transition("closed", "connect ok")
 
-    def _breaker_acquire_probe(self) -> bool:
+    def _breaker_acquire_probe(self) -> int | None:
         """Reserve the single half-open probe slot.
 
         Returns:
-            True when this thread must release the probe in ``finally``.
+            Owning thread id when this thread must release in ``finally``,
+            else ``None``.
         """
         if not presence_breaker_enabled() or presence_force_open():
-            return False
+            return None
         now = time.monotonic()
+        owner = threading.get_ident()
         with self._breaker_lock:
             if self._probe_in_flight and now > self._probe_lease_until:
                 self._probe_in_flight = False
+                self._probe_owner = None
             if not self._breaker_open:
-                return False
+                return None
             if now < self._breaker_open_until:
                 raise LivePresenceCircuitOpen("circuit open")
             if self._probe_in_flight:
                 raise LivePresenceCircuitOpen("circuit open")
             self._probe_in_flight = True
+            self._probe_owner = owner
             self._probe_lease_until = now + presence_connect_timeout_seconds() + 1
-            return True
+            _note_breaker_transition("half_open", "probe dial")
+            return owner
 
-    def _breaker_release_probe(self) -> None:
-        """Clear the half-open probe lease."""
+    def _breaker_release_probe(self, owner: int | None) -> None:
+        """Clear the half-open probe lease when ``owner`` holds it."""
+        if owner is None:
+            return
         with self._breaker_lock:
-            self._probe_in_flight = False
+            if self._probe_owner == owner:
+                self._probe_in_flight = False
+                self._probe_owner = None
 
-    def _breaker_before_connect(self, *, bypass_breaker: bool) -> bool:
+    def _breaker_before_connect(self, *, bypass_breaker: bool) -> int | None:
         """Fail fast or reserve a probe before ``psycopg.connect``.
 
         Args:
             bypass_breaker: Boot paths skip the breaker entirely.
 
         Returns:
-            Whether this thread owns the half-open probe slot.
+            Probe owner id when this thread must release in ``finally``.
         """
         if bypass_breaker or not presence_breaker_enabled():
-            return False
+            return None
         if presence_force_open():
             raise LivePresenceCircuitOpen("circuit open")
         return self._breaker_acquire_probe()
@@ -1320,6 +1357,9 @@ class LivePresenceStore:
         """
         if not self._sem.acquire(timeout=_POOL_WAIT_SECONDS):
             raise LivePresenceUnavailable("live presence pool busy")
+        if not bypass_breaker and presence_force_open():
+            self._sem.release()
+            raise LivePresenceCircuitOpen("circuit open")
         wrapped: _PresenceConnection | None = None
         try:
             raw = self._take_idle()
@@ -1406,9 +1446,9 @@ class LivePresenceStore:
             LivePresenceCircuitOpen: The connect breaker is open.
             Exception: Driver errors from ``psycopg.connect``.
         """
-        probe_owned = False
+        probe_owner: int | None = None
         try:
-            probe_owned = self._breaker_before_connect(bypass_breaker=bypass_breaker)
+            probe_owner = self._breaker_before_connect(bypass_breaker=bypass_breaker)
             try:
                 import sentry_sdk
             except ImportError:
@@ -1426,8 +1466,8 @@ class LivePresenceStore:
                 self._breaker_record_connect_failure(type(exc).__name__)
             raise
         finally:
-            if probe_owned:
-                self._breaker_release_probe()
+            if probe_owner is not None:
+                self._breaker_release_probe(probe_owner)
 
     def _dial_postgres(self) -> Any:
         """Run ``psycopg.connect`` and set the presence schema.

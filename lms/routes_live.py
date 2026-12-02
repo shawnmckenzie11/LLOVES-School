@@ -5889,6 +5889,13 @@ def register_live(app, school, shared):
             return jsonify({"ok": False, "error": str(exc)}), 403
         except (KeyError, ValueError, FileNotFoundError) as exc:
             return _json_error(exc)
+        except Exception as exc:
+            from app import live_presence_board_retry
+
+            busy = live_presence_board_retry(exc)
+            if busy is not None:
+                return busy
+            raise
         return jsonify(reply)
 
     def _teacher_formative_session(session_id: int):
@@ -6909,6 +6916,13 @@ def register_live(app, school, shared):
                 return jsonify({"ok": False, "error": str(exc)}), 403
             except (KeyError, ValueError, FileNotFoundError) as exc:
                 return _json_error(exc)
+            except Exception as exc:
+                from app import live_presence_board_retry
+
+                busy = live_presence_board_retry(exc)
+                if busy is not None:
+                    return busy
+                raise
             return jsonify(reply)
         student_id, rejected = _student_for_board(session_id)
         if rejected is not None:
@@ -6947,6 +6961,13 @@ def register_live(app, school, shared):
             return jsonify({"ok": False, "error": str(exc)}), 403
         except (KeyError, ValueError, FileNotFoundError) as exc:
             return _json_error(exc)
+        except Exception as exc:
+            from app import live_presence_board_retry
+
+            busy = live_presence_board_retry(exc)
+            if busy is not None:
+                return busy
+            raise
         return jsonify(reply)
 
     @bp.route("/api/classes/<int:class_id>/participation/modules/begin", methods=["POST"])

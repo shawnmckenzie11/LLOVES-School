@@ -51,6 +51,7 @@ def _store(pool_size: int = 2) -> LivePresenceStore:
     store._breaker_open = False
     store._breaker_open_until = 0.0
     store._probe_in_flight = False
+    store._probe_owner = None
     store._probe_lease_until = 0.0
     store._consecutive_connect_fails = 0
     store._recent_connect_fail_at = []
@@ -127,6 +128,8 @@ class PresenceConnectBreakerTests(unittest.TestCase):
 
     def test_one_probe_under_concurrency(self) -> None:
         """Exactly one thread dials after cooldown; others fail fast."""
+        self.store._pool_size = 3
+        self.store._sem = threading.BoundedSemaphore(3)
         calls = {"n": 0}
 
         def fake_connect(*_a: Any, **_k: Any) -> _Conn:
@@ -139,24 +142,25 @@ class PresenceConnectBreakerTests(unittest.TestCase):
                     with self.store._conn():
                         pass
         time.sleep(presence_connect_cooldown_seconds() + 0.05)
+        calls["n"] = 0
         results: list[bool] = []
         gate = threading.Barrier(3)
 
         def worker() -> None:
             gate.wait()
             try:
-                with mock.patch("psycopg.connect", fake_connect):
-                    with self.store._conn():
-                        results.append(True)
+                with self.store._conn():
+                    results.append(True)
             except LivePresenceCircuitOpen:
                 results.append(False)
 
-        threads = [threading.Thread(target=worker) for _ in range(3)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=5)
-        self.assertEqual(calls["n"], 3)
+        with mock.patch("psycopg.connect", fake_connect):
+            threads = [threading.Thread(target=worker) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+        self.assertEqual(calls["n"], 1)
         self.assertEqual(results.count(False), 2)
 
     def test_force_open_killswitch(self) -> None:
@@ -184,6 +188,280 @@ class PresenceConnectBreakerTests(unittest.TestCase):
                     with self.store._conn():
                         pass
         self.assertEqual(calls["n"], 3)
+
+
+class EndLiveClassSessionOrderTests(unittest.TestCase):
+    """Sqlite End always runs; Postgres mark is overlay only."""
+
+    def setUp(self) -> None:
+        """One joined student on sqlite."""
+        import tempfile
+        from pathlib import Path
+
+        from app import create_app
+
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.app = create_app(
+            db_path=root / "lloves.sqlite",
+            data_dir=root,
+            testing=True,
+            live_database_url="",
+        )
+        self.school = self.app.config["SCHOOL_DB"]
+        self.school.activate_from_semester_json()
+        teacher = self.school.register_staff("teacher@gmail.com")
+        offering = self.school.assign_course(
+            teacher_user_id=int(teacher["id"]), ontario_code="MCF3M"
+        )
+        created = self.school.game.create_class(
+            year="2026/27",
+            semester="Semester 1",
+            course_code="MCF3M",
+            days_preset="M/W/F",
+            time_label="2:00pm",
+            codenames=["Maple"],
+            offering_id=int(offering["id"]),
+            teacher_user_id=int(teacher["id"]),
+        )
+        self.class_id = int(created["id"])
+        live = self.school.start_live_class_session(
+            self.class_id, int(teacher["id"])
+        )
+        self.session_id = int(live["id"])
+        client = self.app.test_client()
+        joined = client.post(
+            "/auth/student-code",
+            data={"code": live["session_code"], "name": "Maple"},
+            follow_redirects=False,
+        )
+        self.assertEqual(joined.status_code, 302, joined.get_data(as_text=True)[:200])
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE live_class_sessions SET is_test = 1 WHERE id = ?",
+                (self.session_id,),
+            )
+            self.school.conn.commit()
+
+    def tearDown(self) -> None:
+        """Close sqlite."""
+        tmp = getattr(self, "tmp", None)
+        school = getattr(self, "school", None)
+        if school is not None:
+            school.close()
+        if tmp is not None:
+            tmp.cleanup()
+
+    def _ended_sqlite_state(self) -> tuple[int, int]:
+        """Return catch-up link count and open attendee count."""
+        with self.school._lock:
+            links = self.school.conn.execute(
+                "SELECT id FROM catchup_links WHERE class_id = ?",
+                (self.class_id,),
+            ).fetchall()
+            open_rows = self.school.conn.execute(
+                """
+                SELECT id FROM live_session_attendees
+                WHERE live_session_id = ? AND left_at IS NULL
+                """,
+                (self.session_id,),
+            ).fetchall()
+        return len(links), len(open_rows)
+
+    def test_end_without_presence_overlay(self) -> None:
+        """Sqlite End with no Postgres store still creates catch-up."""
+        self.school.presence = None
+        ended = self.school.end_live_class_session(
+            self.session_id, record_participation=True
+        )
+        self.assertEqual(ended["status"], "ended")
+        links, open_attendees = self._ended_sqlite_state()
+        self.assertEqual(links, 1)
+        self.assertEqual(open_attendees, 0)
+
+    def test_end_sqlite_before_presence_mark(self) -> None:
+        """With Postgres attached, sqlite ends before ``mark_session_ended``."""
+        sqlite_status: list[str] = []
+
+        presence = mock.Mock()
+
+        def mark_ended(session_id: int, ended_at: str) -> None:
+            row = self.school.get_live_session(int(session_id))
+            sqlite_status.append(str(row.get("status")))
+
+        presence.mark_session_ended.side_effect = mark_ended
+        self.school.presence = presence
+        ended = self.school.end_live_class_session(
+            self.session_id, record_participation=True
+        )
+        self.assertEqual(ended["status"], "ended")
+        self.assertEqual(sqlite_status, ["ended"])
+        links, open_attendees = self._ended_sqlite_state()
+        self.assertEqual(links, 1)
+        self.assertEqual(open_attendees, 0)
+        presence.mark_session_ended.assert_called_once()
+
+    def test_end_sqlite_commits_when_presence_mark_fails(self) -> None:
+        """A PG outage after sqlite End still leaves sqlite ended for retry."""
+        presence = mock.Mock()
+        presence.mark_session_ended.side_effect = LivePresenceCircuitOpen("circuit open")
+        self.school.presence = presence
+        with self.assertRaises(LivePresenceCircuitOpen):
+            self.school.end_live_class_session(
+                self.session_id, record_participation=True
+            )
+        row = self.school.get_live_session(self.session_id)
+        self.assertEqual(row["status"], "ended")
+        links, open_attendees = self._ended_sqlite_state()
+        self.assertEqual(links, 1)
+        self.assertEqual(open_attendees, 0)
+
+
+class BoardWriteForceOpenTests(unittest.TestCase):
+    """Board ink POST routes return 503 retry when the breaker is forced open."""
+
+    def setUp(self) -> None:
+        """Joined student, staff, and postgres presence with FORCE_OPEN."""
+        import tempfile
+        from pathlib import Path
+
+        from app import create_app
+        from board_ops import PostgresBoardOps
+        from engagement_events import PostgresEngagementEvents
+
+        self._env = mock.patch.dict(
+            os.environ,
+            {
+                "LIVE_PG_BREAKER_ENABLED": "1",
+                "ALLOW_DEV_VERIFICATION_CODE": "1",
+            },
+            clear=False,
+        )
+        self._env.start()
+        self._forget = mock.patch.object(
+            PostgresBoardOps, "forget_closed_runs", lambda self: None
+        )
+        self._forget.start()
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.app = create_app(
+            db_path=root / "lloves.sqlite",
+            data_dir=root,
+            testing=True,
+            live_database_url="",
+        )
+        self.app.config["PROPAGATE_EXCEPTIONS"] = False
+        self.school = self.app.config["SCHOOL_DB"]
+        self.school.presence = _store(pool_size=4)
+        import school_db as school_db_mod
+
+        with (
+            mock.patch.object(PostgresBoardOps, "ensure_schema", lambda self: None),
+            mock.patch.object(PostgresEngagementEvents, "ensure_schema", lambda self: None),
+            mock.patch.object(
+                school_db_mod.SchoolDB, "_migrate_mck272_whiteboard", lambda self: None
+            ),
+        ):
+            self.school._install_postgres_board_ops(self.school.presence)
+        self.staff = self.app.test_client()
+        self.school.activate_from_semester_json()
+        teacher = self.school.register_staff("teacher@gmail.com")
+        offering = self.school.assign_course(
+            teacher_user_id=int(teacher["id"]), ontario_code="MCF3M"
+        )
+        self.staff.get("/auth/google?portal=staff")
+        self.staff.get("/auth/google/callback?email=teacher@gmail.com&name=T")
+        self.staff.post(
+            "/verify-email",
+            data={
+                "code": self.school.get_user_by_email("teacher@gmail.com")[
+                    "verification_code"
+                ]
+            },
+        )
+        created = self.school.game.create_class(
+            year="2026/27",
+            semester="Semester 1",
+            course_code="MCF3M",
+            days_preset="M/W/F",
+            time_label="2:00pm",
+            codenames=["Maple"],
+            offering_id=int(offering["id"]),
+            teacher_user_id=int(teacher["id"]),
+        )
+        self.class_id = int(created["id"])
+        live = self.school.start_live_class_session(
+            self.class_id, int(teacher["id"])
+        )
+        self.session_id = int(live["id"])
+        self.run_key = str(live.get("run_key") or "")
+        self.student = self.app.test_client()
+        joined = self.student.post(
+            "/auth/student-code",
+            data={"code": live["session_code"], "name": "Maple"},
+            follow_redirects=False,
+        )
+        self.assertEqual(joined.status_code, 302, joined.get_data(as_text=True)[:200])
+        os.environ["LIVE_PG_FORCE_OPEN"] = "1"
+
+    def tearDown(self) -> None:
+        """Close clients and env patches."""
+        self._forget.stop()
+        os.environ.pop("LIVE_PG_FORCE_OPEN", None)
+        self._env.stop()
+        school = getattr(self, "school", None)
+        if school is not None:
+            school.close()
+        tmp = getattr(self, "tmp", None)
+        if tmp is not None:
+            tmp.cleanup()
+
+    def _assert_board_retry(self, rv: Any) -> None:
+        """One board write response is JSON 503 with retry."""
+        body_text = rv.get_data(as_text=True)
+        self.assertEqual(rv.status_code, 503, body_text[:400])
+        self.assertIn("application/json", rv.content_type)
+        self.assertNotIn("Internal Server Error", body_text)
+        self.assertTrue(rv.get_json().get("retry"))
+        self.assertIn("Retry-After", rv.headers)
+
+    def test_student_board_ops_force_open(self) -> None:
+        """Student canvas ops shed as 503 while the breaker is forced open."""
+        rv = self.student.post(
+            "/api/student/board/mine/ops",
+            json={"ops": [], "run_key": self.run_key},
+        )
+        self._assert_board_retry(rv)
+
+    def test_staff_teacher_board_ops_force_open(self) -> None:
+        """Teacher board ops shed as 503 while the breaker is forced open."""
+        rv = self.staff.post(
+            f"/api/live-sessions/{self.session_id}/board/teacher/ops",
+            json={"ops": [], "run_key": self.run_key},
+        )
+        self._assert_board_retry(rv)
+
+    def test_session_student_board_ops_force_open(self) -> None:
+        """Student session-scoped board ops shed as 503."""
+        with self.school._lock:
+            row = self.school.conn.execute(
+                """
+                SELECT student_id FROM live_session_attendees
+                WHERE live_session_id = ? AND student_id IS NOT NULL
+                LIMIT 1
+                """,
+                (self.session_id,),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        access = self.school.student_board_access(
+            self.session_id, int(row["student_id"])
+        )
+        key = access["collab_key"]
+        rv = self.student.post(
+            f"/api/live-sessions/{self.session_id}/board/{key}/ops",
+            json={"ops": [], "run_key": self.run_key},
+        )
+        self._assert_board_retry(rv)
 
 
 class PresenceOutageGuardsTests(unittest.TestCase):

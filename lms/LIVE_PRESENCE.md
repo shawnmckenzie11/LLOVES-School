@@ -31,8 +31,8 @@ Each `LivePresenceStore` keeps a breaker on **fresh** `psycopg.connect` calls (r
 | Variable | Default | Meaning |
 |--|--|--|
 | `LIVE_PG_BREAKER_ENABLED` | `1` | Set `0` / `false` / `off` to disable the breaker (old dial behaviour). Requires a Fly machine restart. |
-| `LIVE_PG_FORCE_OPEN` | unset | Set `1` to force the breaker open for testing or emergency drain. Requires a Fly restart. |
-| `LIVE_PG_CONNECT_TIMEOUT` | `2` | Whole seconds for `connect_timeout` (libpq minimum 2). |
+| `LIVE_PG_FORCE_OPEN` | unset | Set `1` to force the breaker open for testing or emergency drain (hot paths refuse pooled checkouts too). Requires a Fly restart. Boot DDL still dials Postgres with ``bypass_breaker=True``; a machine restart does not come up while Postgres is unreachable, even with this flag set. |
+| `LIVE_PG_CONNECT_TIMEOUT` | `2` | Whole seconds for `connect_timeout`. libpq truncates to whole seconds and floors below 2 (for example `1.5` becomes `2`); the app logs a one-time warning when the env value is not already an integer ≥ 2. |
 | `LIVE_PG_BREAKER_COOLDOWN_S` | `20` | Open-circuit seconds (clamped 15–30) before one half-open probe. |
 
 The breaker trips after **three consecutive** dial failures or **two within ten seconds**. Only connect-phase errors count (timeout, refused, operational dial failures). Query errors such as `UniqueViolation` and pool-busy waits do not trip it. While open, callers get the same retry or degrade paths as today (`LivePresenceCircuitOpen` is a `LivePresenceUnavailable` subclass). Board reads and writes return HTTP 503 with `{retry: true}` and `Retry-After`. End Class propagates presence failures so a teacher can retry instead of seeing success while Postgres still shows the session active.

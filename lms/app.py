@@ -587,6 +587,24 @@ def _json_error(exc: BaseException):
         )
     if isinstance(exc, ValueError):
         return jsonify({"ok": False, "error": str(exc)}), 400
+    from live_presence import (
+        LivePresenceCircuitOpen,
+        LivePresenceUnavailable,
+        note_presence_blip,
+        presence_retry_after_seconds,
+    )
+
+    if isinstance(exc, (LivePresenceUnavailable, LivePresenceCircuitOpen)):
+        note_presence_blip("staff api presence unavailable")
+        response = jsonify(
+            {
+                "ok": False,
+                "error": "Live class storage is busy — try again.",
+                "retry": True,
+            }
+        )
+        response.headers["Retry-After"] = str(presence_retry_after_seconds())
+        return response, 503
     # KeyError, FileNotFoundError, and ValueError are the API contract.
     # Anything else is a fault the handler was hiding behind a JSON 500.
     report_swallowed("json api")

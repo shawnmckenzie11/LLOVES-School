@@ -52119,11 +52119,11 @@ class SchoolDB(LovesDB):
                 replace_saved=bool(replace_saved),
                 raise_on_capture_failure=False,
             )
-        if self.presence is not None:
-            self.presence.mark_session_ended(
-                int(session_id),
-                str(session_row.get("ended_at") or _now()),
-            )
+            if self.presence is not None:
+                self.presence.mark_session_ended(
+                    int(session_id),
+                    str(session_row.get("ended_at") or _now()),
+                )
             return self.get_live_session(session_id)
         now = _now()
         preset = str(session_row.get("ended_at") or "").strip()
