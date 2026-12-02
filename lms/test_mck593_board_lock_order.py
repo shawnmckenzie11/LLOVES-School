@@ -132,7 +132,9 @@ class PostgresBoardWriteConcurrencyTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name) / "school.sqlite"
-        school_conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+        school_conn = sqlite3.connect(
+            path, timeout=30, isolation_level=None, check_same_thread=False
+        )
         school_conn.row_factory = sqlite3.Row
         reserved = threading.Lock()
 
@@ -191,6 +193,21 @@ class PostgresBoardWriteConcurrencyTests(unittest.TestCase):
         self.assertEqual(errors, [])
         expected = workers * per_worker
         self.assertEqual(sorted(seqs), list(range(1, expected + 1)))
+
+
+class PresencePoolSizingTests(unittest.TestCase):
+    """Production pool must cover every gunicorn thread in one worker."""
+
+    def test_presence_pool_size_covers_gunicorn_threads(self) -> None:
+        """``_pool_size`` is at least ``serve_capacity.THREADS`` for board ink."""
+        from unittest.mock import patch
+
+        import serve_capacity as cap
+        from live_presence import LivePresenceStore
+
+        with patch.object(LivePresenceStore, "ensure_schema", lambda self: None):
+            store = LivePresenceStore("postgresql://unused")
+        self.assertGreaterEqual(store._pool_size, cap.THREADS)
 
 
 if __name__ == "__main__":
