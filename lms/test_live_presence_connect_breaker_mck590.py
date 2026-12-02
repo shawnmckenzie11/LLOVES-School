@@ -79,14 +79,17 @@ class PresenceConnectBreakerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._env.stop()
 
-    def test_connect_timeout_minimum_two(self) -> None:
-        """``LIVE_PG_CONNECT_TIMEOUT`` is a whole number, floored at 2."""
+    def test_connect_timeout_defaults_to_one(self) -> None:
+        """Default dial timeout is 1s; env overrides are clamped to at least 1."""
+        os.environ.pop("LIVE_PG_CONNECT_TIMEOUT", None)
+        self.assertEqual(presence_connect_timeout_seconds(), 1)
+        os.environ["LIVE_PG_CONNECT_TIMEOUT"] = "0"
+        self.assertEqual(presence_connect_timeout_seconds(), 1)
         os.environ["LIVE_PG_CONNECT_TIMEOUT"] = "1"
-        self.assertEqual(presence_connect_timeout_seconds(), 2)
         with mock.patch("psycopg.connect") as connect:
             connect.return_value = _Conn("live")
             self.store._dial_postgres()
-        self.assertEqual(connect.call_args.kwargs["connect_timeout"], 2)
+        self.assertEqual(connect.call_args.kwargs["connect_timeout"], 1)
 
     def test_trips_after_two_failures_within_ten_seconds(self) -> None:
         """Two dial failures inside the window open the circuit."""

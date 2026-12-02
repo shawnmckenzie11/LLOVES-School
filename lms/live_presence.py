@@ -26,7 +26,7 @@ _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # PgBouncer ``client_idle_timeout`` on Fly Managed Postgres closes a client
 # that has not issued a query. This pool is LIFO inside each worker.
-# Production is 4 gunicorn workers × 8 threads. The pool matches ``THREADS``
+# Production is 3 gunicorn workers × 8 threads. The pool matches ``THREADS``
 # per worker so a board or heartbeat read is not stuck behind a four-seat cap.
 # Idle connections are recycled before Fly's pooler ``client_idle_timeout``.
 # Recycle anything idle this long before the pooler does.
@@ -36,8 +36,8 @@ _MAX_IDLE_SECONDS = 15.0
 _TCP_USER_TIMEOUT_MS = 8000
 _POOL_WAIT_SECONDS = 2.0
 _PRESENCE_LOG_INTERVAL_S = 10.0
-_DEFAULT_CONNECT_TIMEOUT_S = 2
-_MIN_CONNECT_TIMEOUT_S = 2
+_DEFAULT_CONNECT_TIMEOUT_S = 1
+_MIN_CONNECT_TIMEOUT_S = 1
 _DEFAULT_BREAKER_COOLDOWN_S = 20.0
 _MIN_BREAKER_COOLDOWN_S = 15.0
 _MAX_BREAKER_COOLDOWN_S = 30.0
@@ -235,10 +235,8 @@ _CONNECT_TIMEOUT_WARNED = False
 def presence_connect_timeout_seconds() -> int:
     """Whole seconds for ``psycopg.connect(connect_timeout=…)``.
 
-    libpq floors at 2 seconds.
-
     Returns:
-        ``LIVE_PG_CONNECT_TIMEOUT``, default 2, minimum 2.
+        ``LIVE_PG_CONNECT_TIMEOUT``, default 1, minimum 1.
     """
     global _CONNECT_TIMEOUT_WARNED
     import os
@@ -504,7 +502,7 @@ def _attendee_payload(row: dict[str, Any]) -> dict[str, Any]:
 class LivePresenceStore:
     """Postgres rows for live session status and attendee heartbeats.
 
-    One process checks out a connection per call. Production is four gunicorn
+    One process checks out a connection per call. Production is three gunicorn
     workers and eight threads each; the pool size matches ``serve_capacity.THREADS``
     per worker. Statements are autocommit so a heartbeat
     does not hold a transaction open across the poll. Idle connections are

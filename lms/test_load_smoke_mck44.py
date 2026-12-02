@@ -58,7 +58,7 @@ class LoadSmokeGateTests(unittest.TestCase):
             "worker_restarts": 0,
             "log_worker_timeouts": 0,
             "log_autorestarts": 0,
-            "max_workers": 4,
+            "max_workers": 3,
             "classes": 2,
             "kinds": {"student_state": {"n": 300}, "sse_first_byte": {"n": 20}},
         }
@@ -70,7 +70,7 @@ class LoadSmokeGateTests(unittest.TestCase):
         errors = self.mod.smoke_gate_errors(
             self._summary(),
             max_p95_ms=250,
-            min_workers=4,
+            min_workers=3,
             min_classes=2,
         )
         self.assertEqual(errors, [])
@@ -91,7 +91,7 @@ class LoadSmokeGateTests(unittest.TestCase):
             {"http_p95_ms": 250.0},
             {"worker_restarts": 1},
             {"log_autorestarts": 1},
-            {"max_workers": 3},
+            {"max_workers": 2},
             {"classes": 1},
             {"requests": 0, "kinds": {}},
         ]
@@ -99,7 +99,7 @@ class LoadSmokeGateTests(unittest.TestCase):
             errors = self.mod.smoke_gate_errors(
                 self._summary(**overrides),
                 max_p95_ms=250,
-                min_workers=4,
+                min_workers=3,
                 min_classes=2,
             )
             self.assertTrue(errors, overrides)
