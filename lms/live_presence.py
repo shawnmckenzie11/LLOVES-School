@@ -106,7 +106,13 @@ def ddl_race(exc: BaseException) -> bool:
     return str(code or "") in {"23505", "42P07", "42710"}
 
 
-def apply_locked_ddl(raw: Any, statements: list[str], lock_id: int) -> None:
+def apply_locked_ddl(
+    raw: Any,
+    statements: list[str],
+    lock_id: int,
+    *,
+    trace_base: str = "db.pg.presence",
+) -> None:
     """Run DDL under ``pg_advisory_xact_lock``.
 
     Statements are ``CREATE ... IF NOT EXISTS``, so a second call changes
@@ -117,22 +123,29 @@ def apply_locked_ddl(raw: Any, statements: list[str], lock_id: int) -> None:
         raw: psycopg connection that supports ``transaction()``.
         statements: SQL statements, one each.
         lock_id: Advisory lock key, distinct per schema.
+        trace_base: Static Sentry span label for executes in this DDL pass.
     """
+    try:
+        from sentry_db_trace import traced_pg_execute
+    except ImportError:
+        from lms.sentry_db_trace import traced_pg_execute
+
+    execute = traced_pg_execute
     with raw.transaction():
-        raw.execute("SELECT pg_advisory_xact_lock(%s)", (int(lock_id),))
+        execute(trace_base, raw, "SELECT pg_advisory_xact_lock(%s)", (int(lock_id),))
         for statement in statements:
             sql = statement.strip().rstrip(";")
             if not sql:
                 continue
-            raw.execute("SAVEPOINT ddl_step")
+            execute(trace_base, raw, "SAVEPOINT ddl_step")
             try:
-                raw.execute(sql)
+                execute(trace_base, raw, sql)
             except Exception as exc:
-                raw.execute("ROLLBACK TO SAVEPOINT ddl_step")
+                execute(trace_base, raw, "ROLLBACK TO SAVEPOINT ddl_step")
                 if not ddl_race(exc):
                     raise
             else:
-                raw.execute("RELEASE SAVEPOINT ddl_step")
+                execute(trace_base, raw, "RELEASE SAVEPOINT ddl_step")
 
 
 class LivePresenceUnavailable(Exception):
@@ -393,7 +406,16 @@ class _PresenceConnection:
             or when the error is not a dropped connection.
         """
         try:
+            from sentry_db_trace import trace_pg_call
+        except ImportError:
+            from lms.sentry_db_trace import trace_pg_call
+
+        def run() -> Any:
+            """Execute on the checked-out connection."""
             return self.connection.execute(query, params, **kwargs)
+
+        try:
+            return trace_pg_call("db.pg.presence", "execute", run)
         except Exception as exc:
             if self._retried or not _is_reconnectable(exc):
                 raise
@@ -404,7 +426,12 @@ class _PresenceConnection:
             if self._store.connect_breaker_is_open():
                 raise LivePresenceCircuitOpen("circuit open")
             self.connection = self._store._connect()
-            return self.connection.execute(query, params, **kwargs)
+
+            def retry() -> Any:
+                """Execute on a fresh connection after a pooler drop."""
+                return self.connection.execute(query, params, **kwargs)
+
+            return trace_pg_call("db.pg.presence", "execute", retry)
 
 
 def resolve_live_database_url(explicit: str | None = None) -> str:
@@ -1449,15 +1476,7 @@ class LivePresenceStore:
         probe_owner: int | None = None
         try:
             probe_owner = self._breaker_before_connect(bypass_breaker=bypass_breaker)
-            try:
-                import sentry_sdk
-            except ImportError:
-                conn = self._dial_postgres()
-            else:
-                with sentry_sdk.start_span(
-                    op="db", description="live.presence.connect"
-                ):
-                    conn = self._dial_postgres()
+            conn = self._dial_postgres()
             if not bypass_breaker and presence_breaker_enabled():
                 self._breaker_record_connect_success()
             return conn
@@ -1478,21 +1497,31 @@ class LivePresenceStore:
         import psycopg
         from psycopg.rows import dict_row
 
+        try:
+            from sentry_db_trace import trace_pg_call
+        except ImportError:
+            from lms.sentry_db_trace import trace_pg_call
+
         timeout = presence_connect_timeout_seconds()
-        conn = psycopg.connect(
-            self.dsn,
-            autocommit=True,
-            row_factory=dict_row,
-            connect_timeout=timeout,
-            # Fly's pooled DATABASE_URL goes through PgBouncer (transaction
-            # mode). Prepared statements are not safe on that pool.
-            prepare_threshold=None,
-            keepalives=1,
-            keepalives_idle=30,
-            keepalives_interval=5,
-            keepalives_count=3,
-            tcp_user_timeout=_TCP_USER_TIMEOUT_MS,
-        )
+
+        def open_conn() -> Any:
+            """Open one autocommit psycopg connection on the presence DSN."""
+            return psycopg.connect(
+                self.dsn,
+                autocommit=True,
+                row_factory=dict_row,
+                connect_timeout=timeout,
+                # Fly's pooled DATABASE_URL goes through PgBouncer (transaction
+                # mode). Prepared statements are not safe on that pool.
+                prepare_threshold=None,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=5,
+                keepalives_count=3,
+                tcp_user_timeout=_TCP_USER_TIMEOUT_MS,
+            )
+
+        conn = trace_pg_call("db.pg.presence", "connect", open_conn)
         if self.schema:
             conn.execute(f'SET search_path TO "{self.schema}"')
         return conn
