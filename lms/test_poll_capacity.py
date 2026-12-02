@@ -17,6 +17,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -194,6 +195,15 @@ class ServeCapacityTests(unittest.TestCase):
         store = LivePresenceStore.__new__(LivePresenceStore)
         store._ping_at = 0.0
         store._ping_ok = False
+        store._breaker_lock = threading.Lock()
+        store._breaker_open = False
+        store._breaker_open_until = 0.0
+        store._probe_in_flight = False
+        store._probe_owner = None
+        store._probe_lease_until = 0.0
+        store._consecutive_connect_fails = 0
+        store._recent_connect_fail_at = []
+        store._last_connect_fail_at = 0.0
         self.assertEqual(store.cached_label(), "postgres")
         store._note_checkout(ok=False)
         self.assertEqual(store.cached_label(), "postgres-down")
