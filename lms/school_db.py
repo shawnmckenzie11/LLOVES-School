@@ -11226,6 +11226,7 @@ class LovesDB:
                 (blob, int(session_id)),
             )
             self.conn.commit()
+        self.invalidate_student_live_shared_slices(session_id=int(session_id))
 
     def google_slides_deck(self, session_id: int) -> dict[str, Any] | None:
         """Return the attached Google Slides deck for staff, or None.
@@ -38279,6 +38280,7 @@ class SchoolDB(LovesDB):
                         (encoded, int(session_id)),
                     )
                     self.conn.commit()
+            self.invalidate_student_live_shared_slices(session_id=int(session_id))
             self._persist_live_slot(session_id, slot)
             waiting_room = not self._session_left_waiting_room(session_id)
             if waiting_room and not self.schema_v2_owns_live_stage_questions(session_id):
@@ -38336,6 +38338,7 @@ class SchoolDB(LovesDB):
                     (encoded, int(session_id)),
                 )
                 self.conn.commit()
+            self.invalidate_student_live_shared_slices(session_id=int(session_id))
             self._persist_live_slot(session_id, slot)
             waiting_room = not self._session_left_waiting_room(session_id)
             if waiting_room and not self.schema_v2_owns_live_stage_questions(
@@ -38393,6 +38396,7 @@ class SchoolDB(LovesDB):
                 (encoded, int(session_id)),
             )
             self.conn.commit()
+        self.invalidate_student_live_shared_slices(session_id=int(session_id))
         if challenge is not None:
             self._persist_live_slot(session_id, slot)
             if not self._session_left_waiting_room(session_id) and not self.schema_v2_owns_live_stage_questions(session_id):
@@ -58633,6 +58637,62 @@ class SchoolDB(LovesDB):
             token = str(session_row.get("started_at") or "").strip()
         return token
 
+    def _student_shared_slice_revision(self, session_id: int) -> str:
+        """Revision for shared-slice LRU keys (non-``state_seq`` inputs).
+
+        Reads sqlite directly so mid-build writes cannot serve stale slices
+        from another revision. Board ink stays out of the poll stamp on
+        purpose; whiteboards are not in the shared LRU bundle.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+
+        Returns:
+            Stable colon-joined fingerprint for cache keys and re-checks.
+        """
+        sid = int(session_id)
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT
+                  COALESCE(active_media_json, '') AS active_media_json,
+                  COALESCE(google_slides_json, '') AS google_slides_json,
+                  COALESCE(canvas_sync_json, '') AS canvas_sync_json,
+                  COALESCE(run_key, '') AS run_key,
+                  COALESCE(ended_at, '') AS ended_at,
+                  COALESCE(status, '') AS status,
+                  COALESCE(board_gen, 0) AS board_gen
+                FROM live_class_sessions
+                WHERE id = ?
+                """,
+                (sid,),
+            ).fetchone()
+        if row is None:
+            return "missing"
+        media_fp = _stamp_md5(row["active_media_json"])
+        slides_fp = _stamp_md5(row["google_slides_json"])
+        try:
+            slides_parsed = json.loads(row["google_slides_json"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            slides_parsed = {}
+        slides_rev = 0
+        slides_index = 0
+        if isinstance(slides_parsed, dict):
+            try:
+                slides_rev = int(slides_parsed.get("rev") or 0)
+            except (TypeError, ValueError):
+                slides_rev = 0
+            try:
+                slides_index = int(slides_parsed.get("current_index") or 0)
+            except (TypeError, ValueError):
+                slides_index = 0
+        canvas_fp = _stamp_md5(row["canvas_sync_json"])
+        board_gen = int(row["board_gen"] or 0)
+        return (
+            f"{media_fp}:{slides_fp}:{slides_rev}:{slides_index}:"
+            f"{canvas_fp}:{board_gen}:{row['run_key']}:{row['ended_at']}:{row['status']}"
+        )
+
     def _build_student_shared_live_slices(
         self,
         live_session_id: int,
@@ -58692,23 +58752,6 @@ class SchoolDB(LovesDB):
             live_metadata = self.student_live_class_metadata_for_session(
                 int(live_session_id)
             )
-            shown = str(
-                teacher_state.get("whiteboard_projected_board") or ""
-            ).strip()
-            if shown:
-                class_board = self.whiteboard_class_board(
-                    int(live_session_id),
-                    teacher_state=teacher_state,
-                    session_row=session_row if isinstance(session_row, dict) else None,
-                )
-            else:
-                class_board = None
-            class_boards = self.whiteboard_class_boards(
-                int(live_session_id),
-                teacher_state=teacher_state,
-                session_row=session_row if isinstance(session_row, dict) else None,
-                for_student=True,
-            )
         return {
             "active_media": media,
             "teacher_state": teacher_state,
@@ -58716,8 +58759,6 @@ class SchoolDB(LovesDB):
             "groups": groups,
             "group_controls": group_controls,
             "live_metadata": live_metadata,
-            "class_board": class_board,
-            "class_boards": class_boards,
         }
 
     def _apply_student_shared_live_slices(
@@ -58739,8 +58780,6 @@ class SchoolDB(LovesDB):
         payload["teacher_state"] = dict(shared.get("teacher_state") or {})
         payload["google_slide"] = shared.get("google_slide")
         payload["live_metadata"] = shared.get("live_metadata")
-        payload["class_board"] = shared.get("class_board")
-        payload["class_boards"] = shared.get("class_boards")
         self.apply_student_live_group_projection(
             payload,
             int(live_session_id),
@@ -58859,6 +58898,7 @@ class SchoolDB(LovesDB):
             else ""
         )
         game_id, game_status = self._student_shared_game_key(int(class_id))
+        shared_slice_rev = self._student_shared_slice_revision(int(live_session_id))
         cache_key = make_shared_cache_key(
             class_id=int(class_id),
             session_id=int(live_session_id),
@@ -58870,9 +58910,14 @@ class SchoolDB(LovesDB):
             ),
             game_id=game_id,
             game_status=game_status,
+            shared_slice_rev=shared_slice_rev,
         )
         shared, _cached_bytes = get_student_shared_slices(cache_key)
         if shared is not None and shared_cache_dirty_for_active_build():
+            shared = None
+        if shared is not None and self._student_shared_slice_revision(
+            int(live_session_id)
+        ) != shared_slice_rev:
             shared = None
         if shared is None:
             with _live_span("live.state", "live.state.build.media_teacher"):
@@ -58884,17 +58929,50 @@ class SchoolDB(LovesDB):
             stamp_after = self.live_student_poll_stamp(
                 int(live_session_id), int(class_id), student_id=None
             )
+            slice_rev_after = self._student_shared_slice_revision(int(live_session_id))
+            if slice_rev_after != shared_slice_rev:
+                shared = self._build_student_shared_live_slices(
+                    int(live_session_id),
+                    int(class_id),
+                    session_row if isinstance(session_row, dict) else None,
+                )
+                slice_rev_after = self._student_shared_slice_revision(int(live_session_id))
             if (
                 stamp_after == class_poll_stamp
+                and slice_rev_after == shared_slice_rev
                 and not shared_cache_dirty_for_active_build()
             ):
                 put_student_shared_slices(cache_key, shared)
+        if self._student_shared_slice_revision(int(live_session_id)) != shared_slice_rev:
+            shared = self._build_student_shared_live_slices(
+                int(live_session_id),
+                int(class_id),
+                session_row if isinstance(session_row, dict) else None,
+            )
         with _live_span("live.state", "live.state.build.shared_merge"):
             self._apply_student_shared_live_slices(
                 payload,
                 shared,
                 int(live_session_id),
                 int(class_id),
+            )
+        with _live_span("live.state", "live.state.build.boards"):
+            teacher_state = payload.get("teacher_state")
+            teacher_map = teacher_state if isinstance(teacher_state, dict) else {}
+            shown = str(teacher_map.get("whiteboard_projected_board") or "").strip()
+            if shown:
+                payload["class_board"] = self.whiteboard_class_board(
+                    int(live_session_id),
+                    teacher_state=teacher_map,
+                    session_row=session_row if isinstance(session_row, dict) else None,
+                )
+            else:
+                payload["class_board"] = None
+            payload["class_boards"] = self.whiteboard_class_boards(
+                int(live_session_id),
+                teacher_state=teacher_map,
+                session_row=session_row if isinstance(session_row, dict) else None,
+                for_student=True,
             )
         ensure_poll_budget()
         with _live_span("live.state", "live.state.build.engagement"):

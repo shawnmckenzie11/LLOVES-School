@@ -54,8 +54,6 @@ def _shared_subset(payload: dict[str, Any]) -> dict[str, Any]:
         "groups",
         "group_controls",
         "live_metadata",
-        "class_board",
-        "class_boards",
     )
     return {k: payload.get(k) for k in keys}
 
@@ -250,7 +248,6 @@ class Mck594SharedCacheTests(LiveBackendStateTests):
         sid = int(self.student_ids[0])
         self.school.assemble_student_live_payload(self.session_id, self.class_id, sid)
         self.school.end_live_class_session(self.session_id)
-        clear_student_shared_cache()
         payload = self.school.assemble_student_live_payload(
             self.session_id, self.class_id, sid
         )
@@ -407,6 +404,7 @@ class Mck594ImmutabilityUnitTests(unittest.TestCase):
             run_key="r",
             game_id=1,
             game_status="live",
+            shared_slice_rev="a",
         )
         put_student_shared_slices(
             key,
@@ -501,6 +499,124 @@ class Mck594RawSqlTeacherInvalidationTests(LiveBackendStateTests):
             self.assertEqual(memo.get("live_slot"), "C1")
         finally:
             end_student_live_build()
+
+
+
+class Mck594SharedSliceRevisionTests(LiveBackendStateTests):
+    """Shared LRU keys must track non-``state_seq`` sqlite columns."""
+
+    def test_shared_slice_revision_tracks_active_media_json(self) -> None:
+        before = self.school._student_shared_slice_revision(self.session_id)
+        self.school.set_live_session_active_media(
+            self.session_id,
+            url="/static/lms/media/tests/slice-rev-a.html",
+            title="A",
+        )
+        after = self.school._student_shared_slice_revision(self.session_id)
+        self.assertNotEqual(before, after)
+
+    def test_shared_slice_revision_tracks_google_slides_json(self) -> None:
+        before = self.school._student_shared_slice_revision(self.session_id)
+        self.school._write_google_slides(
+            self.session_id,
+            {
+                "kind": "google_slides",
+                "rev": 99,
+                "current_index": 0,
+                "pages": [
+                    {
+                        "index": 0,
+                        "image_url": "/api/classes/1/slides/test.png",
+                        "published": True,
+                    }
+                ],
+            },
+        )
+        after = self.school._student_shared_slice_revision(self.session_id)
+        self.assertNotEqual(before, after)
+
+    def test_active_media_change_gets_fresh_student_payload(self) -> None:
+        """A new media revision must not reuse the prior LRU row."""
+        self._begin_and_join(2)
+        sid = int(self.student_ids[0])
+        clear_student_shared_cache()
+        self.school.set_live_session_active_media(
+            self.session_id,
+            url="/static/lms/media/tests/cross-a.html",
+            title="A",
+        )
+        first = self.school.assemble_student_live_payload(
+            self.session_id, self.class_id, sid
+        )
+        url_a = (first.get("active_media") or {}).get("url")
+        self.school.set_live_session_active_media(
+            self.session_id,
+            url="/static/lms/media/tests/cross-b.html",
+            title="B",
+        )
+        second = self.school.assemble_student_live_payload(
+            self.session_id, self.class_id, sid
+        )
+        url_b = (second.get("active_media") or {}).get("url")
+        self.assertNotEqual(url_a, url_b)
+        self.assertIn("cross-b.html", str(url_b or ""))
+
+    def test_cross_thread_media_write_during_build_does_not_strand_old_media(self) -> None:
+        """Another thread can change media while a build is in the shared slice."""
+        self._begin_and_join(2)
+        sid = int(self.student_ids[0])
+        clear_student_shared_cache()
+        self.school.set_live_session_active_media(
+            self.session_id,
+            url="/static/lms/media/tests/thread-old.html",
+            title="old",
+        )
+        built = threading.Event()
+        writer_done = threading.Event()
+        errors: list[BaseException] = []
+        original = self.school._build_student_shared_live_slices
+
+        def slow_build(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            slices = original(*args, **kwargs)
+            built.set()
+            writer_done.wait(timeout=5)
+            return slices
+
+        self.school._build_student_shared_live_slices = slow_build  # type: ignore[method-assign]
+
+        def reader() -> None:
+            try:
+                payload = self.school.assemble_student_live_payload(
+                    self.session_id, self.class_id, sid
+                )
+                url = str((payload.get("active_media") or {}).get("url") or "")
+                if "thread-new.html" not in url:
+                    errors.append(
+                        AssertionError(f"expected thread-new.html, got {url!r}")
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def writer() -> None:
+            built.wait(timeout=5)
+            self.school.set_live_session_active_media(
+                self.session_id,
+                url="/static/lms/media/tests/thread-new.html",
+                title="new",
+            )
+            writer_done.set()
+
+        t1 = threading.Thread(target=reader)
+        t2 = threading.Thread(target=writer)
+        t1.start()
+        t2.start()
+        t1.join(timeout=30)
+        t2.join(timeout=30)
+        self.school._build_student_shared_live_slices = original  # type: ignore[method-assign]
+        if errors:
+            raise errors[0]
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
 
 
 if __name__ == "__main__":

@@ -43,8 +43,6 @@ _SHARED_KEYS = frozenset(
         "groups",
         "group_controls",
         "live_metadata",
-        "class_board",
-        "class_boards",
     }
 )
 
@@ -305,7 +303,8 @@ def make_shared_cache_key(
     run_key: str,
     game_id: int,
     game_status: str,
-) -> tuple[int, int, str, int, str, str, int, str]:
+    shared_slice_rev: str,
+) -> tuple[int, int, str, int, str, str, int, str, str]:
     """Build the LRU key for one class-wide student shared snapshot."""
     return (
         int(class_id),
@@ -316,6 +315,7 @@ def make_shared_cache_key(
         str(run_key or ""),
         int(game_id),
         str(game_status or ""),
+        str(shared_slice_rev or ""),
     )
 
 
