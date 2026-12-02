@@ -6272,12 +6272,59 @@ body.staff-shell .end-live-dialog-actions > button {
   justify-content: center;
 }
 body.staff-shell #set-class-saved-dialog,
-body.staff-shell #set-class-override-dialog {
+body.staff-shell #set-class-override-dialog,
+body.staff-shell #set-class-deck-replace-dialog {
   max-width: 28rem;
 }
 body.staff-shell #set-class-saved-dialog .end-live-dialog-actions,
-body.staff-shell #set-class-override-dialog .end-live-dialog-actions {
+body.staff-shell #set-class-override-dialog .end-live-dialog-actions,
+body.staff-shell #set-class-deck-replace-dialog .end-live-dialog-actions {
   flex-wrap: wrap;
+}
+body.staff-shell .live-class-select-wrap {
+  position: relative;
+}
+body.staff-shell .live-slot-switch-popover {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 0.35rem);
+  left: 0;
+  right: 0;
+  max-width: 22rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.12);
+  display: grid;
+  gap: 0.65rem;
+}
+body.staff-shell .live-slot-switch-popover[hidden] {
+  display: none !important;
+}
+body.staff-shell .live-slot-switch-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 650;
+}
+body.staff-shell .live-slot-switch-body {
+  margin: 0;
+  font-size: 0.9rem;
+  color: #334155;
+  line-height: 1.45;
+}
+body.staff-shell .live-slot-switch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+body.staff-shell #live-class-select.is-saved-fallback {
+  outline: 2px solid #f59e0b;
+  outline-offset: 1px;
+}
+body.staff-shell #live-class-select option.is-saved-slot {
+  color: #64748b;
 }
 body.staff-shell .feedback-live-group {
   text-align: center;

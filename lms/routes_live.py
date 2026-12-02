@@ -6,6 +6,10 @@ endpoint names match the routes that were registered on the app.
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 from routes_common import LaneBlueprint
 from app import (
     BoardOpRejected,
@@ -17,6 +21,7 @@ from app import (
     DEFAULT_LIVE_MEDIA_URL,
     DeckCopyLiveConflict,
     DeckReplaceNotConfirmed,
+    SavedClassReplaceNotConfirmed,
     SlideCountMismatch,
     DeleteTestLiveClassConflict,
     EARNED_AVATARS,
@@ -130,6 +135,8 @@ def register_live(app, school, shared):
         school: Open school database for this process.
         shared: Helpers used by more than one lane.
     """
+    from school_db import client_json_true, staff_form_replace_saved
+
     bp = LaneBlueprint('live', __name__)
     try:
         from live_fix import (
@@ -394,14 +401,78 @@ def register_live(app, school, shared):
             return _already_ended_page()
         # Test or Live was chosen at Start. A posted end-time run_mode is ignored.
         live_run = True
-        # The run this request saw as active. If another End closes it
-        # first, this one is a no-op instead of a new column (MCK-72).
-        ended = school.finish_live_class(
-            int(class_id),
-            celebrate=True,
-            run_key=str(active.get("run_key") or "") or None,
-            live_run=live_run,
+        replace_saved = staff_form_replace_saved(request.form.get("replace_saved")) or client_json_true(
+            (request.get_json(silent=True) or {}).get("replace_saved")
         )
+        try:
+            ended = school.finish_live_class(
+                int(class_id),
+                celebrate=True,
+                run_key=str(active.get("run_key") or "") or None,
+                live_run=live_run,
+                replace_saved=replace_saved,
+            )
+        except SavedClassReplaceNotConfirmed as exc:
+            back = url_for("staff_course", class_id=int(class_id), tab="live")
+            body = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Replace saved class?</title>"
+                "<link rel=\"stylesheet\" href=\"/static/lloves.css\"></head>"
+                "<body><div class=\"wrap\"><h1>Could not end class yet</h1>"
+                f"<p class=\"sub\">{html_escape(str(exc))}</p>"
+                "<p class=\"sub\">The class is still open. Replace the saved class or "
+                "pick another class number, then press End Class again.</p>"
+                f"<p><a class=\"btn\" href=\"{html_escape(back)}\">Back to the class</a></p>"
+                "</div></body></html>"
+            )
+            return body, 409, {"Content-Type": "text/html; charset=utf-8"}
+        except ValueError as exc:
+            back = url_for("staff_course", class_id=int(class_id), tab="live")
+            body = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Could not end class</title>"
+                "<link rel=\"stylesheet\" href=\"/static/lloves.css\"></head>"
+                "<body><div class=\"wrap\"><h1>Could not end class</h1>"
+                f"<p class=\"sub\">{html_escape(str(exc))}</p>"
+                "<p class=\"sub\">The class is still open. Fix the issue and press "
+                "End Class again.</p>"
+                f"<p><a class=\"btn\" href=\"{html_escape(back)}\">Back to the class</a></p>"
+                "</div></body></html>"
+            )
+            return body, 400, {"Content-Type": "text/html; charset=utf-8"}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("staff End Class failed class=%s", class_id)
+            back = url_for("staff_course", class_id=int(class_id), tab="live")
+            message = html_escape(str(exc) or "Something went wrong")
+            body = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Could not end class</title>"
+                "<link rel=\"stylesheet\" href=\"/static/lloves.css\"></head>"
+                "<body><div class=\"wrap\"><h1>Could not end class</h1>"
+                f"<p class=\"sub\">{message}</p>"
+                "<p class=\"sub\">The class is still open. Try again in a moment.</p>"
+                f"<p><a class=\"btn\" href=\"{html_escape(back)}\">Back to the class</a></p>"
+                "</div></body></html>"
+            )
+            return body, 409, {"Content-Type": "text/html; charset=utf-8"}
+        if isinstance(ended, dict) and ended.get("save_failed"):
+            back = url_for("staff_course", class_id=int(class_id), tab="live")
+            message = html_escape(str(ended.get("error") or "Could not save the class"))
+            body = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Could not end class</title>"
+                "<link rel=\"stylesheet\" href=\"/static/lloves.css\"></head>"
+                "<body><div class=\"wrap\"><h1>Could not end class</h1>"
+                f"<p class=\"sub\">{message}</p>"
+                "<p class=\"sub\">The class is still open. Try again in a moment.</p>"
+                f"<p><a class=\"btn\" href=\"{html_escape(back)}\">Back to the class</a></p>"
+                "</div></body></html>"
+            )
+            return body, 409, {"Content-Type": "text/html; charset=utf-8"}
         if isinstance(ended, dict) and ended.get("already_ended"):
             return _already_ended_page()
         if isinstance(ended, dict) and ended.get("finish_busy"):
@@ -4679,6 +4750,8 @@ def register_live(app, school, shared):
             "mc_ui",
             "live_slot",
             "live_module",
+            "replace_saved",
+            "replaceSaved",
             "text_ride",
             "question_views",
             "page_id",
@@ -4693,6 +4766,11 @@ def register_live(app, school, shared):
             before_state = None
         try:
             state = school.set_live_session_teacher_state(session_id, **kwargs)
+        except SavedClassReplaceNotConfirmed as exc:
+            return (
+                jsonify({"ok": False, "error": str(exc), "needs_confirm": True}),
+                409,
+            )
         except (KeyError, ValueError) as exc:
             return _json_error(exc)
         emit_session_news(
@@ -7282,6 +7360,24 @@ def register_live(app, school, shared):
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @bp.route("/api/classes/<int:class_id>/set-class/saved-slots")
+    @login_required
+    def api_set_class_saved_slots(class_id: int):
+        """Fresh saved-slot map for replace confirms (MCK-586)."""
+        denied = _require_class_staff(class_id)
+        if denied:
+            return denied
+        picker = school.set_class_picker(int(class_id))
+        response = jsonify(
+            {
+                "ok": True,
+                "saved": picker.get("saved") or {},
+                "saved_meta": picker.get("saved_meta") or {},
+            }
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @bp.route("/api/classes/<int:class_id>/live-session/start", methods=["POST"])
     @login_required
     def api_start_live_session(class_id: int):
@@ -7302,6 +7398,9 @@ def register_live(app, school, shared):
                 from begin_module import BeginModuleRejected
                 from live_begin_prompt import confirm_begin_then_start
 
+                replace_flag = client_json_true(body.get("replace_saved")) or client_json_true(
+                    body.get("replaceSaved")
+                )
                 try:
                     session_row = confirm_begin_then_start(
                         school,
@@ -7311,6 +7410,7 @@ def register_live(app, school, shared):
                         live_slot=body.get("live_slot"),
                         is_test=bool(body.get("is_test")),
                         is_office=bool(body.get("is_office")),
+                        replace_saved=replace_flag,
                         start=_start_live_and_wake,
                     )
                 except BeginModuleRejected as exc:
@@ -7322,6 +7422,8 @@ def register_live(app, school, shared):
                     int(user["id"]),
                     live_module=body.get("live_module"),
                     live_slot=body.get("live_slot"),
+                    replace_saved=client_json_true(body.get("replace_saved"))
+                    or client_json_true(body.get("replaceSaved")),
                 )
             return jsonify(
                 {
@@ -7330,6 +7432,8 @@ def register_live(app, school, shared):
                     "live_session_id": int(session_row["id"]),
                 }
             )
+        except SavedClassReplaceNotConfirmed as exc:
+            return jsonify({"ok": False, "error": str(exc), "needs_confirm": True}), 409
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         except Exception as exc:  # noqa: BLE001
@@ -8269,20 +8373,21 @@ def register_live(app, school, shared):
         """
 
         def run(body):
-            """Apply End Game, then save the live class unless preserved."""
+            """Save the live class first, then close the scoring game."""
             chosen = _optional_date(body.get("meeting_date"))
-            # MCK-171: a Team challenge never stepped to its points pays
-            # before the game day closes.
+            replace_saved = client_json_true(body.get("replace_saved"))
             school.award_pending_rank_races_for_class(class_id)
-            result = school.game.end_game(class_id, meeting_date=chosen)
             preserve = bool((body or {}).get("preserve_live_session"))
+            live_ended: list[int] = []
             if not preserve:
-                ended = school.end_active_live_sessions_for_class(
-                    class_id, record_participation=True
+                ended_rows = school.end_active_live_sessions_for_class(
+                    class_id,
+                    record_participation=True,
+                    replace_saved=replace_saved,
                 )
-                result["live_sessions_ended"] = [row["id"] for row in ended]
-            else:
-                result["live_sessions_ended"] = []
+                live_ended = [int(row["id"]) for row in ended_rows if row and row.get("id") is not None]
+            result = school.game.end_game(class_id, meeting_date=chosen)
+            result["live_sessions_ended"] = live_ended
             return result
 
         return _staff_post(class_id, run)

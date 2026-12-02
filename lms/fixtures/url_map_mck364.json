@@ -769,6 +769,15 @@
       "api_del_session"
     ],
     [
+      "/api/classes/<int:class_id>/set-class/saved-slots",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "api_set_class_saved_slots"
+    ],
+    [
       "/api/classes/<int:class_id>/show-rank",
       [
         "OPTIONS",

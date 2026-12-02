@@ -21,7 +21,7 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 from app import create_app  # noqa: E402
 
 TEST_DECK_LINE = "Test classes use a copy of this deck, so your real deck won't change."
-SUMMARY_EXAMPLE = "Starting test class: Module 2, Class 1, current deck."
+SUMMARY_EXAMPLE = "Starting Live class · MCF3M · M2 · Class 1"
 
 
 class SetClassStartFieldTests(unittest.TestCase):
@@ -36,12 +36,12 @@ const live = setClassStartFields("live");
 const test = setClassStartFields("test");
 const office = setClassStartFields("office");
 const other = setClassStartFields("nope");
-const line = setClassSummaryLine({ mode: "test", module: "M2", slot: "C1", deck: "current" });
-const previous = setClassSummaryLine({ mode: "live", module: "M3", slot: "C3", deck: "previous" });
-const course = setClassSummaryLine({ mode: "live", module: "M1", slot: "C2", deck: "course" });
-const openOffice = setClassSummaryLine({ mode: "office", module: "M3", slot: "O1", deck: "current" });
-const named = setClassSummaryLine({ mode: "live", module: "M1", slot: "C2", deck: "current", slides: "Google Slides" });
-const officeNamed = setClassSummaryLine({ mode: "office", module: "M3", slot: "O1", slides: "Google Slides" });
+const line = setClassSummaryLine({ mode: "test", course: "MCF3M", module: "M2", slot: "C1" });
+const previous = setClassSummaryLine({ mode: "live", course: "MCF3M", module: "M3", slot: "C3" });
+const course = setClassSummaryLine({ mode: "live", course: "MCF3M", module: "M1", slot: "C2" });
+const openOffice = setClassSummaryLine({ mode: "office", course: "MCF3M", module: "M3", slot: "O1" });
+const named = setClassSummaryLine({ mode: "live", course: "MCF3M", module: "M1", slot: "C2" });
+const officeNamed = setClassSummaryLine({ mode: "office", course: "MCF3M", module: "M3", slot: "O1" });
 
 const failed = [];
 function check(cond, message) {
@@ -51,13 +51,13 @@ check(live.kind === "live" && live.run === "live" && live.is_test === false && l
 check(test.kind === "live" && test.run === "live" && test.is_test === false && test.deck === "chip", "MCK-447: test starts live");
 check(office.kind === "office" && office.run === "live" && office.is_test === false && office.deck === "chip", "office");
 check(other.kind === "live" && other.run === "live" && other.is_test === false, "unknown stays live");
-check(line === "Starting live class: Module 2, Class 1, current deck.", line);
+check(line === "Starting Live class · MCF3M · M2 · Class 1", line);
 check(SET_CLASS_START_MODES.join() === "live,office", "MCK-447: two start choices");
-check(previous === "Starting live class: Module 3, Class 3, previous deck.", previous);
-check(course === "Starting live class: Module 1, Class 2, course deck.", course);
-check(openOffice === "Starting open office: Module 3, Open office 1.", openOffice);
-check(named === "Starting live class: Module 1, Class 2, current deck, Google Slides.", named);
-check(officeNamed === "Starting open office: Module 3, Open office 1.", officeNamed);
+check(previous === "Starting Live class · MCF3M · M3 · Class 3", previous);
+check(course === "Starting Live class · MCF3M · M1 · Class 2", course);
+check(openOffice === "Starting Open office · MCF3M · M3 · Open office 1", openOffice);
+check(named === "Starting Live class · MCF3M · M1 · Class 2", named);
+check(officeNamed === "Starting Open office · MCF3M · M3 · Open office 1", officeNamed);
 if (failed.length) {
   console.error(failed.join("\n"));
   process.exit(1);
@@ -156,7 +156,7 @@ class SetClassFlowPageTests(_SetClassPageFixture):
         self.assertNotIn("Session type", html)
         self.assertNotIn(">Run as<", html)
         self.assertNotIn('id="set-class-default-note"', html)
-        self.assertIn("Starting live class:", html)
+        self.assertIn("Starting Live class ·", html)
 
     def test_show_test_students_sits_on_filtered_lists_only(self) -> None:
         """The same switch is in the lists it filters, not under every tab."""
@@ -285,24 +285,27 @@ class SavedSlotConfirmTests(_SetClassPageFixture):
         self.assertIn("data-saved-slots='{\"M4C1\": \"Wed, Nov 4, 3:13 PM\"}'", html)
         self.assertIn('id="set-class-saved-dialog"', html)
         self.assertIn(">Change class number<", html)
-        self.assertIn('value="override"', html)
+        self.assertIn('value="replace"', html)
+        self.assertIn('id="set-class-deck-replace-dialog"', html)
+        self.assertIn('id="live-slot-switch-popover"', html)
 
     def test_conflict_and_prompt_copy(self) -> None:
         """Only a live pick of a saved slot asks; the copy names the slot and time."""
         script = r"""
 import { savedSlotConflict, savedSlotPrompt } from "./static/set_class_mode.js";
 const saved = { M4C1: "Wed, Nov 4, 3:13 PM" };
+const meta = { M4C1: { when: "Wed, Nov 4, 3:13 PM", response_count: 8 } };
 const failed = [];
 function check(cond, message) { if (!cond) failed.push(message); }
-const hit = savedSlotConflict(saved, { mode: "live", module: "m4", slot: "c1" });
-check(hit && hit.module === "M4" && hit.slot === "C1" && hit.when === "Wed, Nov 4, 3:13 PM", "hit");
-check(savedSlotConflict(saved, { mode: "live", module: "M4", slot: "C3" }) === null, "free slot");
-check(savedSlotConflict(saved, { mode: "office", module: "M4", slot: "C1" }) === null, "office");
-check(savedSlotConflict(null, { mode: "live", module: "M4", slot: "C1" }) === null, "no map");
+const hit = savedSlotConflict(saved, meta, { mode: "live", module: "m4", slot: "c1" });
+check(hit && hit.module === "M4" && hit.slot === "C1" && hit.when === "Wed, Nov 4, 3:13 PM" && hit.response_count === 8, "hit");
+check(savedSlotConflict(saved, meta, { mode: "live", module: "M4", slot: "C3" }) === null, "free slot");
+check(savedSlotConflict(saved, meta, { mode: "office", module: "M4", slot: "C1" }) === null, "office");
+check(savedSlotConflict(null, null, { mode: "live", module: "M4", slot: "C1" }) === null, "no map");
 const copy = savedSlotPrompt(hit);
-check(copy.title === "Module 4, Class 1 already has a saved class", copy.title);
-check(copy.body.startsWith("Lesson Slides has a class from Wed, Nov 4, 3:13 PM saved as Module 4, Class 1."), copy.body);
-check(copy.override === "Override M4 C1", copy.override);
+check(copy.title === "M4 · Class 1", copy.title);
+check(copy.body.includes("Wed, Nov 4, 3:13 PM") && copy.body.includes("8 responses"), copy.body);
+check(copy.replace === "Replace saved class", copy.replace);
 if (failed.length) { console.error(failed.join("\n")); process.exit(1); }
 """
         result = subprocess.run(
@@ -320,12 +323,20 @@ if (failed.length) { console.error(failed.join("\n")); process.exit(1); }
         at = js.index('$("set-class-start")?.addEventListener("click"')
         handler = js[at : js.index("});", at)]
         self.assertLess(
-            handler.index("await confirmSavedSlotStart()"),
+            handler.index("await confirmReplaceSaved()"),
             handler.index("reserveLiveSessionOverlay()"),
         )
-        confirm = js[js.index("async function confirmSavedSlotStart") : js.index("function openOfficeNextMap")]
-        self.assertIn('if (choice === "override") return true;', confirm)
+        confirm = js[js.index("async function confirmReplaceSaved") : js.index("async function confirmDeckReplaceDialogIfNeeded")]
+        self.assertIn('if (choice === "replace")', confirm)
+        self.assertIn("pendingReplaceSaved = true", confirm)
         self.assertIn('$("live-class-select")?.focus();', confirm)
+        self.assertIn("refreshSavedSlotsFromServer", js)
+        minted = js[js.index("async function ensureLiveSessionMinted") : js.index("async function applyValidateDateChoice")]
+        self.assertIn("attachPendingReplaceSaved", minted)
+        self.assertIn("flushPendingReplaceSavedToSession", minted)
+        mark = js[js.index("async function markClassSetComplete") : js.index("let deckSeedMode")]
+        self.assertIn("replace_saved", mark)
+        self.assertIn("pendingReplaceSaved", mark)
 
 
 if __name__ == "__main__":
