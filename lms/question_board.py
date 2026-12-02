@@ -2912,6 +2912,9 @@ def delete_question_ink_rows(school: Any, base: str, prompt_id: int) -> str:
             with school._lock:
                 work(school.conn.execute)
         else:
+            from board_student_images import _refuse_school_lock_held
+
+            _refuse_school_lock_held(school)
             boards.purge_exact_question(run_key)
     except QuestionBoardError:
         raise

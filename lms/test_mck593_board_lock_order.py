@@ -356,7 +356,7 @@ class QuitInkRaceTests(unittest.TestCase):
         class_id = int(created["id"])
         live = school.start_live_class_session(class_id, int(teacher["id"]))
         session_id = int(live["id"])
-        run_key = str(live.get("run_key") or "")
+        run_key = school.live_board_run_key(session_id)
         stop = threading.Event()
         ink_errors: list[BaseException] = []
 
@@ -365,7 +365,7 @@ class QuitInkRaceTests(unittest.TestCase):
             while not stop.is_set():
                 try:
                     school.boards.append_ops(
-                        session_id,
+                        run_key,
                         "team:1",
                         owner="burst",
                         client_batch_id=f"burst-{turn}",
@@ -395,9 +395,10 @@ class QuitInkRaceTests(unittest.TestCase):
         self.assertEqual(ink_errors, [])
         self.assertEqual(school.boards.count_generation_ops(run_key), 0)
         live2 = school.start_live_class_session(class_id, int(teacher["id"]))
-        new_key = str(live2.get("run_key") or "")
+        new_session_id = int(live2["id"])
+        new_key = school.live_board_run_key(new_session_id)
         school.boards.append_ops(
-            int(live2["id"]),
+            new_key,
             "team:1",
             owner="after",
             ops=[{"type": "stroke_add", "id": "after", "points": [[0.2, 0.2]]}],
