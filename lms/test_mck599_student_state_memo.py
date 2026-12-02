@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO_ROOT))
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from app import create_app  # noqa: E402
+from live_teacher_state import PUBLISHED_HERE_KEY  # noqa: E402
 from student_live_build_cache import (  # noqa: E402
     begin_student_live_build,
     end_student_live_build,
@@ -329,6 +330,45 @@ class Mck599StudentStateMemoTests(unittest.TestCase):
                     bool(second_flags.get("action")),
                     bool(cached_flags.get("action")),
                 )
+        finally:
+            end_student_live_build()
+
+    def test_published_here_memo_matches_db_after_note(self) -> None:
+        """After _note_published_here, memoized teacher state must match sqlite."""
+        added = self.staff.post(
+            f"/api/staff/class/{self.class_id}/live-lessons/M1/C2/add-question",
+            json={
+                "page_number": 1,
+                "stage": "round",
+                "save_to_bank": False,
+                "type": "mc",
+                "text": "Memo probe",
+                "options": ["A", "B", "C", "D"],
+                "correct_index": 0,
+            },
+        )
+        self.assertLess(added.status_code, 400, added.get_json())
+        placement_id = str(added.get_json()["placement"]["item"]["id"])
+        self.school.ensure_live_session_items(self.session_id)
+        pending = next(
+            row
+            for row in self.school.list_live_session_items(self.session_id)
+            if str(row.get("item_id") or "") == placement_id
+        )
+        begin_student_live_build(self.session_id, self.class_id)
+        try:
+            self.school.live_session_teacher_state_payload(self.session_id)
+            published = self.school.publish_live_session_item(
+                self.session_id, int(pending["id"])
+            )
+            memo = self.school.live_session_teacher_state_payload(self.session_id)
+            db = self.school._build_live_session_teacher_state_payload(self.session_id)
+            self.assertEqual(
+                memo.get(PUBLISHED_HERE_KEY), db.get(PUBLISHED_HERE_KEY)
+            )
+            self.assertIn(
+                int(published["id"]), list(memo.get(PUBLISHED_HERE_KEY) or [])
+            )
         finally:
             end_student_live_build()
 

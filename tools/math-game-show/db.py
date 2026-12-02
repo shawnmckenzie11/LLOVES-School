@@ -6474,6 +6474,9 @@ class GameShowDB:
         ``points_r1`` / ``points_r2`` / ``points_r3`` for the teacher Now
         triple. Team-only ESPN buckets are not in those fields.
 
+        During a student ``/state`` build, memo hits return a cached
+        payload by reference. Treat it as read-only (no in-place mutation).
+
         Args:
             class_id: Classes primary key.
             game_id: Optional specific game (including just-ended).

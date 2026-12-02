@@ -25448,6 +25448,7 @@ class SchoolDB(LovesDB):
                 (json.dumps(stored), int(session_id)),
             )
             self.conn.commit()
+        invalidate_teacher_state(int(session_id))
 
     def _push_card_session_context(
         self, item: dict[str, Any]

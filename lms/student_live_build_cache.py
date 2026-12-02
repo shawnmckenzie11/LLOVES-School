@@ -173,7 +173,9 @@ def memoized_teacher_state(
         compute: Callable that loads public teacher state from sqlite.
 
     Returns:
-        A detached dict safe for callers to mutate.
+        A read-only view for student builds: shallow clones of nested dict/list
+        values. Do not mutate nested blobs in place; top-level keys may be
+        replaced on a copy without affecting the cache.
     """
     frame = _active_frame()
     sid = int(session_id)
@@ -200,7 +202,8 @@ def memoized_game_state(
         compute: Callable that runs the real ``game_state`` implementation.
 
     Returns:
-        Full game-state dict.
+        Cached game-state dict by reference on memo hits. Callers must not
+        mutate the payload or nested structures in place during a student build.
     """
     frame = _active_frame()
     cid = int(class_id)
