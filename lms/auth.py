@@ -496,7 +496,7 @@ def resolve_student_visit_token_for_request(
 
     Student polls hit ``student_required``, ``resolve_student_live_context``,
     and feature gates separately; memoizing here drops duplicate Postgres
-  reads on the same token.
+    ``resolve`` calls on the same token.
 
     Args:
         school: Open ``SchoolDB``.
