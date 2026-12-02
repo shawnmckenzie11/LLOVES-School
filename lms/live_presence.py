@@ -36,6 +36,12 @@ _MAX_IDLE_SECONDS = 15.0
 _TCP_USER_TIMEOUT_MS = 8000
 _POOL_WAIT_SECONDS = 2.0
 _PRESENCE_LOG_INTERVAL_S = 10.0
+_DEFAULT_CONNECT_TIMEOUT_S = 2
+_MIN_CONNECT_TIMEOUT_S = 2
+_DEFAULT_BREAKER_COOLDOWN_S = 20.0
+_MIN_BREAKER_COOLDOWN_S = 15.0
+_MAX_BREAKER_COOLDOWN_S = 30.0
+_BREAKER_FAIL_WINDOW_S = 10.0
 _RECONNECTABLE_ERRORS = frozenset(
     {
         "ProtocolViolation",
@@ -138,6 +144,170 @@ class LivePresenceUnavailable(Exception):
     """
 
 
+class LivePresenceCircuitOpen(LivePresenceUnavailable):
+    """The per-store connect breaker is open; dial was skipped."""
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a positive float from the environment.
+
+    Args:
+        name: Variable name.
+        default: Value when unset or invalid.
+
+    Returns:
+        Parsed seconds or count.
+    """
+    import os
+
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read a positive integer from the environment.
+
+    Args:
+        name: Variable name.
+        default: Value when unset or invalid.
+
+    Returns:
+        Parsed whole number.
+    """
+    import os
+
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def presence_breaker_enabled() -> bool:
+    """Return whether the per-store Postgres connect breaker is active.
+
+    Returns:
+        False only when ``LIVE_PG_BREAKER_ENABLED`` is ``0``/``false``/``off``.
+    """
+    import os
+
+    raw = os.getenv("LIVE_PG_BREAKER_ENABLED", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def presence_force_open() -> bool:
+    """When set, every ``_connect`` fails fast through the breaker path.
+
+    Returns:
+        True when ``LIVE_PG_FORCE_OPEN`` is ``1``/``true``/``on``.
+    """
+    import os
+
+    raw = os.getenv("LIVE_PG_FORCE_OPEN", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def presence_connect_timeout_seconds() -> int:
+    """Whole seconds for ``psycopg.connect(connect_timeout=…)``.
+
+    libpq floors at 2 seconds.
+
+    Returns:
+        ``LIVE_PG_CONNECT_TIMEOUT``, default 2, minimum 2.
+    """
+    return max(
+        _MIN_CONNECT_TIMEOUT_S,
+        _env_int("LIVE_PG_CONNECT_TIMEOUT", _DEFAULT_CONNECT_TIMEOUT_S),
+    )
+
+
+def presence_connect_cooldown_seconds() -> float:
+    """Open-circuit cooldown after the breaker trips.
+
+    Returns:
+        ``LIVE_PG_BREAKER_COOLDOWN_S``, clamped to 15–30, default 20.
+    """
+    value = _env_float("LIVE_PG_BREAKER_COOLDOWN_S", _DEFAULT_BREAKER_COOLDOWN_S)
+    return min(_MAX_BREAKER_COOLDOWN_S, max(_MIN_BREAKER_COOLDOWN_S, value))
+
+
+def presence_retry_after_seconds() -> int:
+    """HTTP ``Retry-After`` hint while the connect breaker is open.
+
+    Clients may jitter within ±25% of this value so polls do not align.
+
+    Returns:
+        Whole seconds, at least 1.
+    """
+    return max(1, int(round(presence_connect_cooldown_seconds())))
+
+
+def _note_breaker_transition(state: str, detail: str) -> None:
+    """Log and breadcrumb a breaker state change once.
+
+    Args:
+        state: ``open``, ``half_open``, or ``closed``.
+        detail: Short reason with no secrets.
+    """
+    logger.warning("live presence connect breaker %s: %s", state, detail)
+    try:
+        import sentry_sdk
+
+        sentry_sdk.add_breadcrumb(
+            category="live_presence",
+            message=f"connect breaker {state}",
+            level="warning",
+            data={"detail": detail},
+        )
+    except Exception:
+        return
+
+
+def reset_connect_breaker_for_tests(store: "LivePresenceStore | None" = None) -> None:
+    """Reset a store breaker in tests. Deprecated no-op without a store."""
+    if store is not None:
+        store.reset_connect_breaker_for_tests()
+
+
+def connect_breaker_is_open(store: "LivePresenceStore") -> bool:
+    """Return whether ``store`` would fail fast on a fresh connect.
+
+    Args:
+        store: Live presence pool.
+    """
+    return store.connect_breaker_is_open()
+
+
+def _is_connect_phase_error(exc: BaseException) -> bool:
+    """True for dial failures that may trip the breaker.
+
+    Args:
+        exc: Error raised from ``psycopg.connect`` or its immediate setup.
+    """
+    name = type(exc).__name__
+    if name in {
+        "ConnectionTimeout",
+        "ConnectionDoesNotExist",
+        "ConnectionFailure",
+        "ConnectionException",
+        "OperationalError",
+        "InterfaceError",
+        "SqlclientUnableToEstablishSqlconnection",
+    }:
+        return True
+    text = str(exc).lower()
+    return "connection refused" in text or "could not connect" in text
+
+
 def note_presence_blip(detail: str) -> None:
     """Log a presence blip at most once every few seconds.
 
@@ -200,7 +370,14 @@ class _PresenceConnection:
             note_presence_blip(f"recycled dead connection ({type(exc).__name__})")
             self._store._close_quietly(self.connection)
             self.connection = None
-            self.connection = self._store._connect()
+            if self._store.connect_breaker_is_open():
+                raise LivePresenceCircuitOpen("circuit open")
+            try:
+                self.connection = self._store._connect()
+            except Exception as dial_exc:
+                if _is_connect_phase_error(dial_exc):
+                    self._store._breaker_record_connect_failure(type(dial_exc).__name__)
+                raise
             return self.connection.execute(query, params, **kwargs)
 
 
@@ -322,7 +499,116 @@ class LivePresenceStore:
         self._ping_at = 0.0
         self._ping_ok = False
         self._closed = False
+        self._breaker_lock = threading.Lock()
+        self._breaker_open = False
+        self._breaker_open_until = 0.0
+        self._probe_in_flight = False
+        self._probe_lease_until = 0.0
+        self._consecutive_connect_fails = 0
+        self._recent_connect_fail_at: list[float] = []
         self.ensure_schema()
+
+    def connect_breaker_is_open(self) -> bool:
+        """Return whether fresh connects would fail fast."""
+        if presence_force_open():
+            return True
+        if not presence_breaker_enabled():
+            return False
+        if self._breaker_open and time.monotonic() < self._breaker_open_until:
+            return True
+        return self._probe_in_flight
+
+    def reset_connect_breaker_for_tests(self) -> None:
+        """Return the store breaker to closed. Tests only."""
+        with self._breaker_lock:
+            self._breaker_open = False
+            self._breaker_open_until = 0.0
+            self._probe_in_flight = False
+            self._probe_lease_until = 0.0
+            self._consecutive_connect_fails = 0
+            self._recent_connect_fail_at.clear()
+
+    def _breaker_trip_open(self, detail: str) -> None:
+        """Open the circuit after trip thresholds are met."""
+        now = time.monotonic()
+        with self._breaker_lock:
+            was_open = self._breaker_open and now < self._breaker_open_until
+            self._breaker_open = True
+            self._breaker_open_until = now + presence_connect_cooldown_seconds()
+            if not was_open:
+                _note_breaker_transition("open", detail)
+
+    def _breaker_record_connect_failure(self, detail: str) -> None:
+        """Count one dial failure and trip when thresholds are met."""
+        if not presence_breaker_enabled() or presence_force_open():
+            return
+        now = time.monotonic()
+        with self._breaker_lock:
+            self._consecutive_connect_fails += 1
+            self._recent_connect_fail_at.append(now)
+            cutoff = now - _BREAKER_FAIL_WINDOW_S
+            self._recent_connect_fail_at = [
+                stamp for stamp in self._recent_connect_fail_at if stamp >= cutoff
+            ]
+            recent = len(self._recent_connect_fail_at)
+            trip = self._consecutive_connect_fails >= 3 or recent >= 2
+        if trip:
+            self._breaker_trip_open(detail)
+
+    def _breaker_record_connect_success(self) -> None:
+        """Close the circuit after a fresh dial succeeds."""
+        if not presence_breaker_enabled():
+            return
+        with self._breaker_lock:
+            was_open = self._breaker_open
+            self._consecutive_connect_fails = 0
+            self._recent_connect_fail_at.clear()
+            self._breaker_open = False
+            self._breaker_open_until = 0.0
+            if was_open:
+                _note_breaker_transition("closed", "connect ok")
+
+    def _breaker_acquire_probe(self) -> bool:
+        """Reserve the single half-open probe slot.
+
+        Returns:
+            True when this thread must release the probe in ``finally``.
+        """
+        if not presence_breaker_enabled() or presence_force_open():
+            return False
+        now = time.monotonic()
+        with self._breaker_lock:
+            if self._probe_in_flight and now > self._probe_lease_until:
+                self._probe_in_flight = False
+            if not self._breaker_open:
+                return False
+            if now < self._breaker_open_until:
+                raise LivePresenceCircuitOpen("circuit open")
+            if self._probe_in_flight:
+                raise LivePresenceCircuitOpen("circuit open")
+            self._probe_in_flight = True
+            self._probe_lease_until = now + presence_connect_timeout_seconds() + 1
+            return True
+
+    def _breaker_release_probe(self) -> None:
+        """Clear the half-open probe lease."""
+        with self._breaker_lock:
+            self._probe_in_flight = False
+
+    def _breaker_before_connect(self, *, bypass_breaker: bool) -> bool:
+        """Fail fast or reserve a probe before ``psycopg.connect``.
+
+        Args:
+            bypass_breaker: Boot paths skip the breaker entirely.
+
+        Returns:
+            Whether this thread owns the half-open probe slot.
+        """
+        if bypass_breaker or not presence_breaker_enabled():
+            return False
+        if presence_force_open():
+            raise LivePresenceCircuitOpen("circuit open")
+        return self._breaker_acquire_probe()
 
     def close(self) -> None:
         """Close pooled connections."""
@@ -386,7 +672,7 @@ class LivePresenceStore:
         schema.
         """
         statements = [part.strip() for part in _DDL.split(";") if part.strip()]
-        with self._conn() as conn:
+        with self._conn(bypass_breaker=True) as conn:
             apply_locked_ddl(conn.connection, statements, PRESENCE_DDL_LOCK)
 
     def delete_session_tree(self, session_id: int) -> int:
@@ -799,12 +1085,16 @@ class LivePresenceStore:
         if fresh:
             return _attendee_payload(attendee)
         session_id = int(attendee["live_session_id"])
-        self.sweep(
-            session_id,
-            except_token=str(attendee.get("visit_token") or ""),
-            stale_s=stale_s,
-            min_interval_s=sweep_interval_s,
-        )
+        try:
+            self.sweep(
+                session_id,
+                except_token=str(attendee.get("visit_token") or ""),
+                stale_s=stale_s,
+                min_interval_s=sweep_interval_s,
+            )
+        except LivePresenceUnavailable:
+            # A Postgres blip is not grounds to mark classmates left.
+            pass
         now = datetime.now().replace(microsecond=0).isoformat()
         token = str(attendee.get("visit_token") or "").strip()
         with self._conn() as conn:
@@ -852,33 +1142,36 @@ class LivePresenceStore:
         stamp = datetime.now().replace(microsecond=0).isoformat()
         now = datetime.now().replace(microsecond=0)
         marked = 0
-        with self._conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, visit_token, last_heartbeat_at, joined_at
-                FROM live_presence_attendees
-                WHERE live_session_id = %s AND left_at IS NULL
-                """,
-                (int(session_id),),
-            ).fetchall()
-            for row in rows:
-                token = str(row.get("visit_token") or "")
-                if skip and token == skip:
-                    continue
-                last = _parse_iso(row.get("last_heartbeat_at") or row.get("joined_at"))
-                if last is None:
-                    continue
-                if (now - last).total_seconds() < stale_s:
-                    continue
-                conn.execute(
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
                     """
-                    UPDATE live_presence_attendees
-                    SET left_at = %s
-                    WHERE id = %s AND left_at IS NULL
+                    SELECT id, visit_token, last_heartbeat_at, joined_at
+                    FROM live_presence_attendees
+                    WHERE live_session_id = %s AND left_at IS NULL
                     """,
-                    (stamp, int(row["id"])),
-                )
-                marked += 1
+                    (int(session_id),),
+                ).fetchall()
+                for row in rows:
+                    token = str(row.get("visit_token") or "")
+                    if skip and token == skip:
+                        continue
+                    last = _parse_iso(row.get("last_heartbeat_at") or row.get("joined_at"))
+                    if last is None:
+                        continue
+                    if (now - last).total_seconds() < stale_s:
+                        continue
+                    conn.execute(
+                        """
+                        UPDATE live_presence_attendees
+                        SET left_at = %s
+                        WHERE id = %s AND left_at IS NULL
+                        """,
+                        (stamp, int(row["id"])),
+                    )
+                    marked += 1
+        except LivePresenceUnavailable:
+            return 0
         return marked
 
     def mark_left(self, attendee_id: int, left_at: str) -> None:
@@ -963,7 +1256,7 @@ class LivePresenceStore:
             )
         if not sessions and not people:
             return 0, 0
-        with self._conn() as conn:
+        with self._conn(bypass_breaker=True) as conn:
             raw = conn.connection
             with raw.transaction():
                 raw.execute(
@@ -1009,12 +1302,15 @@ class LivePresenceStore:
         )
 
     @contextmanager
-    def _conn(self) -> Iterator[_PresenceConnection]:
+    def _conn(self, *, bypass_breaker: bool = False) -> Iterator[_PresenceConnection]:
         """Check out one autocommit connection.
 
         A checkout that has been idle past ``_MAX_IDLE_SECONDS`` is closed
         and replaced. The wrapper retries one statement when the pooler has
         already dropped the socket.
+
+        Args:
+            bypass_breaker: Boot DDL and backfill skip the connect breaker.
 
         Yields:
             A connection wrapper with ``execute``.
@@ -1028,7 +1324,7 @@ class LivePresenceStore:
         try:
             raw = self._take_idle()
             if raw is None:
-                raw = self._connect()
+                raw = self._connect(bypass_breaker=bypass_breaker)
             wrapped = _PresenceConnection(self, raw)
             try:
                 yield wrapped
@@ -1093,8 +1389,48 @@ class LivePresenceStore:
         with self._idle_lock:
             self._idle.append((conn, time.monotonic()))
 
-    def _connect(self) -> Any:
+    def _connect(self, *, bypass_breaker: bool = False) -> Any:
         """Open one autocommit connection on the presence schema.
+
+        Postgres is dialed only after the pool slot is taken and never while
+        ``_idle_lock`` or ``_breaker_lock`` is held.
+
+        Args:
+            bypass_breaker: Boot paths call ``psycopg.connect`` without the
+                breaker.
+
+        Returns:
+            psycopg connection.
+
+        Raises:
+            LivePresenceCircuitOpen: The connect breaker is open.
+            Exception: Driver errors from ``psycopg.connect``.
+        """
+        probe_owned = False
+        try:
+            probe_owned = self._breaker_before_connect(bypass_breaker=bypass_breaker)
+            try:
+                import sentry_sdk
+            except ImportError:
+                conn = self._dial_postgres()
+            else:
+                with sentry_sdk.start_span(
+                    op="db", description="live.presence.connect"
+                ):
+                    conn = self._dial_postgres()
+            if not bypass_breaker and presence_breaker_enabled():
+                self._breaker_record_connect_success()
+            return conn
+        except Exception as exc:
+            if not bypass_breaker and _is_connect_phase_error(exc):
+                self._breaker_record_connect_failure(type(exc).__name__)
+            raise
+        finally:
+            if probe_owned:
+                self._breaker_release_probe()
+
+    def _dial_postgres(self) -> Any:
+        """Run ``psycopg.connect`` and set the presence schema.
 
         Returns:
             psycopg connection.
@@ -1102,11 +1438,12 @@ class LivePresenceStore:
         import psycopg
         from psycopg.rows import dict_row
 
+        timeout = presence_connect_timeout_seconds()
         conn = psycopg.connect(
             self.dsn,
             autocommit=True,
             row_factory=dict_row,
-            connect_timeout=5,
+            connect_timeout=timeout,
             # Fly's pooled DATABASE_URL goes through PgBouncer (transaction
             # mode). Prepared statements are not safe on that pool.
             prepare_threshold=None,

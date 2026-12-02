@@ -44097,7 +44097,14 @@ class SchoolDB(LovesDB):
                 return None
         stored = dict(row) if row else None
         if stored is not None and self.presence is not None:
-            self.presence.mark_left(int(stored["id"]), now)
+            try:
+                self.presence.mark_left(int(stored["id"]), now)
+            except Exception as exc:
+                from live_presence import LivePresenceUnavailable, note_presence_blip
+
+                if not isinstance(exc, LivePresenceUnavailable):
+                    raise
+                note_presence_blip(f"mark left skipped attendee={stored.get('id')}")
             stored = self._apply_presence(stored)
         return stored
 
@@ -52112,11 +52119,11 @@ class SchoolDB(LovesDB):
                 replace_saved=bool(replace_saved),
                 raise_on_capture_failure=False,
             )
-            if self.presence is not None:
-                self.presence.mark_session_ended(
-                    int(session_id),
-                    str(session_row.get("ended_at") or _now()),
-                )
+        if self.presence is not None:
+            self.presence.mark_session_ended(
+                int(session_id),
+                str(session_row.get("ended_at") or _now()),
+            )
             return self.get_live_session(session_id)
         now = _now()
         preset = str(session_row.get("ended_at") or "").strip()

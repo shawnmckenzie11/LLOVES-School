@@ -1601,7 +1601,9 @@ def register_live(app, school, shared):
                     raise
                 note_presence_blip("student live heartbeat skipped")
                 if as_json:
-                    return jsonify(
+                    from live_presence import presence_retry_after_seconds
+
+                    response = jsonify(
                         {
                             "ok": True,
                             "error": "state unavailable",
@@ -1609,6 +1611,8 @@ def register_live(app, school, shared):
                             "retry": True,
                         }
                     )
+                    response.headers["Retry-After"] = str(presence_retry_after_seconds())
+                    return response
                 # HTML reload keeps the session page. Ending the class here
                 # would log the student out because Postgres blinked.
                 return None
@@ -6011,6 +6015,13 @@ def register_live(app, school, shared):
         body = {"ok": False, "error": str(exc)}
         if getattr(exc, "stale_run", False):
             body["stale_run"] = True
+        if status == 503:
+            body["retry"] = True
+            from live_presence import presence_retry_after_seconds
+
+            response = jsonify(body)
+            response.headers["Retry-After"] = str(presence_retry_after_seconds())
+            return response, status
         return jsonify(body), status
 
     @bp.route(
@@ -6102,6 +6113,13 @@ def register_live(app, school, shared):
             return board_write_closed(exc)
         except QuestionBoardError as exc:
             return _question_board_error(exc)
+        except Exception as exc:
+            from app import live_presence_board_retry
+
+            busy = live_presence_board_retry(exc)
+            if busy is not None:
+                return busy
+            raise
         return jsonify({"ok": True})
 
     @bp.route(
@@ -6322,6 +6340,13 @@ def register_live(app, school, shared):
             return board_write_closed(exc)
         except QuestionBoardError as exc:
             return _question_board_error(exc)
+        except Exception as exc:
+            from app import live_presence_board_retry
+
+            busy = live_presence_board_retry(exc)
+            if busy is not None:
+                return busy
+            raise
         return jsonify(reply)
 
     @bp.route(
