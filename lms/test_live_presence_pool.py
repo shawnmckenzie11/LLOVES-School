@@ -219,6 +219,17 @@ class _DownPresence:
         del attendee_id
         raise LivePresenceUnavailable("live presence store unavailable")
 
+    def get_by_ids(
+        self, attendee_ids: list[int] | tuple[int, ...]
+    ) -> dict[str, Any]:
+        """Fail the roster overlay batch.
+
+        Args:
+            attendee_ids: Ignored primary keys.
+        """
+        del attendee_ids
+        raise LivePresenceUnavailable("live presence store unavailable")
+
     def get_by_token(self, token: str) -> dict[str, Any]:
         """Fail the heartbeat lookup.
 

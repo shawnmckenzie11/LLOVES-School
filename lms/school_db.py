@@ -2682,6 +2682,7 @@ class LovesDB:
         self.it_email = it_email.lower().strip()
         self._lock = threading.RLock()
         self._sweep_at: dict[int, float] = {}
+        self._live_state_attendee_reuse_local = threading.local()
         self.presence = None
         self.hot_sqlite_writes = 0
         self._live_database_url = live_database_url
@@ -4285,6 +4286,33 @@ class LovesDB:
                     raise
                 note_presence_blip("presence delete failed")
 
+    _PRESENCE_OVERLAY_KEYS = (
+        "last_heartbeat_at",
+        "left_at",
+        "visit_token",
+        "codename",
+        "unmatched",
+        "participant_uuid",
+    )
+
+    def _merge_presence_overlay(
+        self, row: dict[str, Any], fresh: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Copy heartbeat fields from a presence row onto sqlite attendee data.
+
+        Args:
+            row: Sqlite attendee mapping.
+            fresh: Postgres overlay, or ``None`` when presence has no row.
+
+        Returns:
+            ``row`` with overlay fields replaced when ``fresh`` is set.
+        """
+        if fresh is None:
+            return row
+        for key in self._PRESENCE_OVERLAY_KEYS:
+            row[key] = fresh.get(key)
+        return row
+
     def _apply_presence(self, row: dict[str, Any]) -> dict[str, Any]:
         """Overlay Postgres heartbeat fields onto a sqlite attendee row.
 
@@ -4306,18 +4334,7 @@ class LovesDB:
                 raise
             note_presence_blip(f"overlay skipped attendee={row.get('id')}")
             return row
-        if fresh is None:
-            return row
-        for key in (
-            "last_heartbeat_at",
-            "left_at",
-            "visit_token",
-            "codename",
-            "unmatched",
-            "participant_uuid",
-        ):
-            row[key] = fresh.get(key)
-        return row
+        return self._merge_presence_overlay(row, fresh)
 
     def _ensure_tenant_and_audit_schema(self) -> None:
         """Add tenant + audit tables/columns on DBs created before this schema.
@@ -22229,6 +22246,14 @@ class SchoolDB(LovesDB):
             session_id: ``live_class_sessions.id``.
             present_only: When True, omit attendees with ``left_at`` set.
         """
+        reuse = self._live_state_attendee_frame()
+        if reuse is not None and int(reuse[0]) == int(session_id):
+            cached = reuse[1]
+            if present_only:
+                return [
+                    dict(row) for row in cached if not row.get("left_at")
+                ]
+            return [dict(row) for row in cached]
         sql = """
             SELECT * FROM live_session_attendees
             WHERE live_session_id = ?
@@ -22240,10 +22265,73 @@ class SchoolDB(LovesDB):
         sql += " ORDER BY joined_at ASC, id ASC"
         with self._lock:
             rows = self.conn.execute(sql, (int(session_id),)).fetchall()
-        people = [self._apply_presence(dict(row)) for row in rows]
-        if present_only and self.presence is not None:
+        people = [dict(row) for row in rows]
+        presence = self.presence
+        if presence is not None and people:
+            # One Postgres round trip per list (MCK-592). Rows already marked
+            # left in sqlite still overlay: PG may run ahead on heartbeats and
+            # renames, and ``present_only`` filters after overlay when PG is
+            # the source of truth for ``left_at``.
+            overlay_ids = [
+                int(row["id"])
+                for row in people
+                if row.get("id") not in (None, "")
+            ]
+            fresh_map: dict[int, dict[str, Any]] = {}
+            if overlay_ids:
+                try:
+                    fresh_map = presence.get_by_ids(overlay_ids)
+                except Exception as exc:
+                    from live_presence import (
+                        LivePresenceUnavailable,
+                        note_presence_blip,
+                    )
+
+                    if not isinstance(exc, LivePresenceUnavailable):
+                        raise
+                    note_presence_blip("overlay skipped roster batch")
+                else:
+                    merged: list[dict[str, Any]] = []
+                    for row in people:
+                        if row.get("id") in (None, ""):
+                            merged.append(row)
+                            continue
+                        aid = int(row["id"])
+                        merged.append(
+                            self._merge_presence_overlay(row, fresh_map.get(aid))
+                        )
+                    people = merged
+        if present_only and presence is not None:
             people = [row for row in people if not row.get("left_at")]
-        return people
+        return [dict(row) for row in people]
+
+    def _live_state_attendee_frame(
+        self,
+    ) -> tuple[int, list[dict[str, Any]]] | None:
+        """Return the current thread's live-state attendee reuse frame.
+
+        Returns:
+            ``(session_id, attendee_rows)`` when this thread is building
+            staff live state, else ``None``.
+        """
+        return getattr(self._live_state_attendee_reuse_local, "frame", None)
+
+    def _set_live_state_attendee_frame(
+        self, session_id: int, attendees: list[dict[str, Any]]
+    ) -> None:
+        """Pin one attendee snapshot for nested list calls on this thread only.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            attendees: Rows from the first overlay in this state build.
+        """
+        copies = [dict(row) for row in attendees]
+        self._live_state_attendee_reuse_local.frame = (int(session_id), copies)
+
+    def _clear_live_state_attendee_frame(self) -> None:
+        """Drop the reuse frame for the current thread."""
+        if hasattr(self._live_state_attendee_reuse_local, "frame"):
+            delattr(self._live_state_attendee_reuse_local, "frame")
 
     @emits("present.stale", _ev_stale)
     def sweep_stale_live_attendees(
@@ -57715,6 +57803,36 @@ class SchoolDB(LovesDB):
                 self._publish_restored_team_lock(session_id)
         self.sweep_stale_live_attendees(session_id)
         attendees = self.list_live_session_attendees(session_id)
+        self._set_live_state_attendee_frame(session_id, attendees)
+        try:
+            return self._finish_live_session_state(
+                session_id,
+                session_row,
+                attendees,
+                light=light,
+            )
+        finally:
+            self._clear_live_state_attendee_frame()
+
+    def _finish_live_session_state(
+        self,
+        session_id: int,
+        session_row: dict[str, Any],
+        attendees: list[dict[str, Any]],
+        *,
+        light: bool,
+    ) -> dict[str, Any]:
+        """Assemble the live snapshot after attendees are loaded once.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            session_row: Session sqlite row.
+            attendees: Overlay attendee rows for this session.
+            light: When True, skip cards, metadata, scoreboard, and points.
+
+        Returns:
+            Staff/student live state payload.
+        """
         moods = self.game.today_moods(int(session_row["class_id"]))
         characters = self.game.character_keys(int(session_row["class_id"]))
         public_rows: list[dict[str, Any]] = []

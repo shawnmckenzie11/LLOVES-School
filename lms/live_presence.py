@@ -696,6 +696,37 @@ class LivePresenceStore:
             ).fetchone()
         return _attendee_payload(row) if row else None
 
+    def get_by_ids(
+        self, attendee_ids: list[int] | tuple[int, ...]
+    ) -> dict[int, dict[str, Any]]:
+        """Return attendee overlays keyed by ``live_presence_attendees.id``.
+
+        One checkout serves the whole roster instead of one per row (MCK-592).
+
+        Args:
+            attendee_ids: ``live_session_attendees.id`` values to load.
+
+        Returns:
+            ``{id: attendee_payload}`` for rows Postgres has.
+        """
+        ids = [int(aid) for aid in attendee_ids if aid not in (None, "")]
+        if not ids:
+            return {}
+        marks = ",".join(["%s"] * len(ids))
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM live_presence_attendees
+                WHERE id IN ({marks})
+                """,
+                tuple(ids),
+            ).fetchall()
+        out: dict[int, dict[str, Any]] = {}
+        for row in rows or []:
+            item = _attendee_payload(row)
+            out[int(item["id"])] = item
+        return out
+
     def present_count(self, session_id: int) -> int:
         """Count attendees with no ``left_at`` in this session.
 

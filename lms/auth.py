@@ -486,6 +486,67 @@ def school_db() -> SchoolDB:
     return db
 
 
+def resolve_student_visit_token_for_request(
+    school: Any,
+    token: str,
+    *,
+    allow_left: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve a visit token at most once per HTTP request (MCK-592).
+
+    Student polls hit ``student_required``, ``resolve_student_live_context``,
+    and feature gates separately; memoizing here drops duplicate Postgres
+    ``resolve`` calls on the same token.
+
+    Args:
+        school: Open ``SchoolDB``.
+        token: ``live_session_attendees.visit_token``.
+        allow_left: When True, include attendees already marked left.
+
+    Returns:
+        A read-only copy with the same shape as
+        :meth:`SchoolDB.resolve_student_visit_token`.
+    """
+    from flask import request
+
+    cleaned = (token or "").strip()
+    if not cleaned:
+        return None
+    if not has_request_context():
+        return school.resolve_student_visit_token(cleaned, allow_left=allow_left)
+    memo_key = "lloves.mck592.visit_token_cache"
+    cache = request.environ.get(memo_key)
+    if cache is None:
+        cache = {}
+        request.environ[memo_key] = cache
+    key = (cleaned, bool(allow_left))
+    if key in cache:
+        return _copy_resolved_visit_token(cache[key])
+    resolved = school.resolve_student_visit_token(cleaned, allow_left=allow_left)
+    cache[key] = resolved
+    return _copy_resolved_visit_token(resolved)
+
+
+def _copy_resolved_visit_token(
+    resolved: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return a shallow copy so callers cannot mutate the request memo.
+
+    Args:
+        resolved: ``resolve_student_visit_token`` payload, or ``None``.
+    """
+    if resolved is None:
+        return None
+    attendee = resolved.get("attendee")
+    session_row = resolved.get("session")
+    item = dict(resolved)
+    if isinstance(attendee, dict):
+        item["attendee"] = dict(attendee)
+    if isinstance(session_row, dict):
+        item["session"] = dict(session_row)
+    return item
+
+
 def _tap_staff_class_list(db: SchoolDB, live_session_id: int, student_id: Any) -> None:
     """Wake the staff LiveNewsWire so ClassList repaints on a student join.
 
@@ -805,8 +866,8 @@ def student_required(f: Callable) -> Callable:
         token = visit_token_from_request()
         if token:
             try:
-                resolved = school_db().resolve_student_visit_token(
-                    token, allow_left=True
+                resolved = resolve_student_visit_token_for_request(
+                    school_db(), token, allow_left=True
                 )
             except Exception as exc:
                 from live_presence import LivePresenceUnavailable, note_presence_blip
@@ -2282,7 +2343,9 @@ def register_auth_routes(app: Flask) -> None:
 
         if blocked:
             resumed = (
-                db.resolve_student_visit_token(resume_token, allow_left=True)
+                resolve_student_visit_token_for_request(
+                    db, resume_token, allow_left=True
+                )
                 if resume_token
                 else None
             )
@@ -2393,8 +2456,8 @@ def register_auth_routes(app: Flask) -> None:
 
         live_session = known_session
         if live_session is None and resume_token:
-            resolved = db.resolve_student_visit_token(
-                resume_token, allow_left=True
+            resolved = resolve_student_visit_token_for_request(
+                db, resume_token, allow_left=True
             )
             if resolved is not None:
                 live_session = resolved["session"]

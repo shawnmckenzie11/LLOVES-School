@@ -1335,7 +1335,11 @@ def _student_dashboard_redirect_if_live(school: SchoolDB, class_id: int, student
             token = str(attendee.get("visit_token") or "")
     if token:
         try:
-            resolved = school.resolve_student_visit_token(token, allow_left=True)
+            from auth import resolve_student_visit_token_for_request
+
+            resolved = resolve_student_visit_token_for_request(
+                school, token, allow_left=True
+            )
         except Exception:
             report_swallowed("student visit token")
             resolved = None

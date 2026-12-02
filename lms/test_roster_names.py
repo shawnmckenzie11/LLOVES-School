@@ -98,6 +98,19 @@ class _Presence:
         found = self.by_id.get(int(attendee_id))
         return dict(found) if found else None
 
+    def get_by_ids(self, attendee_ids: list[int] | tuple[int, ...]) -> dict[int, dict]:
+        """Return mirrored attendees for a roster list.
+
+        Args:
+            attendee_ids: ``live_session_attendees.id`` values.
+        """
+        out: dict[int, dict] = {}
+        for attendee_id in attendee_ids:
+            found = self.by_id.get(int(attendee_id))
+            if found is not None:
+                out[int(attendee_id)] = dict(found)
+        return out
+
     def sweep(self, session_id: int, **_kwargs: object) -> int:
         """Skip the heartbeat sweep. The rename test does not age anyone out.
 
