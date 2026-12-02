@@ -16,7 +16,7 @@ poll clients fill that queue. Fresh launch cuts traffic over after the
 process is serving. Ops recovery under poll load is a fresh launch or an
 image deploy.
 
-Four workers share one machine. They are not a second Fly machine. Each
+Three workers share one machine. They are not a second Fly machine. Each
 worker is its own process, so sqlite writers can wait on ``busy_timeout``,
 and the presence pool (8 connections) is per process.
 
@@ -48,11 +48,11 @@ from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
-# Proven on live alc after 1 worker × 2 threads re-wedged on restart.
-# Four processes on the one 1 GB machine, not a second Fly machine.
+# Proven on live alc after 1 worker × 2 threads re-wedged on restart (MCK-595: 3×8).
+# Three processes on the one 1 GB machine, not a second Fly machine.
 WORKERS = 3
 # Eight threads per worker. ``/health`` can run while a few ``/state`` polls
-# are slow, and three other workers still accept if one worker wedges.
+# are slow, and the other two workers still accept if one worker wedges.
 THREADS = 8
 # Checked-out Postgres sockets per gunicorn worker for live presence + boards.
 # Must be at least ``THREADS`` so every thread can hold one checkout briefly.

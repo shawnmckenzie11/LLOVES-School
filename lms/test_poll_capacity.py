@@ -47,7 +47,7 @@ from serve_capacity import (  # noqa: E402
 class ServeCapacityTests(unittest.TestCase):
     """The image stays 3 workers × 8 threads on the one 1 GB machine."""
 
-    def test_four_workers_eight_threads_timeout_120(self) -> None:
+    def test_three_workers_eight_threads_timeout_120(self) -> None:
         """The alc tourniquet: 3×8 on one machine, worker timeout 120."""
         self.assertEqual(WORKERS, 3)
         self.assertEqual(THREADS, 8)

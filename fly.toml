@@ -27,9 +27,9 @@ kill_timeout = 35
 [build]
   dockerfile = 'lms/Dockerfile'
 
-# Same command as lms/Dockerfile CMD. Deploy must keep 4 × 8, timeout 120,
+# Same command as lms/Dockerfile CMD. Deploy must keep 3 × 8, timeout 120,
 # and these socket bounds. One Fly app process on one shared-cpu-1x / 1 GB
-# machine. The four workers are gunicorn processes inside that command, not
+# machine. The three workers are gunicorn processes inside that command, not
 # a second machine.
 # 2026-09-28: this capacity was already on the live machine CMD, and
 # `fly machines restart` still wedged /health. `fly machines update`
