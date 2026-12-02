@@ -1,9 +1,12 @@
 import { api, hideError, showError } from "/static/common.js";
 import {
   FRESH_COPY,
+  FRESH_TOAST_KEYS,
+  consumeStartFreshToast,
   errorText,
   fetchAnnouncePreview,
   postStartFresh,
+  previewLineParts,
   previewLineText,
   successText,
 } from "/static/start_fresh_logic.js";
@@ -68,10 +71,50 @@ function revealMessage(el) {
   el.scrollIntoView({ block: "center", behavior: "smooth" });
 }
 
-const FRESH_TOAST_FLAGS = {
-  all: "mck579-announce-all",
-  one: "mck579-announce-one",
-};
+/**
+ * Build one preview `<li>` (Tied renders as a chip).
+ * @param {object} row
+ * @returns {HTMLLIElement}
+ */
+function buildPreviewListItem(row) {
+  const item = document.createElement("li");
+  item.dataset.classId = String(row.class_id || "");
+  const parts = previewLineParts(row);
+  if (row.blocked) item.dataset.blocked = "1";
+  if (parts.type === "blocked" || parts.type === "empty") {
+    item.textContent = `${parts.text || ""}${parts.suffix || ""}`;
+    return item;
+  }
+  const lead = document.createTextNode(parts.prefix || "");
+  item.appendChild(lead);
+  if (parts.names && parts.names.length) {
+    item.appendChild(document.createTextNode(` — ${parts.names.join(", ")}`));
+    if (parts.tied) {
+      item.appendChild(document.createTextNode(" "));
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.textContent = FRESH_COPY.tied;
+      item.appendChild(chip);
+    }
+  }
+  if (parts.suffix) item.appendChild(document.createTextNode(parts.suffix));
+  return item;
+}
+
+/**
+ * Open the confirm dialog and resolve when it closes.
+ * @param {HTMLDialogElement} dialog
+ * @returns {Promise<boolean>}
+ */
+function waitForFreshDialog(dialog) {
+  return new Promise((resolve) => {
+    dialog.returnValue = "";
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+    dialog.showModal();
+    const cancel = document.getElementById("award-fresh-cancel");
+    if (cancel) cancel.focus();
+  });
+}
 
 /**
  * Ask in the page's dialog; resolves true on confirm.
@@ -82,63 +125,51 @@ async function confirmStartFresh(value) {
   const dialog = document.getElementById("award-fresh-dialog");
   const summary = document.getElementById("award-fresh-summary");
   const confirmBtn = document.getElementById("award-fresh-confirm");
-  if (!(dialog instanceof HTMLDialogElement) || typeof dialog.showModal !== "function") {
-    return Promise.resolve(
-      window.confirm(`${FRESH_COPY.title}\n\n${FRESH_COPY.body}`),
-    );
+  const payload =
+    value === "all" ? { scope: "all" } : { scope: "class", class_id: Number(value) };
+  const hasDialog = dialog instanceof HTMLDialogElement && typeof dialog.showModal === "function";
+
+  let preview;
+  try {
+    preview = await fetchAnnouncePreview(window.fetch.bind(window), payload);
+  } catch (err) {
+    if (!hasDialog) return false;
+    if (summary) {
+      summary.replaceChildren();
+      const item = document.createElement("li");
+      item.textContent = errorText(err);
+      summary.appendChild(item);
+    }
+    if (confirmBtn) confirmBtn.disabled = true;
+    return waitForFreshDialog(dialog);
   }
+
+  const rows = Array.isArray(preview.previews) ? preview.previews : [];
+  const shown =
+    value === "all" ? rows : rows.filter((row) => String(row.class_id) === String(value));
   let blocked = false;
   if (summary) {
-    const payload =
-      value === "all" ? { scope: "all" } : { scope: "class", class_id: Number(value) };
-    try {
-      const preview = await fetchAnnouncePreview(window.fetch.bind(window), payload);
-      const rows = Array.isArray(preview.previews) ? preview.previews : [];
-      const shown =
-        value === "all"
-          ? rows.filter((row) => !row.blocked || row.winners?.length)
-          : rows.filter((row) => String(row.class_id) === String(value));
-      summary.replaceChildren();
-      for (const row of shown) {
-        const item = document.createElement("li");
-        item.dataset.classId = String(row.class_id || "");
-        if (row.blocked) {
-          item.dataset.blocked = "1";
-          blocked = true;
-        }
-        item.textContent = previewLineText(row);
-        summary.appendChild(item);
-      }
-    } catch {
-      // Server-rendered lines stay when preview fails.
+    summary.replaceChildren();
+    for (const row of shown) {
+      if (row.blocked) blocked = true;
+      summary.appendChild(buildPreviewListItem(row));
     }
   }
   if (confirmBtn) confirmBtn.disabled = blocked;
-  return new Promise((resolve) => {
-    dialog.returnValue = "";
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
-    dialog.showModal();
-    const cancel = document.getElementById("award-fresh-cancel");
-    if (cancel) cancel.focus();
-  });
+
+  if (!hasDialog) {
+    if (blocked) return false;
+    const lines = shown.map((row) => previewLineText(row)).join("\n");
+    return window.confirm(`${FRESH_COPY.title}\n\n${lines}\n\n${FRESH_COPY.body}`);
+  }
+  return waitForFreshDialog(dialog);
 }
 
-/** Show the success toast from non-name session flags, once. */
+/** Show the success toast from session flags, once. */
 function showStartFreshToast() {
   const toast = document.getElementById("award-fresh-toast");
   if (!toast) return;
-  let text = "";
-  try {
-    if (window.sessionStorage.getItem(FRESH_TOAST_FLAGS.all)) {
-      text = FRESH_COPY.toastAll;
-      window.sessionStorage.removeItem(FRESH_TOAST_FLAGS.all);
-    } else if (window.sessionStorage.getItem(FRESH_TOAST_FLAGS.one)) {
-      text = FRESH_COPY.toastOne.replace("{class}", FRESH_TOAST_FLAGS.one);
-      window.sessionStorage.removeItem(FRESH_TOAST_FLAGS.one);
-    }
-  } catch {
-    text = "";
-  }
+  const text = consumeStartFreshToast(window.sessionStorage);
   if (!text) return;
   toast.textContent = text;
   toast.hidden = false;
@@ -196,23 +227,17 @@ function bindStartFresh() {
       const toast = successText({ value, name, started, skipped });
       try {
         if (value !== "all" && name) {
-          window.sessionStorage.setItem(FRESH_TOAST_FLAGS.one, name);
+          window.sessionStorage.setItem(FRESH_TOAST_KEYS.one, name);
         } else {
-          window.sessionStorage.setItem(FRESH_TOAST_FLAGS.all, "1");
+          window.sessionStorage.setItem(FRESH_TOAST_KEYS.all, "1");
         }
       } catch {
         // Reload without toast.
       }
-      const panel = document.getElementById("award-announced-panel");
-      if (panel) {
-        panel.textContent = FRESH_COPY.announcedPanel;
-        panel.hidden = false;
-      } else {
-        const toastEl = document.getElementById("award-fresh-toast");
-        if (toastEl) {
-          toastEl.textContent = toast;
-          toastEl.hidden = false;
-        }
+      const toastEl = document.getElementById("award-fresh-toast");
+      if (toastEl) {
+        toastEl.textContent = toast;
+        toastEl.hidden = false;
       }
       window.setTimeout(() => window.location.reload(), 400);
     } catch (err) {

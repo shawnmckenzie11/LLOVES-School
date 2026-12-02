@@ -723,13 +723,17 @@ def _announce_impl(
 
 
 def _preview_dict(preview: ClassPreview) -> dict[str, Any]:
+    winners = sorted(
+        preview.winners,
+        key=lambda w: str(w.get("name") or "").lower(),
+    )
     return {
         "class_id": preview.class_id,
         "course": preview.course,
         "window_label": preview.window_label,
         "window_start": preview.window_start,
         "window_end": preview.window_end,
-        "winners": preview.winners,
+        "winners": winners,
         "tied": preview.tied,
         "skipped_prior": preview.skipped_prior,
         "empty": preview.empty,

@@ -5,10 +5,13 @@
  */
 import {
   FRESH_COPY,
+  FRESH_TOAST_KEYS,
   FreshError,
+  consumeStartFreshToast,
   errorText,
   joinCourses,
   postStartFresh,
+  previewLineText,
   successText,
 } from "./start_fresh_logic.js";
 
@@ -110,6 +113,42 @@ for (const [status, body] of generic) {
   eq(errorText(new Error("<html>")), FRESH_COPY.error, "plain Error is generic");
   eq(errorText(undefined), FRESH_COPY.error, "undefined is generic");
 }
+
+
+
+// consumeStartFreshToast (toast bug: course name in storage, not the key)
+{
+  const storage = {
+    data: { [FRESH_TOAST_KEYS.one]: "MCR3U" },
+    getItem(k) { return this.data[k] || null; },
+    removeItem(k) { delete this.data[k]; },
+  };
+  eq(consumeStartFreshToast(storage), "Winners announced for MCR3U.", "toast one uses stored course");
+  eq(storage.getItem(FRESH_TOAST_KEYS.one), null, "toast one key cleared");
+}
+
+// previewLineText empty row
+eq(
+  previewLineText({
+    course: "MCF3M",
+    window_label: "Oct 2 – Nov 30, 2026",
+    empty: true,
+    winners: [],
+  }),
+  "MCF3M · Oct 2 – Nov 30, 2026 · No winner will be announced",
+  "empty course preview line",
+);
+
+// previewLineText blocked
+eq(
+  previewLineText({
+    course: "MCF3M",
+    window_label: "Oct 2 – Nov 30, 2026",
+    blocked: "A class is running.",
+  }),
+  "MCF3M · Oct 2 – Nov 30, 2026 — A class is running.",
+  "blocked preview line",
+);
 
 if (failures) {
   console.error(`${failures} failure(s)`);

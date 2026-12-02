@@ -229,7 +229,20 @@
         {% endif %}
       </div>
       <p id="award-fresh-toast" class="award-fresh-success" role="status" hidden></p>
-      <p id="award-announced-panel" class="award-fresh-success" role="status" hidden></p>
+      {% if celebration_announced_rows %}
+      <div id="award-announced-panel" class="award-announced-panel" role="status">
+        <ul class="award-announced-list">
+          {% for row in celebration_announced_rows %}
+          <li>{{ row.course }} · {{ row.window_label }} —
+            {% if row.empty %}No winner this month{% else %}
+            {{ row.names | join(', ') }}{% if row.tied %} <span class="chip">Tied</span>{% endif %}
+            {% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+        <p class="hint">{{ celebration_staff_copy.staff_announced_panel if celebration_staff_copy else "On the public board until you announce next month." }}</p>
+      </div>
+      {% endif %}
       <form id="celebrate-form">
         <label class="field" for="celebrate-student">{{ 'Student' if plain_teacher else 'Name' }}</label>
         <select id="celebrate-student" required>

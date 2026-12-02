@@ -20,7 +20,11 @@ os.environ.pop("GOOGLE_CLIENT_ID", None)
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 import celebration_periods as periods  # noqa: E402
-from celebration import clear_public_celebration_memo, session_ranking_participation_points  # noqa: E402
+from celebration import (
+    clear_public_celebration_memo,
+    session_ranking_participation_points,
+    staff_announced_panel_rows,
+)  # noqa: E402
 from celebration_mck579 import (  # noqa: E402
     ANNOUNCE_SHORT_WINDOW,
     MCK542_BLOCK_MESSAGE,
@@ -463,6 +467,53 @@ class Mck579AnnounceTests(unittest.TestCase):
         row_edge = next(s for s in edge if int(s["student_id"]) == ids_b["Student B"])
         self.assertEqual(int(row_edge["present"]), 0)
         self.assertEqual(row_edge["points"], 0.0)
+
+
+
+    def test_preview_winners_sorted_alphabetically(self) -> None:
+        """API preview lists winner names in alphabetical order."""
+        class_id = self._populate(["Zed", "Amy"])
+        ids = self._ids(class_id)
+        self._at("2026-10-20T12:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-09", [ids["Zed"], ids["Amy"]], {ids["Zed"]: 5, ids["Amy"]: 5})
+        out = preview_announce_classes(
+            self.school, teacher_user_id=self._teacher_id(), class_id=class_id
+        )
+        row = out["previews"][0]
+        self.assertEqual([w["name"] for w in row["winners"]], ["Amy", "Zed"])
+
+    def test_staff_announced_panel_after_announce(self) -> None:
+        """Staff home shows last announced period per course (server-rendered)."""
+        class_id = self._populate(["Amy", "Bob"])
+        ids = self._ids(class_id)
+        self._at("2026-10-15T09:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-09", [ids["Amy"]], {ids["Amy"]: 5})
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        rows = staff_announced_panel_rows(self.school, self._teacher_id())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["course"], "MCF3M")
+        self.assertIn("Oct", rows[0]["window_label"])
+        self.assertEqual(rows[0]["names"], ["Amy"])
+        page = self.client.get("/staff").get_data(as_text=True)
+        self.assertIn('id="award-announced-panel"', page)
+        self.assertIn("MCF3M ·", page)
+        self.assertIn("Amy", page)
+        self.assertIn("On the public board until you announce next month", page)
+
+    def test_public_engaged_card_includes_window_label(self) -> None:
+        """Announced engaged card exposes window_label for the public board."""
+        class_id = self._populate(["Amy"])
+        ids = self._ids(class_id)
+        self._at("2026-10-15T09:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-09", [ids["Amy"]], {ids["Amy"]: 5})
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        engaged = self._board()["MCF3M"]
+        self.assertTrue(str(engaged.get("window_label") or "").strip())
+        self.assertEqual(engaged.get("period_label"), engaged["window_label"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -144,6 +144,7 @@ from celebration import (  # noqa: E402
     STAFF_COPY as CELEBRATION_STAFF_COPY,
     AwardTallyBusy,
     AwardTallyShared,
+    staff_announced_panel_rows,
     staff_award_periods,
     start_fresh_award_tally,
 )

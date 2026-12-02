@@ -114,6 +114,7 @@ from app import (
     staff_invites,
     staff_or_student_scoreboard,
     staff_required,
+    staff_announced_panel_rows,
     start_fresh_award_tally,
     status_payload,
     student_required,
@@ -2295,6 +2296,7 @@ def register_teacher(app, school, shared):
             ),
             celebration_award=build_celebration_board(school)["cards"][0],
             celebration_periods=staff_award_periods(school, int(user["id"])),
+            celebration_announced_rows=staff_announced_panel_rows(school, int(user["id"])),
             celebration_staff_copy=CELEBRATION_STAFF_COPY,
         )
         resp = make_response(html)

@@ -1045,6 +1045,94 @@ def _winners_for_course(school: Any, course: str) -> tuple[dict[str, Any] | None
     return dict(row), winners
 
 
+
+def _last_closed_award_period(
+    school: Any, semester_id: int, class_id: int
+) -> dict[str, Any] | None:
+    """Newest closed award period for one class, if any."""
+    try:
+        with school._lock:
+            row = school.conn.execute(
+                """
+                SELECT id, class_id, starts_at, created_at, closed_at, window_end,
+                       closed_by_user_id
+                FROM celebration_award_periods
+                WHERE semester_id = ? AND class_id = ? AND closed_at IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (int(semester_id), int(class_id)),
+            ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return dict(row) if row else None
+
+
+def _winners_for_period(school: Any, period_id: int) -> list[dict[str, Any]]:
+    """Winner rows for one closed period, names sorted for display."""
+    try:
+        with school._lock:
+            rows = [
+                dict(w)
+                for w in school.conn.execute(
+                    """
+                    SELECT * FROM celebration_period_winners
+                    WHERE period_id = ? AND award_key = 'engaged'
+                    ORDER BY rank, student_id
+                    """,
+                    (int(period_id),),
+                )
+            ]
+    except sqlite3.OperationalError:
+        return []
+    out: list[dict[str, Any]] = []
+    for win in rows:
+        row = _roster_row(school, win["class_id"], win["student_id"])
+        if row is None:
+            continue
+        out.append(
+            {
+                **win,
+                "name": student_public_name(row),
+            }
+        )
+    out.sort(key=lambda w: str(w.get("name") or "").lower())
+    return out
+
+
+def staff_announced_panel_rows(school: Any, teacher_user_id: int) -> list[dict[str, Any]]:
+    """Last announced Most Engaged row per staff class for the home panel.
+
+    School-wide roster linking across courses is a later follow-up; each row
+  is scoped to one class roster.
+    """
+    semester_id = _active_semester_id(school)
+    if semester_id is None:
+        return []
+    rows: list[dict[str, Any]] = []
+    for cls in _classes_on_dashboard(school, int(teacher_user_id)):
+        class_id = int(cls["id"])
+        course = teacher_course_title(school, cls)
+        period = _last_closed_award_period(school, int(semester_id), class_id)
+        if period is None:
+            continue
+        start = award_periods.school_date(period.get("starts_at"))
+        end = award_periods.school_date(period.get("window_end") or period.get("closed_at"))
+        window_label = award_periods.period_label(start, end, WONDER_COPY)
+        winners = _winners_for_period(school, int(period["id"]))
+        names = [str(w.get("name") or "").strip() for w in winners if str(w.get("name") or "").strip()]
+        rows.append(
+            {
+                "class_id": class_id,
+                "course": course,
+                "window_label": window_label,
+                "names": names,
+                "tied": len(names) > 1,
+                "empty": not names,
+            }
+        )
+    return rows
+
 def _card_from_announced_period(
     school: Any, course: str, period: dict[str, Any], winners: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
@@ -1078,13 +1166,17 @@ def _card_from_announced_period(
         )
     if not refs:
         return None
+    leaders.sort(key=lambda s: str(s.get("name") or "").lower())
     card = _engaged_card(course, leaders)
     start = award_periods.school_date(period.get("starts_at"))
     end = award_periods.school_date(period.get("window_end") or period.get("closed_at"))
+    label = award_periods.period_label(start, end, WONDER_COPY)
     card["students"] = refs
     card["period_id"] = int(period["id"])
     card["period_start"] = start.isoformat() if start else str(period.get("starts_at") or "")
     card["through"] = end.isoformat() if end else ""
+    card["window_label"] = label
+    card["period_label"] = label
     return card
 
 

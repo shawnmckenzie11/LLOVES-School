@@ -19,6 +19,12 @@ export const FRESH_COPY = {
 export const START_FRESH_URL = "/api/staff/celebrations/start-fresh";
 export const ANNOUNCE_PREVIEW_URL = "/api/staff/celebrations/announce-preview";
 
+/** sessionStorage keys for post-reload announce toasts (values are flags or a course title). */
+export const FRESH_TOAST_KEYS = {
+  all: "mck579-announce-all",
+  one: "mck579-announce-one",
+};
+
 /**
  * "MCR3U", "MCR3U and SBI3U", "MCF3M, MCR3U and SBI3U".
  * @param {string[]} names
@@ -74,6 +80,29 @@ export class FreshError extends Error {
 function notShowable(text) {
   const t = String(text || "").trim();
   return !t || t.startsWith("<") || /<\/?[a-z!][^>]*>/i.test(t) || t.length > 240 || /[\r\n]/.test(t);
+}
+
+/**
+ * Read and clear one-shot announce toast copy from sessionStorage.
+ * @param {{ getItem: (k: string) => string | null, removeItem: (k: string) => void }} storage
+ * @returns {string}
+ */
+export function consumeStartFreshToast(storage) {
+  if (!storage || typeof storage.getItem !== "function") return "";
+  try {
+    if (storage.getItem(FRESH_TOAST_KEYS.all)) {
+      storage.removeItem(FRESH_TOAST_KEYS.all);
+      return FRESH_COPY.toastAll;
+    }
+    if (storage.getItem(FRESH_TOAST_KEYS.one)) {
+      const course = storage.getItem(FRESH_TOAST_KEYS.one) || "";
+      storage.removeItem(FRESH_TOAST_KEYS.one);
+      return FRESH_COPY.toastOne.replace("{class}", course);
+    }
+  } catch {
+    return "";
+  }
+  return "";
 }
 
 /**
@@ -141,30 +170,43 @@ export async function fetchAnnouncePreview(fetchImpl, payload) {
 }
 
 /**
+ * Structured parts for one confirm-dialog preview row (DOM or plain text).
+ * @param {object} row
+ * @returns {{ type: string, text?: string, prefix?: string, names?: string[], tied?: boolean, suffix?: string }}
+ */
+export function previewLineParts(row) {
+  const course = String(row.course || "").trim();
+  const windowLabel = String(row.window_label || "").trim();
+  const winners = Array.isArray(row.winners) ? row.winners : [];
+  const names = winners.map((w) => String((w && w.name) || "").trim()).filter(Boolean);
+  let prefix = course;
+  if (windowLabel) prefix += ` · ${windowLabel}`;
+  if (row.blocked) {
+    return { type: "blocked", text: `${prefix} — ${String(row.blocked).trim()}` };
+  }
+  const skipped = Number(row.skipped_prior) || 0;
+  const suffix = skipped > 0 ? ` · ${FRESH_COPY.skippedWinners.replace("{n}", String(skipped))}` : "";
+  if (!names.length && row.empty) {
+    return { type: "empty", text: `${prefix} · No winner will be announced`, suffix };
+  }
+  return { type: "winners", prefix, names, tied: Boolean(row.tied), suffix };
+}
+
+/**
  * Build one confirm-dialog list item from a preview row.
  * @param {object} row
  * @returns {string}
  */
 export function previewLineText(row) {
-  const course = String(row.course || "").trim();
-  const windowLabel = String(row.window_label || "").trim();
-  const winners = Array.isArray(row.winners) ? row.winners : [];
-  const names = winners.map((w) => String((w && w.name) || "").trim()).filter(Boolean);
-  let line = course;
-  if (windowLabel) line += ` · ${windowLabel}`;
-  if (row.blocked) {
-    line += ` — ${String(row.blocked).trim()}`;
-    return line;
+  const parts = previewLineParts(row);
+  if (parts.type === "blocked") return parts.text || "";
+  if (parts.type === "empty") return `${parts.text || ""}${parts.suffix || ""}`;
+  let line = parts.prefix || "";
+  if (parts.names && parts.names.length) {
+    line += ` — ${parts.names.join(", ")}`;
+    if (parts.tied) line += ` (${FRESH_COPY.tied})`;
   }
-  if (names.length) {
-    line += ` — ${names.join(", ")}`;
-    if (row.tied) line += ` (${FRESH_COPY.tied})`;
-  }
-  const skipped = Number(row.skipped_prior) || 0;
-  if (skipped > 0) {
-    line += ` · ${FRESH_COPY.skippedWinners.replace("{n}", String(skipped))}`;
-  }
-  return line;
+  return `${line}${parts.suffix || ""}`;
 }
 
 /**
