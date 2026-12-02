@@ -609,9 +609,12 @@ class LivePresenceStore:
             return True
         if not presence_breaker_enabled():
             return False
-        if self._breaker_open and time.monotonic() < self._breaker_open_until:
-            return True
-        return self._probe_in_flight
+        now = time.monotonic()
+        with self._breaker_lock:
+            self._expire_stale_probe_locked(now)
+            if self._breaker_open and now < self._breaker_open_until:
+                return True
+            return self._probe_in_flight
 
     def reset_connect_breaker_for_tests(self) -> None:
         """Return the store breaker to closed. Tests only."""
@@ -694,6 +697,9 @@ class LivePresenceStore:
             self._consecutive_connect_fails = 0
             self._recent_connect_fail_at.clear()
             self._last_connect_fail_at = 0.0
+            self._probe_in_flight = False
+            self._probe_owner = None
+            self._probe_lease_until = 0.0
             self._breaker_open = False
             self._breaker_open_until = 0.0
             if was_open:
@@ -711,9 +717,7 @@ class LivePresenceStore:
         now = time.monotonic()
         owner = threading.get_ident()
         with self._breaker_lock:
-            if self._probe_in_flight and now > self._probe_lease_until:
-                self._probe_in_flight = False
-                self._probe_owner = None
+            self._expire_stale_probe_locked(now)
             if not self._breaker_open:
                 return None
             if now < self._breaker_open_until:
@@ -726,11 +730,21 @@ class LivePresenceStore:
             _note_breaker_transition("half_open", "probe dial")
             return owner
 
+    def _expire_stale_probe_locked(self, now: float) -> None:
+        """Drop a half-open probe whose lease outlived ``connect_timeout``.
+
+        Callers must hold ``_breaker_lock``.
+        """
+        if self._probe_in_flight and now > self._probe_lease_until:
+            self._probe_in_flight = False
+            self._probe_owner = None
+
     def _breaker_release_probe(self, owner: int | None) -> None:
         """Clear the half-open probe lease when ``owner`` holds it."""
         if owner is None:
             return
         with self._breaker_lock:
+            self._expire_stale_probe_locked(time.monotonic())
             if self._probe_owner == owner:
                 self._probe_in_flight = False
                 self._probe_owner = None
@@ -781,6 +795,9 @@ class LivePresenceStore:
         """
         self._ping_ok = bool(ok)
         self._ping_at = time.monotonic()
+        if ok and presence_breaker_enabled():
+            with self._breaker_lock:
+                self._last_connect_fail_at = 0.0
 
     def ping(self) -> bool:
         """True when ``SELECT 1`` succeeds. Cached for 30 seconds.
@@ -1641,6 +1658,8 @@ class LivePresenceStore:
             if not bypass_breaker and presence_breaker_enabled():
                 self._breaker_record_connect_success()
             return conn
+        except LivePresenceDialInFlight:
+            raise
         except Exception as exc:
             if not bypass_breaker and _is_connect_phase_error(exc):
                 with self._breaker_lock:

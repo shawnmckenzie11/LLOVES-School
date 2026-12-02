@@ -1601,10 +1601,7 @@ def register_live(app, school, shared):
                     raise
                 note_presence_blip("student live heartbeat skipped")
                 if as_json:
-                    from live_presence import (
-                        LivePresenceDialInFlight,
-                        presence_unavailable_retry_after_seconds,
-                    )
+                    from live_presence import presence_unavailable_retry_after_seconds
 
                     response = jsonify(
                         {
@@ -2477,6 +2474,8 @@ def register_live(app, school, shared):
         unmatched = bool((ctx or {}).get("unmatched")) or student_id in (None, "")
         # Opt-in 0:00 close on the server clock, before the unchanged
         # short-circuit so the new stamp reaches this poll (MCK-27 M1).
+        from live_presence import LivePresenceUnavailable
+
         school.close_answers_if_timer_due(live_session_id)
         try:
             poll_student = (
@@ -2582,6 +2581,32 @@ def register_live(app, school, shared):
                     "status": "waiting",
                 }
             )
+        except LivePresenceUnavailable as exc:
+            from live_presence import (
+                LivePresenceCircuitOpen,
+                LivePresenceUnavailable,
+                note_presence_blip,
+                presence_unavailable_retry_after_seconds,
+            )
+
+            if isinstance(exc, LivePresenceCircuitOpen):
+                note_presence_blip(
+                    f"student /state presence circuit open session={live_session_id}"
+                )
+            else:
+                note_presence_blip("student /state presence unavailable")
+            response = jsonify(
+                {
+                    "ok": True,
+                    "error": "state unavailable",
+                    "status": "waiting",
+                    "retry": True,
+                }
+            )
+            response.headers["Retry-After"] = str(
+                presence_unavailable_retry_after_seconds(exc)
+            )
+            return response
         except Exception:
             logger.exception(
                 "student /state failed session=%s", live_session_id
@@ -6035,10 +6060,7 @@ def register_live(app, school, shared):
             body["stale_run"] = True
         if status == 503:
             body["retry"] = True
-            from live_presence import (
-                        LivePresenceDialInFlight,
-                        presence_unavailable_retry_after_seconds,
-                    )
+            from live_presence import presence_unavailable_retry_after_seconds
 
             response = jsonify(body)
             response.headers["Retry-After"] = str(presence_unavailable_retry_after_seconds(exc))

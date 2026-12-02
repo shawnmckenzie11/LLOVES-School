@@ -20,6 +20,7 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 import psycopg  # noqa: E402
 
 from live_presence import (  # noqa: E402
+    _POOL_WAIT_SECONDS,
     LivePresenceCircuitOpen,
     LivePresenceDialInFlight,
     LivePresenceStore,
@@ -129,6 +130,65 @@ class PresenceConnectBreakerTests(unittest.TestCase):
 
             long = retry(LivePresenceCircuitOpen("circuit open"))
         self.assertEqual(long, 20)
+
+
+    def test_stale_probe_lease_does_not_wedge_circuit(self) -> None:
+        """An expired half-open probe must not block recovery forever."""
+        with self.store._breaker_lock:
+            self.store._breaker_open = False
+            self.store._probe_in_flight = True
+            self.store._probe_owner = threading.get_ident() + 999
+            self.store._probe_lease_until = time.monotonic() - 0.1
+        self.assertFalse(connect_breaker_is_open(self.store))
+
+    def test_recovery_bursts_after_outage_complete_under_timeout(self) -> None:
+        """After outage and recovery, concurrent bursts always return promptly."""
+        fail_phase = {"down": True}
+        wall_cap = presence_connect_timeout_seconds() + _POOL_WAIT_SECONDS + 1.0
+
+        def flapping_connect(*_a: Any, **_k: Any) -> _Conn:
+            if fail_phase["down"]:
+                raise psycopg.OperationalError("down")
+            return _Conn("live")
+
+        for cycle in range(3):
+            with self.store._idle_lock:
+                self.store._idle.clear()
+            reset_connect_breaker_for_tests(self.store)
+            fail_phase["down"] = True
+            with mock.patch("psycopg.connect", side_effect=flapping_connect):
+                for attempt in range(2):
+                    try:
+                        with self.store._conn():
+                            pass
+                    except (
+                        LivePresenceDialInFlight,
+                        LivePresenceCircuitOpen,
+                        LivePresenceUnavailable,
+                    ):
+                        pass
+                    if attempt == 0:
+                        time.sleep(presence_connect_timeout_seconds() + 0.05)
+            fail_phase["down"] = False
+            reset_connect_breaker_for_tests(self.store)
+            latencies: list[float] = []
+            gate = threading.Barrier(8)
+
+            def worker() -> None:
+                gate.wait()
+                start = time.monotonic()
+                with self.store._conn() as conn:
+                    conn.execute("SELECT 1")
+                latencies.append(time.monotonic() - start)
+
+            with mock.patch("psycopg.connect", side_effect=flapping_connect):
+                threads = [threading.Thread(target=worker) for _ in range(8)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=wall_cap + 2)
+            self.assertEqual(len(latencies), 8, f"cycle {cycle} hung")
+            self.assertLess(max(latencies), wall_cap, latencies)
 
     def test_connect_timeout_minimum_two(self) -> None:
         """``LIVE_PG_CONNECT_TIMEOUT`` defaults to 2; values below 2 floor at 2."""
