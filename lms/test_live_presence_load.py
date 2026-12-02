@@ -69,12 +69,8 @@ def _database_url(admin_url: str, name: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, f"/{name}", parts.query, ""))
 
 
-def _postgres_up(admin_url: str) -> bool:
-    """True when the admin database accepts a connection.
-
-    Args:
-        admin_url: Postgres URL.
-    """
+def _postgres_connect_ok(admin_url: str) -> bool:
+    """Return whether a single dial to ``admin_url`` succeeds."""
     try:
         import psycopg
     except ImportError:
@@ -85,6 +81,24 @@ def _postgres_up(admin_url: str) -> bool:
     except Exception:
         return False
     return True
+
+
+def _postgres_up(admin_url: str, *, attempts: int = 8, delay_s: float = 1.0) -> bool:
+    """True when the admin database accepts a connection.
+
+    CI shards occasionally race the service healthcheck; retry briefly.
+
+    Args:
+        admin_url: Postgres URL.
+        attempts: Number of dials before giving up.
+        delay_s: Sleep between attempts.
+    """
+    for attempt in range(attempts):
+        if _postgres_connect_ok(admin_url):
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(delay_s)
+    return False
 
 
 def _write_report(markdown: str, log_text: str) -> None:
