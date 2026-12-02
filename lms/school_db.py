@@ -58322,7 +58322,7 @@ class SchoolDB(LovesDB):
             PollBudgetExceeded: The poll budget was spent before a later slice.
         """
         token = begin_poll_budget()
-        begin_student_live_build(self, int(live_session_id), int(class_id))
+        begin_student_live_build(int(live_session_id), int(class_id))
         try:
             return self._fill_student_live_payload(
                 live_session_id,
@@ -58374,7 +58374,7 @@ class SchoolDB(LovesDB):
             PollBudgetExceeded: The poll budget was spent before a later slice.
         """
         token = begin_poll_budget()
-        begin_student_live_build(self, int(live_session_id), int(class_id))
+        begin_student_live_build(int(live_session_id), int(class_id))
         try:
             return self._fill_student_live_payload(
                 live_session_id,
@@ -58551,13 +58551,15 @@ class SchoolDB(LovesDB):
                 media.pop("state_events", None)
             payload["active_media"] = media
             ensure_poll_budget()
-            payload["teacher_state"] = self.live_session_teacher_state_payload(
+            teacher_state = self.live_session_teacher_state_payload(
                 int(live_session_id)
             )
             if session_row is None or session_row.get("status") != "active":
                 # MCK-26: an ended (celebrating) or inactive session never
                 # pauses students, even if a stale blob still says eyes_up.
-                payload["teacher_state"]["eyes_up"] = False
+                teacher_state = dict(teacher_state)
+                teacher_state["eyes_up"] = False
+            payload["teacher_state"] = teacher_state
             payload["google_slide"] = self.student_google_slide(int(live_session_id))
         ensure_poll_budget()
         with _live_span("live.state", "live.state.build.groups_meta"):

@@ -2,14 +2,13 @@
 
 While a student snapshot is assembling, ``live_session_teacher_state_payload``
 and ``game.game_state`` are each computed at most once for the live session
-class. Callers still receive detached copies so in-place edits cannot leak
-across reads in the same build.
+class on this thread. Teacher reads return a shallow ``dict`` shell so the
+cached blob stays intact; callers that mutate nested fields must copy first.
 """
 
 from __future__ import annotations
 
 import threading
-from copy import deepcopy
 from typing import Any, Callable
 
 _local = threading.local()
@@ -41,36 +40,28 @@ def _stack() -> list[dict[str, Any]]:
     return stack
 
 
-def begin_student_live_build(
-    school: Any, session_id: int, class_id: int
-) -> None:
-    """Open a memo scope for one ``assemble_student_live_*`` build.
+def begin_student_live_build(session_id: int, class_id: int) -> None:
+    """Open a memo scope for one ``assemble_student_live_*`` build on this thread.
 
     Args:
-        school: ``SchoolDB`` instance whose game DB may be patched.
         session_id: ``live_class_sessions.id`` for this snapshot.
         class_id: Game-show ``classes.id`` for this snapshot.
     """
-    frame: dict[str, Any] = {
-        "session_id": int(session_id),
-        "class_id": int(class_id),
-        "teacher": None,
-        "game_state": None,
-        "game_cleanup": None,
-    }
-    frame["game_cleanup"] = _install_game_state_memo(school.game, frame)
-    _stack().append(frame)
+    _stack().append(
+        {
+            "session_id": int(session_id),
+            "class_id": int(class_id),
+            "teacher": None,
+            "game_state": None,
+        }
+    )
 
 
 def end_student_live_build() -> None:
-    """Close the innermost student snapshot memo scope and restore ``game_state``."""
+    """Close the innermost student snapshot memo scope on this thread."""
     stack = _stack()
-    if not stack:
-        return
-    frame = stack.pop()
-    cleanup = frame.get("game_cleanup")
-    if callable(cleanup):
-        cleanup()
+    if stack:
+        stack.pop()
 
 
 def _active_frame() -> dict[str, Any] | None:
@@ -94,46 +85,40 @@ def memoized_teacher_state(
     frame = _active_frame()
     sid = int(session_id)
     if frame is None or sid != int(frame["session_id"]):
-        return deepcopy(compute())
+        return compute()
     if frame["teacher"] is None:
         global _MISS_TEACHER
         with _MISS_LOCK:
             _MISS_TEACHER += 1
         frame["teacher"] = compute()
-    return deepcopy(frame["teacher"])
+    return dict(frame["teacher"])
 
 
-def _install_game_state_memo(game: Any, frame: dict[str, Any]) -> Callable[[], None]:
-    """Patch ``game.game_state`` to memoize one full read per student build.
+def memoized_game_state(
+    class_id: int,
+    game_id: int | None,
+    compute: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    """Reuse one open ``game_state`` payload per student build on this thread.
+
+    The first load wins (``game_id`` may differ on later calls). Subsequent
+  reads return the cached dict; student snapshot paths treat it as read-only.
 
     Args:
-        game: ``GameShowDB`` bound to the school.
-        frame: Active build frame holding the cached payload.
+        class_id: Game-show ``classes.id``.
+        game_id: Optional game row (ignored after the first load in a build).
+        compute: Callable that runs the real ``game_state`` implementation.
 
     Returns:
-        Callable that restores the original ``game_state`` method.
+        Full game-state dict.
     """
-    original = game.game_state
-    build_class = int(frame["class_id"])
-
-    def wrapped(class_id: int, game_id: int | None = None) -> dict[str, Any]:
-        """Memoize ``game_state`` for the student snapshot's class only."""
-        active = _active_frame()
-        cid = int(class_id)
-        if active is not frame or cid != build_class:
-            return original(cid, game_id)
-        if frame["game_state"] is None:
-            global _MISS_GAME
-            with _MISS_LOCK:
-                _MISS_GAME += 1
-            # One canonical open-game read per student poll (``game_id`` varies).
-            frame["game_state"] = original(build_class, None)
-        return deepcopy(frame["game_state"])
-
-    game.game_state = wrapped  # type: ignore[method-assign]
-
-    def cleanup() -> None:
-        """Put the real ``game_state`` back on the game DB."""
-        game.game_state = original  # type: ignore[method-assign]
-
-    return cleanup
+    frame = _active_frame()
+    cid = int(class_id)
+    if frame is None or cid != int(frame["class_id"]):
+        return compute()
+    if frame["game_state"] is None:
+        global _MISS_GAME
+        with _MISS_LOCK:
+            _MISS_GAME += 1
+        frame["game_state"] = compute()
+    return frame["game_state"]

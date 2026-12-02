@@ -6477,6 +6477,21 @@ class GameShowDB:
             class_id: Classes primary key.
             game_id: Optional specific game (including just-ended).
         """
+        try:
+            from student_live_build_cache import memoized_game_state
+        except ImportError:
+            from lms.student_live_build_cache import memoized_game_state
+
+        return memoized_game_state(
+            int(class_id),
+            game_id,
+            lambda: self._build_game_state_uncached(class_id, game_id),
+        )
+
+    def _build_game_state_uncached(
+        self, class_id: int, game_id: int | None = None
+    ) -> dict[str, Any]:
+        """Build ``game_state`` without the per-student-poll memo (MCK-599)."""
         cls = self.get_class(class_id)
         with self._lock:
             game = dict(self._game_row(class_id, game_id=game_id))

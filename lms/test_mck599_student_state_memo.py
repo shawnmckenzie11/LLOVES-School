@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -153,7 +154,7 @@ class Mck599StudentStateMemoTests(unittest.TestCase):
         self.assertEqual(self.teacher_hook_calls, 1)
         self.assertEqual(_canonical_json(payload), baseline_blob)
 
-        begin_student_live_build(self.school, self.session_id, self.class_id)
+        begin_student_live_build(self.session_id, self.class_id)
         try:
             first = self.school.live_session_teacher_state_payload(self.session_id)
             first["eyes_up"] = True
@@ -163,6 +164,53 @@ class Mck599StudentStateMemoTests(unittest.TestCase):
             end_student_live_build()
 
         self.assertLess(build_ms, 5000.0, "smoke timing guard for local runs")
+
+    def test_two_threads_never_share_memo(self) -> None:
+        """Concurrent builds on one shared SchoolDB each run their own uncached load."""
+        cedar_id = int(
+            self.school.game.find_student_by_codename(self.class_id, "Cedar")["id"]
+        )
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+        build_counts: dict[int, int] = {}
+        gate = threading.Lock()
+        original = self.school._build_live_session_teacher_state_payload
+
+        def counting_build(session_id: int) -> dict[str, Any]:
+            """Record uncached teacher-state reads per thread."""
+            thread_id = threading.get_ident()
+            with gate:
+                build_counts[thread_id] = build_counts.get(thread_id, 0) + 1
+            return original(session_id)
+
+        self.school._build_live_session_teacher_state_payload = counting_build  # type: ignore[method-assign]
+
+        def build(student_id: int) -> None:
+            """Run one assemble after the barrier."""
+            try:
+                barrier.wait(timeout=30)
+                self.school.assemble_student_live_payload(
+                    self.session_id, self.class_id, student_id
+                )
+            except BaseException as exc:  # pragma: no cover - thread harness
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(
+                target=build, args=(self.student_id,), name="mck599-a"
+            ),
+            threading.Thread(target=build, args=(cedar_id,), name="mck599-b"),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+        if errors:
+            raise errors[0]
+        self.assertEqual(len(build_counts), 2)
+        self.assertEqual(sum(build_counts.values()), 2)
+        for count in build_counts.values():
+            self.assertEqual(count, 1)
 
 
 if __name__ == "__main__":
