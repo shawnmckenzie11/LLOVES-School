@@ -15638,6 +15638,7 @@ class SchoolDB(LovesDB):
         self.ensure_live_session_items(session_id)
         expected = self._expected_live_item_placement_keys(session_id)
         image_purges: list[tuple[int, str]] = []
+        postgres_ink: list[str] = []
         with self._lock:
             rows = self.conn.execute(
                 """
@@ -15660,11 +15661,18 @@ class SchoolDB(LovesDB):
                 base_key, _gen = self._live_board_base_run_key(session_id)
             except KeyError:
                 base_key = ""
+            boards = getattr(self, "boards", None)
+            board_shared = (
+                boards is not None and getattr(boards, "conn", None) is self.conn
+            )
             if base_key:
                 try:
-                    from question_board import delete_question_ink_rows
+                    from question_board import delete_question_ink_rows, question_run_key
                 except ImportError:
-                    from lms.question_board import delete_question_ink_rows
+                    from lms.question_board import (
+                        delete_question_ink_rows,
+                        question_run_key,
+                    )
 
                 session_row = self.get_live_session(session_id) or {}
                 image_class = int(session_row.get("class_id") or class_id or 0)
@@ -15672,9 +15680,11 @@ class SchoolDB(LovesDB):
                     prompt_id = row["prompt_id"]
                     if prompt_id in (None, ""):
                         continue
-                    # Rows only. The file purge takes the board lock and
-                    # must wait until this school lock is released.
-                    run_key = delete_question_ink_rows(self, base_key, int(prompt_id))
+                    run_key = question_run_key(base_key, int(prompt_id))
+                    if board_shared:
+                        delete_question_ink_rows(self, base_key, int(prompt_id))
+                    else:
+                        postgres_ink.append(run_key)
                     if image_class:
                         self.conn.execute(
                             """
@@ -15691,6 +15701,11 @@ class SchoolDB(LovesDB):
                     (int(row["id"]),),
                 )
             self.conn.commit()
+        if postgres_ink:
+            boards = getattr(self, "boards", None)
+            if boards is not None:
+                for run_key in postgres_ink:
+                    boards.purge_exact_question(run_key)
         if image_purges:
             try:
                 from board_student_images import purge_board_images_for_run
@@ -51950,8 +51965,10 @@ class SchoolDB(LovesDB):
         except ImportError:
             from lms.question_board import lock_question_board_edits_for_session
 
-        lock_question_board_edits_for_session(self, int(session_id))
+        # Postgres board purges check out the pool before ``write_lock``. Run
+        # them before the sqlite copy lock so Quit/End match ink write order.
         self.purge_board_ops(int(session_id))
+        lock_question_board_edits_for_session(self, int(session_id))
         try:
             from question_board import purge_run_copies
         except ImportError:
