@@ -28,6 +28,19 @@ class _SlowPresence:
         self.connect_started = threading.Event()
         self.connect_done = threading.Event()
 
+    def delete_session_tree(self, session_id: int) -> int:
+        """Quit wipes presence without a real database."""
+        _ = session_id
+        return 0
+
+    def mark_session_ended(self, session_id: int, ended_at: str) -> None:
+        """End paths may call this after sqlite has committed."""
+        _ = (session_id, ended_at)
+
+    def upsert_session(self, row: Any) -> None:
+        """Start mirrors the session row without Postgres."""
+        _ = row
+
     @contextlib.contextmanager
     def _conn(self) -> Iterator[Any]:
         """Sleep, then yield a minimal psycopg-shaped connection."""
@@ -193,6 +206,207 @@ class PostgresBoardWriteConcurrencyTests(unittest.TestCase):
         self.assertEqual(errors, [])
         expected = workers * per_worker
         self.assertEqual(sorted(seqs), list(range(1, expected + 1)))
+
+
+class QuitInkRaceTests(unittest.TestCase):
+    """Quit purges Postgres boards without holding the school lock on pool checkout."""
+
+    def test_quit_purge_leaves_school_lock_free_during_slow_pg_connect(self) -> None:
+        """``finish_live_class`` Quit does not block ``school._lock`` on pool wait."""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from app import create_app
+        from board_ops import PostgresBoardOps
+        from engagement_events import PostgresEngagementEvents
+
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        path = Path(root.name)
+        app = create_app(
+            db_path=path / "lloves.sqlite",
+            data_dir=path,
+            testing=True,
+            live_database_url="",
+        )
+        school = app.config["SCHOOL_DB"]
+        school.presence = _SlowPresence(delay_s=2.0)
+        import school_db as school_db_mod
+
+        with (
+            mock.patch.object(PostgresBoardOps, "ensure_schema", lambda self: None),
+            mock.patch.object(PostgresEngagementEvents, "ensure_schema", lambda self: None),
+            mock.patch.object(
+                school_db_mod.SchoolDB, "_migrate_mck272_whiteboard", lambda self: None
+            ),
+        ):
+            school._install_postgres_board_ops(school.presence)
+        school.activate_from_semester_json()
+        teacher = school.register_staff("teacher@gmail.com")
+        offering = school.assign_course(
+            teacher_user_id=int(teacher["id"]), ontario_code="MCF3M"
+        )
+        created = school.game.create_class(
+            year="2026/27",
+            semester="Semester 1",
+            course_code="MCF3M",
+            days_preset="M/W/F",
+            time_label="2:00pm",
+            codenames=["Maple"],
+            offering_id=int(offering["id"]),
+            teacher_user_id=int(teacher["id"]),
+        )
+        class_id = int(created["id"])
+        live = school.start_live_class_session(class_id, int(teacher["id"]))
+        session_id = int(live["id"])
+        _ = session_id
+        errors: list[BaseException] = []
+        started = threading.Event()
+
+        def quit_live() -> None:
+            try:
+                started.set()
+                school.finish_live_class(class_id, persist=False, celebrate=False)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        quitter = threading.Thread(target=quit_live)
+        quitter.start()
+        self.assertTrue(started.wait(timeout=5))
+        self.assertTrue(
+            school.presence.connect_started.wait(timeout=5),
+            "quit did not start a postgres checkout",
+        )
+        t0 = time.monotonic()
+        self.assertTrue(
+            school._lock.acquire(timeout=0.5),
+            "school._lock was held during slow postgres checkout on quit",
+        )
+        school._lock.release()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, "school lock wait looked like a pool stall")
+        quitter.join(timeout=60)
+        self.assertFalse(quitter.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_quit_racing_ink_burst_leaves_no_resurrected_ops(self) -> None:
+        """Concurrent ink and Quit still purge every row for that run."""
+        admin = (os.environ.get("LIVE_PRESENCE_TEST_URL") or "").strip()
+        if not admin:
+            self.skipTest("LIVE_PRESENCE_TEST_URL is not set")
+        import tempfile
+        import uuid
+        from pathlib import Path
+        from urllib.parse import urlsplit, urlunsplit
+        from unittest import mock
+
+        import psycopg
+
+        from app import create_app
+        from live_presence import LivePresenceStore
+        from board_ops import PostgresBoardOps
+        from engagement_events import PostgresEngagementEvents
+
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        path = Path(root.name)
+        app = create_app(
+            db_path=path / "lloves.sqlite",
+            data_dir=path,
+            testing=True,
+            live_database_url="",
+        )
+        db_name = f"lloves_mck593_quit_{uuid.uuid4().hex[:8]}"
+        with psycopg.connect(admin, autocommit=True) as conn:
+            conn.execute(f'CREATE DATABASE "{db_name}"')
+        parts = urlsplit(admin)
+        dsn = urlunsplit((parts.scheme, parts.netloc, f"/{db_name}", parts.query, ""))
+
+        def drop_db() -> None:
+            with psycopg.connect(admin, autocommit=True) as conn:
+                conn.execute(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+
+        self.addCleanup(drop_db)
+        school = app.config["SCHOOL_DB"]
+        school.presence = LivePresenceStore(dsn, pool_size=4)
+        import school_db as school_db_mod
+
+        with (
+            mock.patch.object(
+                school_db_mod.SchoolDB, "_migrate_mck272_whiteboard", lambda self: None
+            ),
+        ):
+            school._install_postgres_board_ops(school.presence)
+        school.activate_from_semester_json()
+        teacher = school.register_staff("teacher@gmail.com")
+        offering = school.assign_course(
+            teacher_user_id=int(teacher["id"]), ontario_code="MCF3M"
+        )
+        created = school.game.create_class(
+            year="2026/27",
+            semester="Semester 1",
+            course_code="MCF3M",
+            days_preset="M/W/F",
+            time_label="2:00pm",
+            codenames=["Maple"],
+            offering_id=int(offering["id"]),
+            teacher_user_id=int(teacher["id"]),
+        )
+        class_id = int(created["id"])
+        live = school.start_live_class_session(class_id, int(teacher["id"]))
+        session_id = int(live["id"])
+        run_key = str(live.get("run_key") or "")
+        stop = threading.Event()
+        ink_errors: list[BaseException] = []
+
+        def ink_burst() -> None:
+            turn = 0
+            while not stop.is_set():
+                try:
+                    school.boards.append_ops(
+                        session_id,
+                        "team:1",
+                        owner="burst",
+                        client_batch_id=f"burst-{turn}",
+                        ops=[
+                            {
+                                "type": "stroke_add",
+                                "id": f"b-{turn}",
+                                "points": [[0.1, 0.2]],
+                            }
+                        ],
+                    )
+                    turn += 1
+                except BaseException as exc:  # noqa: BLE001
+                    if not stop.is_set():
+                        ink_errors.append(exc)
+                    return
+
+        writer = threading.Thread(target=ink_burst)
+        writer.start()
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        school.finish_live_class(class_id, persist=False, celebrate=False)
+        quit_elapsed = time.monotonic() - t0
+        self.assertLess(quit_elapsed, 3.0, "quit appeared to stall on pool checkout")
+        stop.set()
+        writer.join(timeout=10)
+        self.assertEqual(ink_errors, [])
+        self.assertEqual(school.boards.count_generation_ops(run_key), 0)
+        live2 = school.start_live_class_session(class_id, int(teacher["id"]))
+        new_key = str(live2.get("run_key") or "")
+        school.boards.append_ops(
+            int(live2["id"]),
+            "team:1",
+            owner="after",
+            ops=[{"type": "stroke_add", "id": "after", "points": [[0.2, 0.2]]}],
+        )
+        rows = school.boards.load_keys(new_key, ["team:1"])
+        ids = {str(row.get("stroke_id") or "") for row in rows}
+        self.assertIn("after", ids)
+        self.assertTrue(all(not sid.startswith("b-") for sid in ids if sid))
+        school.presence.close()
 
 
 class PresencePoolSizingTests(unittest.TestCase):

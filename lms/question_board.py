@@ -2791,6 +2791,10 @@ def _board_write(school: Any, work) -> None:
         if shared and school.conn.in_transaction:
             work(school.conn.execute)
             return
+        if not shared:
+            from board_student_images import _refuse_school_lock_held
+
+            _refuse_school_lock_held(school)
         boards._transaction(lambda exec_: work(exec_))
     except QuestionBoardError:
         raise
@@ -2889,6 +2893,12 @@ def delete_question_ink_rows(school: Any, base: str, prompt_id: int) -> str:
         QuestionBoardError: The board store could not delete the ink.
     """
     run_key = question_run_key(base, int(prompt_id))
+    boards = getattr(school, "boards", None)
+    if boards is None:
+        raise QuestionBoardError(
+            "Couldn't remove that question's board. Try again.", 503
+        )
+    shared = getattr(boards, "conn", None) is school.conn
 
     def work(exec_: Any) -> None:
         """Delete this question's ink without leaving a session row."""
@@ -2897,15 +2907,18 @@ def delete_question_ink_rows(school: Any, base: str, prompt_id: int) -> str:
         exec_("DELETE FROM board_batches WHERE run_key = ?", (run_key,))
         exec_("DELETE FROM board_sessions WHERE run_key = ?", (run_key,))
 
-    with school._lock:
-        try:
-            _board_write(school, work)
-        except QuestionBoardError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise QuestionBoardError(
-                "Couldn't remove that question's board. Try again.", 503
-            ) from exc
+    try:
+        if shared:
+            with school._lock:
+                work(school.conn.execute)
+        else:
+            boards.purge_exact_question(run_key)
+    except QuestionBoardError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise QuestionBoardError(
+            "Couldn't remove that question's board. Try again.", 503
+        ) from exc
     return run_key
 
 
