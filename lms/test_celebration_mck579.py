@@ -213,8 +213,8 @@ class Mck579AnnounceTests(unittest.TestCase):
         )
         self.assertEqual(pts, raw)
 
-    def test_school_wide_skip_prior_winners(self) -> None:
-        """Prior winners are skipped when picking the next leader."""
+    def test_per_course_skip_prior_winners(self) -> None:
+        """Prior winners in this course are skipped when picking the next leader."""
         class_id = self._populate(["Student A", "Student B"])
         ids = self._ids(class_id)
         self._at("2026-10-10T12:00:00")
@@ -233,41 +233,30 @@ class Mck579AnnounceTests(unittest.TestCase):
 
     _three_sections = periods_tests.StartFreshTests._three_sections
 
-    def _enroll_student_in_class(self, student_id: int, class_id: int) -> None:
-        """Move one roster row onto a second section (same ``students`` id and ``row_uid``)."""
-        game = self.school.game
-        with game._lock:
-            game.conn.execute(
-                "UPDATE students SET class_id = ? WHERE id = ?",
-                (int(class_id), int(student_id)),
-            )
-            game.conn.commit()
-
-    def test_school_wide_skip_prior_winners_across_classes(self) -> None:
-        """A prior Most Engaged winner in another course is skipped school-wide."""
+    def test_other_course_does_not_skip_prior_winner(self) -> None:
+        """A Most Engaged winner in another course may still win here."""
         offerings = self._three_sections()
         mcf_id = self._populate(["Leader", "Runner"], offerings["MCF3M"])
         mcr_id = self._populate(["Runner"], offerings["MCR3U"])
         mcf = self._ids(mcf_id)
+        self.school.game.add_student(mcr_id, codename="Leader")
         mcr = self._ids(mcr_id)
         self._at("2026-10-10T12:00:00")
         self._seed_mck542()
         self._log_day(mcf_id, "2026-10-09", [mcf["Leader"]], {mcf["Leader"]: 6})
         self.assertEqual(self._announce(scope="class", class_id=mcf_id).status_code, 200)
-        leader_id = int(mcf["Leader"])
-        self._enroll_student_in_class(leader_id, mcr_id)
         self._log_day(
             mcr_id,
             "2026-10-13",
-            [leader_id, mcr["Runner"]],
-            {leader_id: 9, mcr["Runner"]: 1},
+            [mcr["Leader"], mcr["Runner"]],
+            {mcr["Leader"]: 9, mcr["Runner"]: 1},
         )
         self._at("2026-10-20T12:00:00")
         preview = preview_announce_classes(
             self.school, teacher_user_id=self._teacher_id(), class_id=mcr_id
         )
         names = [w.get("name") for w in preview["previews"][0].get("winners", [])]
-        self.assertEqual(names, ["Runner"])
+        self.assertEqual(names, ["Leader"])
 
     def test_public_board_memo_cache(self) -> None:
         """Public board memo suppresses duplicate reads within 60 seconds."""

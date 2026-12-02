@@ -144,8 +144,6 @@ def _prepare_commit_work(
     course_of: dict[int, str],
     first_day: date | None,
     now: datetime,
-    skip_student_ids: set[int],
-    skip_row_uids: set[str],
 ) -> list[_CommitClassWork]:
     """Rank and backfill outside ``BEGIN IMMEDIATE`` so game-show reads stay fast."""
     work: list[_CommitClassWork] = []
@@ -156,6 +154,9 @@ def _prepare_commit_work(
         if reuse:
             work.append(_CommitClassWork(preview=preview, reuse=reuse))
             continue
+        skip_student_ids, skip_row_uids = prior_engaged_for_class(
+            school, int(semester_id), preview.class_id
+        )
         backfill = not _class_has_award_periods(school, semester_id, preview.class_id)
         leaders_close = _leaders_from_winners(preview.winners)
         leaders0: list[dict[str, Any]] | None = None
@@ -176,7 +177,9 @@ def _prepare_commit_work(
                 ),
                 period_id=0,
             )
-            leaders0, _ = rank_with_skip(school, stats0, skip_student_ids, skip_row_uids)
+            leaders0, _ = rank_with_skip(
+                school, stats0, skip_student_ids, skip_row_uids
+            )
         work.append(
             _CommitClassWork(
                 preview=preview,
@@ -379,27 +382,34 @@ def gather_class_stats_for_window(
     return stats
 
 
-def prior_engaged_student_ids(school: Any, semester_id: int) -> tuple[set[int], set[str]]:
-    """Student ids who already won Most Engaged anywhere this semester."""
+def prior_engaged_for_class(
+    school: Any, semester_id: int, class_id: int
+) -> tuple[set[int], set[str]]:
+    """Student ids and row_uids who already won Most Engaged in this course.
+
+    Winners in other courses are ignored. School-wide roster linking is a
+    later follow-up.
+    """
     keys: set[tuple[int, int]] = set()
+    cid = int(class_id)
     try:
         with school._lock:
             for row in school.conn.execute(
                 """
                 SELECT w.class_id, w.student_id
                 FROM celebration_period_winners w
-                WHERE w.semester_id = ? AND w.award_key = 'engaged'
+                WHERE w.semester_id = ? AND w.class_id = ? AND w.award_key = 'engaged'
                 """,
-                (int(semester_id),),
+                (int(semester_id), cid),
             ):
                 keys.add((int(row["class_id"]), int(row["student_id"])))
             prefix = f"engaged:{int(semester_id)}:"
             for row in school.conn.execute(
                 """
                 SELECT class_id, student_id FROM avatar_reward_grants
-                WHERE source = 'engaged' AND source_ref LIKE ? || '%'
+                WHERE source = 'engaged' AND class_id = ? AND source_ref LIKE ? || '%'
                 """,
-                (prefix,),
+                (cid, prefix),
             ):
                 keys.add((int(row["class_id"]), int(row["student_id"])))
     except sqlite3.OperationalError:
@@ -414,16 +424,22 @@ def prior_engaged_student_ids(school: Any, semester_id: int) -> tuple[set[int], 
             for card in cards:
                 if not isinstance(card, dict) or card.get("key") != "engaged":
                     continue
+                if int(card.get("class_id") or 0) not in (0, cid):
+                    continue
                 for ref in card.get("students") or []:
+                    if int(ref.get("class_id") or 0) != cid:
+                        continue
                     if _resolve_ref(school, ref) is not None:
                         keys.add((int(ref["class_id"]), int(ref["student_id"])))
     except Exception:  # noqa: BLE001
         pass
     student_ids: set[int] = set()
     row_uids: set[str] = set()
-    for cid, sid in keys:
+    for key_cid, sid in keys:
+        if int(key_cid) != cid:
+            continue
         student_ids.add(int(sid))
-        row = _roster_row(school, int(cid), int(sid))
+        row = _roster_row(school, cid, int(sid))
         token = _roster_token(row)
         if token:
             row_uids.add(str(token))
@@ -433,7 +449,7 @@ def prior_engaged_student_ids(school: Any, semester_id: int) -> tuple[set[int], 
 def _stat_is_skipped(
     school: Any, stat: dict[str, Any], skip_ids: set[int], skip_uids: set[str]
 ) -> bool:
-    """True when this roster row already won Most Engaged school-wide."""
+    """True when this roster row already won Most Engaged in this course."""
     sid = int(stat["student_id"])
     if sid in skip_ids:
         return True
@@ -586,7 +602,6 @@ def _announce_impl(
     first_day = award_periods.semester_first_day(semester)
     now = award_periods.school_now()
     mck542_ok = mck542_correction_applied(school)
-    skip_student_ids, skip_row_uids = prior_engaged_student_ids(school, int(semester_id))
     previews: list[ClassPreview] = []
     blocked_any = False
 
@@ -641,6 +656,9 @@ def _announce_impl(
                 )
             )
             continue
+        skip_student_ids, skip_row_uids = prior_engaged_for_class(
+            school, int(semester_id), cid
+        )
         stats = gather_class_stats_for_window(
             school,
             cid,
@@ -649,7 +667,9 @@ def _announce_impl(
             window_end=win_end,
             period_id=int(open_row.get("id") or 0) if open_row else 0,
         )
-        leaders, skipped_n = rank_with_skip(school, stats, skip_student_ids, skip_row_uids)
+        leaders, skipped_n = rank_with_skip(
+            school, stats, skip_student_ids, skip_row_uids
+        )
         empty = not leaders and not any(s["present"] or s["points"] for s in stats)
         winner_rows = [
             {
@@ -692,8 +712,6 @@ def _announce_impl(
         course_of=course_of,
         first_day=first_day,
         now=now,
-        skip_student_ids=skip_student_ids,
-        skip_row_uids=skip_row_uids,
     )
     clear_public_celebration_memo()
     return {
@@ -761,10 +779,7 @@ def _commit_announce(
     previews: list[ClassPreview],
     course_of: dict[int, str],
     first_day: date | None,
-    now: datetime,
-    skip_student_ids: set[int],
-    skip_row_uids: set[str],
-) -> list[dict[str, Any]]:
+    now: datetime,) -> list[dict[str, Any]]:
     """Write periods, winners, snapshot cards, and grants in one transaction."""
     stamp = now.replace(microsecond=0).isoformat()
     utc_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -776,8 +791,6 @@ def _commit_announce(
         course_of=course_of,
         first_day=first_day,
         now=now,
-        skip_student_ids=skip_student_ids,
-        skip_row_uids=skip_row_uids,
     )
     with school._lock:
         conn = school.conn

@@ -12,7 +12,7 @@ export const FRESH_COPY = {
   skipped: "{courses} skipped: shared with another teacher's class.",
   skippedMany: "{courses} skipped: shared with other teachers' classes.",
   tied: "Tied",
-  skippedWinners: "Skipped {n} earlier winners",
+  skippedWinners: "Skipped {n} earlier winners in this course",
   announcedPanel: "On the public board until you announce next month.",
 };
 
