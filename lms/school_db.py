@@ -11136,6 +11136,7 @@ class LovesDB:
                 raise KeyError(f"live session {session_id}")
         row = self.get_live_session(session_id)
         assert row is not None
+        self.invalidate_student_live_shared_slices(session_id=int(session_id))
         return row
 
     @staticmethod
@@ -11538,6 +11539,57 @@ class LovesDB:
         if not text_value or text_value in {"{}", "null"}:
             return None
         return self.student_google_slide(int(session_id))
+
+    def _session_column_stamp_md5(self, session_id: int, column: str) -> str:
+        """Return ``lloves_md5`` for one ``live_class_sessions`` text column.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            column: Sqlite column name (must be a safe identifier).
+
+        Returns:
+            Md5 hex digest, or empty when the row is missing.
+        """
+        if column not in {
+            "active_media_json",
+            "slides_json",
+        }:
+            raise ValueError(f"unsupported stamp column: {column}")
+        with self._lock:
+            row = self.conn.execute(
+                f"SELECT COALESCE({column}, '') AS v FROM live_class_sessions WHERE id = ?",
+                (int(session_id),),
+            ).fetchone()
+        if row is None:
+            return ""
+        return _stamp_md5(row["v"])
+
+    def _active_media_stamp_token(self, session_id: int) -> str:
+        """Revision token for ``active_media_json`` in the student poll stamp."""
+        return self._session_column_stamp_md5(int(session_id), "active_media_json")
+
+    def _slides_json_stamp_token(self, session_id: int) -> str:
+        """Revision token for legacy ``slides_json`` (lesson timeline) writes."""
+        return self._session_column_stamp_md5(int(session_id), "slides_json")
+
+    def _teacher_placement_stamp_token(self, session_id: int) -> str:
+        """Module and slot from teacher state (Lesson Slides relabel, etc.)."""
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT
+                  COALESCE(json_extract(teacher_state_json, '$.live_module'), '') AS live_module,
+                  COALESCE(json_extract(teacher_state_json, '$.live_slot'), '') AS live_slot
+                FROM live_class_sessions
+                WHERE id = ?
+                """,
+                (int(session_id),),
+            ).fetchone()
+        if row is None:
+            return ""
+        module = str(row["live_module"] or "").strip().upper()
+        slot = str(row["live_slot"] or "").strip().upper()
+        return f"{module}|{slot}"
 
     def _google_slides_stamp_token(self, session_id: int) -> str:
         """Slide changes do not move the student poll stamp.
@@ -57381,7 +57433,9 @@ class SchoolDB(LovesDB):
         group-consensus votes so a close, unpublish, checkbox, answer-key
         toggle, or teammate answer cannot keep a stale student frame.
         Board ink is not in this stamp. A stroke or text edit must leave
-        it unchanged.
+        it unchanged. ``active_media_json``, lesson ``slides_json``, and the
+        teacher ``live_module`` / ``live_slot`` placement are in the stamp so
+        cross-worker unchanged polls cannot miss swaps, relabels, or timelines.
 
         The session status and the celebrate flag are in the stamp too
         (MCK-108). End Live Class flips both, so a tab that still sends its
@@ -57576,7 +57630,10 @@ class SchoolDB(LovesDB):
             f"{self._session_timer_stamp_token(int(class_id))}:"
             f"{self._google_slides_stamp_token(int(session_id))}:"
             f"{self._rendered_card_revision(int(session_id), student_id)}:"
-            f"{self._mvp_voter_count(int(session_id))}:{presence_rev}"
+            f"{self._mvp_voter_count(int(session_id))}:"
+            f"{self._active_media_stamp_token(int(session_id))}:"
+            f"{self._teacher_placement_stamp_token(int(session_id))}:"
+            f"{self._slides_json_stamp_token(int(session_id))}:{presence_rev}"
         )
 
     def _session_timer_stamp_token(self, class_id: int) -> str:
@@ -58657,11 +58714,14 @@ class SchoolDB(LovesDB):
                 SELECT
                   COALESCE(active_media_json, '') AS active_media_json,
                   COALESCE(google_slides_json, '') AS google_slides_json,
+                  COALESCE(slides_json, '') AS slides_json,
                   COALESCE(canvas_sync_json, '') AS canvas_sync_json,
                   COALESCE(run_key, '') AS run_key,
                   COALESCE(ended_at, '') AS ended_at,
                   COALESCE(status, '') AS status,
-                  COALESCE(board_gen, 0) AS board_gen
+                  COALESCE(board_gen, 0) AS board_gen,
+                  COALESCE(json_extract(teacher_state_json, '$.live_module'), '') AS live_module,
+                  COALESCE(json_extract(teacher_state_json, '$.live_slot'), '') AS live_slot
                 FROM live_class_sessions
                 WHERE id = ?
                 """,
@@ -58688,9 +58748,15 @@ class SchoolDB(LovesDB):
                 slides_index = 0
         canvas_fp = _stamp_md5(row["canvas_sync_json"])
         board_gen = int(row["board_gen"] or 0)
+        lesson_fp = _stamp_md5(row["slides_json"])
+        placement = (
+            f"{str(row['live_module'] or '').strip().upper()}|"
+            f"{str(row['live_slot'] or '').strip().upper()}"
+        )
         return (
-            f"{media_fp}:{slides_fp}:{slides_rev}:{slides_index}:"
-            f"{canvas_fp}:{board_gen}:{row['run_key']}:{row['ended_at']}:{row['status']}"
+            f"{media_fp}:{slides_fp}:{slides_rev}:{slides_index}:{lesson_fp}:"
+            f"{placement}:{canvas_fp}:{board_gen}:{row['run_key']}:"
+            f"{row['ended_at']}:{row['status']}"
         )
 
     def _build_student_shared_live_slices(

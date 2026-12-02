@@ -621,3 +621,111 @@ class Mck594SharedSliceRevisionTests(LiveBackendStateTests):
 
 if __name__ == "__main__":
     unittest.main()
+
+class Mck594PollStampCrossWorkerTests(LiveBackendStateTests):
+    """Poll stamp must bust ``student_live_poll_unchanged`` across workers."""
+
+    def _peer_worker(self) -> Any:
+        from school_db import SchoolDB
+
+        return SchoolDB(
+            self.school.db_path,
+            self.school.data_dir,
+            live_database_url="",
+        )
+
+    def _capture_stamp(self, worker: Any, student_id: int) -> tuple[int, str]:
+        teacher = worker.live_session_teacher_state_payload(self.session_id)
+        seq = int(teacher.get("state_seq") or 0)
+        stamp = worker.live_student_poll_stamp(
+            self.session_id, self.class_id, student_id
+        )
+        return seq, stamp
+
+    def test_media_write_on_peer_worker_busts_unchanged_stamp(self) -> None:
+        self._begin_and_join(2)
+        sid = int(self.student_ids[0])
+        worker_a = self.school
+        worker_b = self._peer_worker()
+        seq, old_stamp = self._capture_stamp(worker_a, sid)
+        worker_a.set_live_session_active_media(
+            self.session_id,
+            url="/static/lms/media/tests/stamp-media-b.html",
+            title="B",
+        )
+        new_stamp = worker_b.live_student_poll_stamp(
+            self.session_id, self.class_id, sid
+        )
+        self.assertNotEqual(old_stamp, new_stamp)
+        short = worker_b.student_live_poll_unchanged(
+            self.session_id, self.class_id, seq, old_stamp, student_id=sid
+        )
+        self.assertIsNone(short)
+
+    def test_lesson_slides_relabel_on_peer_worker_busts_unchanged_stamp(self) -> None:
+        from lesson_slides_restore import _relabel_run_rows
+
+        self._begin_and_join(2)
+        sid = int(self.student_ids[0])
+        worker_a = self.school
+        worker_b = self._peer_worker()
+        session = worker_a.get_live_session(self.session_id)
+        assert session is not None
+        run_key = str(session.get("run_key") or "rk")
+        with worker_a._lock:
+            payload = worker_a._build_live_session_teacher_state_payload(
+                self.session_id
+            )
+            payload["live_module"] = "M1"
+            payload["live_slot"] = "C2"
+            worker_a.conn.execute(
+                "UPDATE live_class_sessions SET teacher_state_json = ? WHERE id = ?",
+                (json.dumps(payload), int(self.session_id)),
+            )
+            worker_a.conn.commit()
+        seq, old_stamp = self._capture_stamp(worker_a, sid)
+        with worker_a._lock:
+            worker_a.conn.execute("BEGIN IMMEDIATE")
+            _relabel_run_rows(
+                worker_a,
+                int(self.class_id),
+                run_key,
+                "M1",
+                "C2",
+                "M1",
+                "C1",
+                "",
+                apply=True,
+            )
+            worker_a.conn.execute("COMMIT")
+        worker_a._invalidate_teacher_state_caches_after_raw_write(self.session_id)
+        new_stamp = worker_b.live_student_poll_stamp(
+            self.session_id, self.class_id, sid
+        )
+        self.assertNotEqual(old_stamp, new_stamp)
+        short = worker_b.student_live_poll_unchanged(
+            self.session_id, self.class_id, seq, old_stamp, student_id=sid
+        )
+        self.assertIsNone(short)
+
+    def test_slides_json_write_on_peer_worker_busts_unchanged_stamp(self) -> None:
+        self._begin_and_join(2)
+        sid = int(self.student_ids[0])
+        worker_a = self.school
+        worker_b = self._peer_worker()
+        seq, old_stamp = self._capture_stamp(worker_a, sid)
+        worker_a.set_live_session_slides(
+            self.session_id,
+            meeting_date="2026-10-20",
+            presentation_id="stamp-lesson",
+            presentation_url="/preview/stamp-lesson",
+            slides_json={"problem_ids": ["p1"], "rev": 2},
+        )
+        new_stamp = worker_b.live_student_poll_stamp(
+            self.session_id, self.class_id, sid
+        )
+        self.assertNotEqual(old_stamp, new_stamp)
+        short = worker_b.student_live_poll_unchanged(
+            self.session_id, self.class_id, seq, old_stamp, student_id=sid
+        )
+        self.assertIsNone(short)
