@@ -48706,14 +48706,16 @@ class SchoolDB(LovesDB):
 
         mod = str(live_module or "").strip().upper()
         pairs = self.participation_module_counted_pairs(class_id, mod)
-        nudge = module_adjustment(self, int(class_id), mod, int(student_id))
-        if not pairs:
-            return self._as_participation_count(nudge)
         slot_runs: dict[str, str] = {}
         for slot in ("C1", "C2", "C3", "C4"):
             run_key = self._latest_real_run_key_for_slot(class_id, mod, slot)
             if run_key:
                 slot_runs[slot] = str(run_key)
+        nudge = module_adjustment(
+            self, int(class_id), mod, int(student_id), slot_runs=slot_runs
+        )
+        if not pairs:
+            return self._as_participation_count(nudge)
         if not slot_runs:
             return self._as_participation_count(nudge)
         run_filter_parts: list[str] = []

@@ -1037,20 +1037,41 @@ def credit_question_keys(school: Any, run_key: str) -> set[str]:
     return {str(row["question_key"]) for row in rows if row["question_key"]}
 
 
-def module_adjustment(school: Any, class_id: int, live_module: str, student_id: int) -> int:
+def module_adjustment(
+    school: Any,
+    class_id: int,
+    live_module: str,
+    student_id: int,
+    *,
+    slot_runs: dict[str, str] | None = None,
+) -> int:
     """Teacher up/down steps for one student in one module.
+
+    When ``slot_runs`` is set (student dashboard), only credits on those
+    latest runs per slot count. Weekly and end-of-class paths omit it.
 
     Args:
         school: Open school database.
         class_id: Game-show ``classes.id``.
         live_module: Module code such as ``M1``.
         student_id: Roster id.
+        slot_runs: Latest counted run per slot for dashboard numerators.
     """
     from participation_exclusion import sql_exclude_non_counted_participation_run
 
     mod = str(live_module or "").strip().upper()
     if not mod:
         return 0
+    run_filter = ""
+    run_params: list[Any] = []
+    if slot_runs is not None:
+        if not slot_runs:
+            return 0
+        parts: list[str] = []
+        for slot, run_key in sorted(slot_runs.items()):
+            parts.append("(UPPER(p.live_slot) = ? AND p.run_key = ?)")
+            run_params.extend([str(slot).upper(), str(run_key)])
+        run_filter = " AND (" + " OR ".join(parts) + ")"
     real = sql_exclude_non_counted_participation_run("p.class_id", "p.run_key")
     with school._lock:
         row = school.conn.execute(
@@ -1060,9 +1081,9 @@ def module_adjustment(school: Any, class_id: int, live_module: str, student_id: 
             INNER JOIN participation_items p
                 ON p.run_key = c.run_key AND p.question_key = c.question_key
             WHERE p.class_id = ? AND p.live_module = ? AND c.student_id = ?
-            {real}
+            {real}{run_filter}
             """,
-            (int(class_id), mod, int(student_id)),
+            (int(class_id), mod, int(student_id), *run_params),
         ).fetchone()
     return int(row["n"] or 0) if row else 0
 

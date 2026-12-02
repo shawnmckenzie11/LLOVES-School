@@ -27,6 +27,11 @@ from test_participation_mck198 import (  # noqa: E402
     Base,
     open_catchup_ended_iso,
 )
+from vote_build import (  # noqa: E402
+    VOTE_BONUS_SOURCE,
+    WIN_BONUS_SOURCE,
+    bonus_question_key,
+)
 
 TORONTO = ZoneInfo("America/Toronto")
 
@@ -542,6 +547,131 @@ class Mck585GroupSkipFinishTest(Base):
         self.assertFalse(
             any(row["live_slot"] == "C1" and row["live_module"] == "M2" for row in dash["finish_these"])
         )
+
+
+class Mck585DashboardTeacherStepTest(Base):
+    """Board poll teacher steps respect latest-run-per-slot on the dashboard only."""
+
+    def _teacher_board_delta(self, run_key: str, student_id: int, delta: int) -> None:
+        """Insert one teacher up/down step on a participation question."""
+        row = self.school.conn.execute(
+            """
+            SELECT question_key
+            FROM participation_items
+            WHERE class_id = ? AND run_key = ?
+            ORDER BY question_key
+            LIMIT 1
+            """,
+            (self.class_id, str(run_key)),
+        ).fetchone()
+        self.assertIsNotNone(row)
+        stamp = "2026-11-17T10:00:00"
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO board_poll_credit (
+                    run_key, prompt_id, student_id, question_key, worth,
+                    completed, delta, updated_at
+                ) VALUES (?, ?, ?, ?, 1, 0, ?, ?)
+                ON CONFLICT(run_key, prompt_id, student_id) DO UPDATE SET
+                    delta = delta + excluded.delta,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(run_key),
+                    58401,
+                    int(student_id),
+                    str(row["question_key"]),
+                    int(delta),
+                    stamp,
+                ),
+            )
+            self.school.conn.commit()
+
+    def test_superseded_run_teacher_step_ignored_latest_counts(self) -> None:
+        sid = self.students[0]
+        old_run = self.run_class(
+            "M6",
+            "C1",
+            individual=5,
+            group=0,
+            answers={sid: 0},
+            ensure_data_indices=tuple(range(5)),
+            wipe=False,
+        )
+        new_run = self.run_class(
+            "M6",
+            "C1",
+            individual=1,
+            group=0,
+            answers={sid: 0},
+            ensure_data_indices=(0,),
+            wipe=False,
+        )
+        self._teacher_board_delta(old_run, sid, 1)
+        dash = self.school.student_dashboard_payload(self.class_id, sid)
+        self.assertEqual(dash["individual_engagement"], "0/1")
+        self._teacher_board_delta(new_run, sid, 1)
+        dash = self.school.student_dashboard_payload(self.class_id, sid)
+        self.assertEqual(dash["individual_engagement"], "1/1")
+
+
+class Mck585DashboardVoteBonusTest(Base):
+    def test_vote_and_win_bonus_keys_do_not_change_dashboard_xy(self) -> None:
+        sid = self.students[0]
+        run_key = self.run_class(
+            "M6",
+            "C1",
+            individual=2,
+            group=0,
+            answers={sid: 1},
+            wipe=False,
+        )
+        row = self.school.conn.execute(
+            """
+            SELECT question_key
+            FROM participation_items
+            WHERE class_id = ? AND run_key = ?
+            ORDER BY question_key
+            LIMIT 1
+            """,
+            (self.class_id, run_key),
+        ).fetchone()
+        self.assertIsNotNone(row)
+        base_key = str(row["question_key"])
+        vote_key = bonus_question_key(base_key, VOTE_BONUS_SOURCE)
+        win_key = bonus_question_key(base_key, WIN_BONUS_SOURCE)
+        dash_before = self.school.student_dashboard_payload(self.class_id, sid)
+        answered, _offered = dash_before["individual_engagement"].split("/")
+        when = "2026-11-17T10:05:00"
+        with self.school._lock:
+            for key, source, points in (
+                (vote_key, VOTE_BONUS_SOURCE, 0.25),
+                (win_key, WIN_BONUS_SOURCE, 0.5),
+            ):
+                self.school.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO participation_answers (
+                        class_id, run_key, live_module, question_key,
+                        student_id, source, answer_json, answered_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self.class_id,
+                        run_key,
+                        "M6",
+                        key,
+                        sid,
+                        source,
+                        json.dumps({"points": points, "kind": source}),
+                        when,
+                    ),
+                )
+            self.school.conn.commit()
+        dash_after = self.school.student_dashboard_payload(self.class_id, sid)
+        self.assertEqual(dash_before["individual_engagement"], dash_after["individual_engagement"])
+        weekly = self.school.participation_student_module_answered(self.class_id, "M6", sid)
+        self.assertGreater(float(weekly), float(answered))
 
 
 class Mck585DedupeFinishRowTest(Base):
