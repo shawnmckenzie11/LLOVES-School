@@ -556,7 +556,7 @@ def wrap_cpu_quota_out(
 def pin_cpu_quota(master_pid: int, percent: float) -> str:
     """Move a running gunicorn into ``cpu.max`` and pin it to core 0.
 
-    Boot stays uncapped. Four workers cannot finish ``create_app`` inside a
+    Boot stays uncapped. Three workers cannot finish ``create_app`` inside a
     hard 6.25% share, and this cgroup has no CPU burst. The cap is on
     before any load client starts.
 

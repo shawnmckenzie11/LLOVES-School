@@ -58,7 +58,7 @@ THREADS = 8
 # Must be at least ``THREADS`` so every thread can hold one checkout briefly.
 PRESENCE_POOL_SIZE = THREADS
 # MCK-231: no ``--max-requests``. Recycling every ~1000 requests cost one
-# of four workers every 4-5 minutes during a 30-student class (each recycle
+# of three workers every few minutes during a 30-student class (each recycle
 # drained for up to 25 s, then booted under CPU pressure and shed /state).
 # The per-worker growth it was hiding is fixed at the source; see
 # ``scripts/load_class.py`` for the 60-minute flat-memory bar.

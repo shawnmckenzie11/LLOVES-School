@@ -4,11 +4,11 @@ Ink used to live in one JSON blob rewritten on every POST. That
 read-modify-write lost points across gunicorn workers. A board is now a
 sequence of ops. ``board_seq`` is a per-board counter advanced with
 ``UPDATE … RETURNING`` inside the same transaction as the inserts, so
-four workers cannot hand out the same sequence number.
+three workers cannot hand out the same sequence number.
 
 Postgres is the store when live presence is attached. Sqlite is the
 fallback for local dev and CI. Schema creation takes a Postgres advisory
-lock and ignores a duplicate-table race so four workers can boot together.
+lock and ignores a duplicate-table race so three workers can boot together.
 """
 
 from __future__ import annotations

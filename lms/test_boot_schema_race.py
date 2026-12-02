@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCK-104 / MCK-76: startup schema migrations race across gunicorn workers.
 
-Production runs four gunicorn workers without ``--preload``. Each worker
+Production runs three gunicorn workers without ``--preload``. Each worker
 builds ``SchoolDB`` on the same sqlite file, and every additive migration is
 ``PRAGMA table_info`` then ``ALTER TABLE ... ADD COLUMN``. On a DB missing a
 column (fresh volume, or a deploy that adds one) two workers can both see it
