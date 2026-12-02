@@ -36,8 +36,8 @@ _MAX_IDLE_SECONDS = 15.0
 _TCP_USER_TIMEOUT_MS = 8000
 _POOL_WAIT_SECONDS = 2.0
 _PRESENCE_LOG_INTERVAL_S = 10.0
-_DEFAULT_CONNECT_TIMEOUT_S = 1
-_MIN_CONNECT_TIMEOUT_S = 1
+_DEFAULT_CONNECT_TIMEOUT_S = 2
+_MIN_CONNECT_TIMEOUT_S = 2
 _DEFAULT_BREAKER_COOLDOWN_S = 20.0
 _MIN_BREAKER_COOLDOWN_S = 15.0
 _MAX_BREAKER_COOLDOWN_S = 30.0
@@ -235,8 +235,10 @@ _CONNECT_TIMEOUT_WARNED = False
 def presence_connect_timeout_seconds() -> int:
     """Whole seconds for ``psycopg.connect(connect_timeout=…)``.
 
+    psycopg floors sub-2 values to 2 seconds (libpq ``connect_timeout``).
+
     Returns:
-        ``LIVE_PG_CONNECT_TIMEOUT``, default 1, minimum 1.
+        ``LIVE_PG_CONNECT_TIMEOUT``, default 2, minimum 2.
     """
     global _CONNECT_TIMEOUT_WARNED
     import os
@@ -558,6 +560,7 @@ class LivePresenceStore:
         self._probe_lease_until = 0.0
         self._consecutive_connect_fails = 0
         self._recent_connect_fail_at: list[float] = []
+        self._dial_lock = threading.Lock()
         self.ensure_schema()
 
     def connect_breaker_is_open(self) -> bool:
@@ -1450,7 +1453,16 @@ class LivePresenceStore:
         try:
             raw = self._take_idle()
             if raw is None:
-                raw = self._connect(bypass_breaker=bypass_breaker)
+                own_dial = False
+                if not bypass_breaker:
+                    own_dial = self._dial_lock.acquire(blocking=False)
+                    if not own_dial:
+                        raise LivePresenceCircuitOpen("dial in flight")
+                try:
+                    raw = self._connect(bypass_breaker=bypass_breaker)
+                finally:
+                    if own_dial:
+                        self._dial_lock.release()
             wrapped = _PresenceConnection(self, raw)
             try:
                 yield wrapped

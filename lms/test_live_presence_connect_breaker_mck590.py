@@ -55,6 +55,7 @@ def _store(pool_size: int = 2) -> LivePresenceStore:
     store._probe_lease_until = 0.0
     store._consecutive_connect_fails = 0
     store._recent_connect_fail_at = []
+    store._dial_lock = __import__('threading').Lock()
     return store
 
 
@@ -79,17 +80,55 @@ class PresenceConnectBreakerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._env.stop()
 
-    def test_connect_timeout_defaults_to_one(self) -> None:
-        """Default dial timeout is 1s; env overrides are clamped to at least 1."""
+    def test_connect_timeout_minimum_two(self) -> None:
+        """``LIVE_PG_CONNECT_TIMEOUT`` defaults to 2; values below 2 floor at 2."""
         os.environ.pop("LIVE_PG_CONNECT_TIMEOUT", None)
-        self.assertEqual(presence_connect_timeout_seconds(), 1)
-        os.environ["LIVE_PG_CONNECT_TIMEOUT"] = "0"
-        self.assertEqual(presence_connect_timeout_seconds(), 1)
+        self.assertEqual(presence_connect_timeout_seconds(), 2)
         os.environ["LIVE_PG_CONNECT_TIMEOUT"] = "1"
+        self.assertEqual(presence_connect_timeout_seconds(), 2)
         with mock.patch("psycopg.connect") as connect:
             connect.return_value = _Conn("live")
             self.store._dial_postgres()
-        self.assertEqual(connect.call_args.kwargs["connect_timeout"], 1)
+        self.assertEqual(connect.call_args.kwargs["connect_timeout"], 2)
+
+    def test_single_flight_dial_while_one_connect_in_flight(self) -> None:
+        """Only one thread dials; peers fail fast like the breaker-open path."""
+        self.store._pool_size = 8
+        self.store._sem = threading.BoundedSemaphore(8)
+        hold = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def slow_connect(*_a: Any, **_k: Any) -> _Conn:
+            calls["n"] += 1
+            hold.set()
+            release.wait(timeout=5)
+            raise psycopg.OperationalError("down")
+
+        fast: list[float] = []
+        gate = threading.Barrier(6)
+
+        def worker() -> None:
+            gate.wait()
+            start = time.monotonic()
+            try:
+                with self.store._conn():
+                    pass
+            except (LivePresenceCircuitOpen, LivePresenceUnavailable):
+                fast.append(time.monotonic() - start)
+
+        with mock.patch("psycopg.connect", slow_connect):
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for thread in threads:
+                thread.start()
+            if not hold.wait(timeout=2):
+                raise AssertionError("dial never started")
+            self.assertEqual(calls["n"], 1)
+            release.set()
+            for thread in threads:
+                thread.join(timeout=10)
+        self.assertGreaterEqual(len(fast), 5)
+        self.assertLess(max(fast), 0.5, f"slow peers waited: {fast}")
 
     def test_trips_after_two_failures_within_ten_seconds(self) -> None:
         """Two dial failures inside the window open the circuit."""
