@@ -1662,7 +1662,11 @@ def register_live(app, school, shared):
         of truth after this redirect.
         """
         try:
-            resolved = school.resolve_student_visit_token(token, allow_left=True)
+            from auth import resolve_student_visit_token_for_request
+
+            resolved = resolve_student_visit_token_for_request(
+                school, token, allow_left=True
+            )
             attendee = (
                 school.touch_live_session_heartbeat(token)
                 if resolved is not None
@@ -1852,7 +1856,11 @@ def register_live(app, school, shared):
         """
         presented = explicit_visit_token_from_request() or rejoin_token_from_cookie()
         if presented:
-            resolved = school.resolve_student_visit_token(presented, allow_left=True)
+            from auth import resolve_student_visit_token_for_request
+
+            resolved = resolve_student_visit_token_for_request(
+                school, presented, allow_left=True
+            )
             if resolved is None:
                 return _code_box_refusal()
             if row is not None and not _exit_feedback_visit_matches(row, resolved):

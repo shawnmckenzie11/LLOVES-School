@@ -17,6 +17,7 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from app import create_app  # noqa: E402
 from live_presence import LivePresenceUnavailable  # noqa: E402
+from test_rank_challenge_mck171 import ChallengeHarness  # noqa: E402
 
 
 class _OverlayPresence:
@@ -59,6 +60,28 @@ class _OverlayPresence:
             if found is not None:
                 out[int(aid)] = dict(found)
         return out
+
+    def get_by_token(self, token: str) -> dict[str, Any] | None:
+        """Return one attendee row for heartbeat writes.
+
+        Args:
+            token: ``live_session_attendees.visit_token``.
+        """
+        cleaned = (token or "").strip()
+        for row in self.by_id.values():
+            if str(row.get("visit_token") or "") == cleaned:
+                item = dict(row)
+                item["session_status"] = "active"
+                return item
+        return None
+
+    def resume_if_stale(self, attendee: dict[str, Any], **_: object) -> dict[str, Any]:
+        """Pretend the heartbeat write succeeded.
+
+        Args:
+            attendee: Current presence row.
+        """
+        return dict(attendee)
 
     def sweep(self, session_id: int, **_kwargs: object) -> int:
         """No-op heartbeat sweep for roster tests.
@@ -259,6 +282,66 @@ class RosterPresenceBatchTests(unittest.TestCase):
         body = rv.get_json()
         self.assertTrue(body.get("ok"), body)
         self.assertGreaterEqual(int(body.get("count") or 0), 30)
+
+
+class StudentPollPresenceBatchTests(ChallengeHarness):
+    """Student ``/api/student/state`` batches roster presence per list call."""
+
+    def setUp(self) -> None:
+        """Six students, two teams, and a published group rank item."""
+        super().setUp()
+        self._list_calls = 0
+        self._overlay = _OverlayPresence({})
+        self._populate_overlays()
+        self.school.presence = self._overlay
+        _orig_list = self.school.list_live_session_attendees
+
+        def counting_list(
+            session_id: int, *, present_only: bool = False
+        ) -> list[dict[str, Any]]:
+            """Count roster lists and delegate to ``SchoolDB``."""
+            self._list_calls += 1
+            return _orig_list(session_id, present_only=present_only)
+
+        self.school.list_live_session_attendees = counting_list  # type: ignore[method-assign]
+        self._challenge(mode="together")
+
+    def _populate_overlays(self) -> None:
+        """Build in-memory Postgres overlays from sqlite attendees."""
+        saved = self.school.presence
+        self.school.presence = None
+        try:
+            for row in self.school.list_live_session_attendees(self.session_id):
+                self._overlay.by_id[int(row["id"])] = dict(row)
+        finally:
+            self.school.presence = saved
+
+    def test_student_full_poll_batches_each_attendee_list(self) -> None:
+        """Each ``list_live_session_attendees`` in the payload uses one batch."""
+        self._overlay.get_by_ids_calls = 0
+        self._list_calls = 0
+        rv = self.students["Ava"].get("/api/student/state")
+        body_text = rv.get_data(as_text=True)
+        self.assertEqual(rv.status_code, 200, body_text[:400])
+        self.assertGreater(self._list_calls, 0)
+        self.assertEqual(self._overlay.get_by_ids_calls, self._list_calls)
+
+    def test_visit_token_resolved_once_per_student_poll(self) -> None:
+        """Visit-token lookup memoizes to one ``resolve`` per HTTP request."""
+        calls: list[int] = []
+        real = self.school.resolve_student_visit_token
+
+        def counting_resolve(
+            token: str, *, allow_left: bool = False
+        ) -> dict[str, Any] | None:
+            """Count underlying resolve calls through the request memo."""
+            calls.append(1)
+            return real(token, allow_left=allow_left)
+
+        self.school.resolve_student_visit_token = counting_resolve  # type: ignore[method-assign]
+        rv = self.students["Ava"].get("/api/student/state")
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:300])
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

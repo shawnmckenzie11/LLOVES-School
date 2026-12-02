@@ -840,7 +840,11 @@ def _student_owner_session_id(kwargs: dict[str, Any]) -> int | None:
         token = visit_token_from_request()
         if token:
             try:
-                resolved = _school().resolve_student_visit_token(token, allow_left=True)
+                from auth import resolve_student_visit_token_for_request
+
+                resolved = resolve_student_visit_token_for_request(
+                    _school(), token, allow_left=True
+                )
             except Exception:
                 resolved = None
             if resolved is not None:
