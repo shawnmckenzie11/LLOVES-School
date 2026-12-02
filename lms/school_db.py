@@ -44223,7 +44223,14 @@ class SchoolDB(LovesDB):
                 return None
         stored = dict(row) if row else None
         if stored is not None and self.presence is not None:
-            self.presence.mark_left(int(stored["id"]), now)
+            try:
+                self.presence.mark_left(int(stored["id"]), now)
+            except Exception as exc:
+                from live_presence import LivePresenceUnavailable, note_presence_blip
+
+                if not isinstance(exc, LivePresenceUnavailable):
+                    raise
+                note_presence_blip(f"mark left skipped attendee={stored.get('id')}")
             stored = self._apply_presence(stored)
         return stored
 

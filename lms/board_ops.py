@@ -2801,7 +2801,7 @@ class PostgresBoardOps(_BoardStore):
         from live_presence import ddl_race
 
         statements = [part.strip() for part in _POSTGRES_DDL.split(";") if part.strip()]
-        with self.presence._conn() as wrapped:
+        with self.presence._conn(bypass_breaker=True) as wrapped:
             raw = wrapped.connection
             with raw.transaction():
                 raw.execute("SELECT pg_advisory_xact_lock(%s)", (_BOARD_DDL_LOCK,))

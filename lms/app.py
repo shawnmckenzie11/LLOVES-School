@@ -587,6 +587,24 @@ def _json_error(exc: BaseException):
         )
     if isinstance(exc, ValueError):
         return jsonify({"ok": False, "error": str(exc)}), 400
+    from live_presence import (
+        LivePresenceCircuitOpen,
+        LivePresenceUnavailable,
+        note_presence_blip,
+        presence_retry_after_seconds,
+    )
+
+    if isinstance(exc, (LivePresenceUnavailable, LivePresenceCircuitOpen)):
+        note_presence_blip("staff api presence unavailable")
+        response = jsonify(
+            {
+                "ok": False,
+                "error": "Live class storage is busy — try again.",
+                "retry": True,
+            }
+        )
+        response.headers["Retry-After"] = str(presence_retry_after_seconds())
+        return response, 503
     # KeyError, FileNotFoundError, and ValueError are the API contract.
     # Anything else is a fault the handler was hiding behind a JSON 500.
     report_swallowed("json api")
@@ -596,22 +614,33 @@ def _json_error(exc: BaseException):
 _BOARD_POOL_RETRY_AFTER = "2"
 
 
-def _board_read_pool_busy(exc: BaseException):
-    """Map a saturated presence pool to HTTP 503 for board delta reads.
+def live_presence_board_retry(exc: BaseException):
+    """Map presence pool saturation or a connect breaker to HTTP 503.
 
     Args:
-        exc: Error from ``read_board`` / ``board_delta``.
+        exc: Error from a board read or write on the presence pool.
 
     Returns:
-        ``(response, status)`` when ``exc`` is pool busy, else ``None``.
+        ``(response, status)`` when ``exc`` is a presence retry, else ``None``.
     """
-    from live_presence import LivePresenceUnavailable, note_presence_blip
+    from live_presence import (
+        LivePresenceCircuitOpen,
+        LivePresenceUnavailable,
+        note_presence_blip,
+        presence_retry_after_seconds,
+    )
 
-    if not isinstance(exc, LivePresenceUnavailable):
+    if not isinstance(exc, (LivePresenceUnavailable, LivePresenceCircuitOpen)):
         return None
-    if "pool busy" not in str(exc):
-        return None
-    note_presence_blip("board read pool busy")
+    if isinstance(exc, LivePresenceCircuitOpen):
+        note_presence_blip("board presence circuit open")
+        retry_after = str(presence_retry_after_seconds())
+    elif "pool busy" in str(exc):
+        note_presence_blip("board read pool busy")
+        retry_after = _BOARD_POOL_RETRY_AFTER
+    else:
+        note_presence_blip("board presence unavailable")
+        retry_after = str(presence_retry_after_seconds())
     response = jsonify(
         {
             "ok": False,
@@ -619,8 +648,13 @@ def _board_read_pool_busy(exc: BaseException):
             "retry": True,
         }
     )
-    response.headers["Retry-After"] = _BOARD_POOL_RETRY_AFTER
+    response.headers["Retry-After"] = retry_after
     return response, 503
+
+
+def _board_read_pool_busy(exc: BaseException):
+    """Backward-compatible alias for board delta read handlers."""
+    return live_presence_board_retry(exc)
 
 
 def _artifact_busy(action: str):

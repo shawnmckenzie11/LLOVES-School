@@ -2381,6 +2381,15 @@ def append_question_board_ops(
         )
     except BoardImageMissing as exc:
         raise QuestionBoardError(str(exc), 404) from exc
+    except Exception as exc:
+        try:
+            from live_presence import LivePresenceCircuitOpen, LivePresenceUnavailable
+        except ImportError:
+            from lms.live_presence import LivePresenceCircuitOpen, LivePresenceUnavailable
+
+        if isinstance(exc, (LivePresenceUnavailable, LivePresenceCircuitOpen)):
+            raise QuestionBoardError("Board is busy — try again.", 503) from exc
+        raise
     if owner != "teacher" and _ops_award_participation(cleaned):
         from board_poll_score import note_contribution
 
