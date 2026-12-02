@@ -82,6 +82,19 @@ from serve_capacity import (  # noqa: E402
 )
 
 try:
+    from student_live_build_cache import (
+        begin_student_live_build,
+        end_student_live_build,
+        memoized_teacher_state,
+    )
+except ImportError:
+    from lms.student_live_build_cache import (
+        begin_student_live_build,
+        end_student_live_build,
+        memoized_teacher_state,
+    )
+
+try:
     from bank_lint import lints_library_after as _lints_library_after
     from bank_lint import lints_question_after as _lints_question_after
     from bank_lint import safe_lint_questions as _safe_lint_questions
@@ -38834,6 +38847,24 @@ class SchoolDB(LovesDB):
         Raises:
             KeyError: If the live session is missing.
         """
+        return memoized_teacher_state(
+            int(session_id), lambda: self._build_live_session_teacher_state_payload(int(session_id))
+        )
+
+    def _build_live_session_teacher_state_payload(
+        self, session_id: int
+    ) -> dict[str, Any]:
+        """Load public teacher state from sqlite (uncached).
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+
+        Returns:
+            Public teacher state. Defaults when the column is empty.
+
+        Raises:
+            KeyError: If the live session is missing.
+        """
         with self._lock:
             row = self.conn.execute(
                 """
@@ -58291,6 +58322,7 @@ class SchoolDB(LovesDB):
             PollBudgetExceeded: The poll budget was spent before a later slice.
         """
         token = begin_poll_budget()
+        begin_student_live_build(self, int(live_session_id), int(class_id))
         try:
             return self._fill_student_live_payload(
                 live_session_id,
@@ -58302,6 +58334,7 @@ class SchoolDB(LovesDB):
                 client_prefetch_stamp=client_prefetch_stamp,
             )
         finally:
+            end_student_live_build()
             end_poll_budget(token)
 
     def assemble_student_home_shell(
@@ -58341,6 +58374,7 @@ class SchoolDB(LovesDB):
             PollBudgetExceeded: The poll budget was spent before a later slice.
         """
         token = begin_poll_budget()
+        begin_student_live_build(self, int(live_session_id), int(class_id))
         try:
             return self._fill_student_live_payload(
                 live_session_id,
@@ -58352,6 +58386,7 @@ class SchoolDB(LovesDB):
                 shell_only=True,
             )
         finally:
+            end_student_live_build()
             end_poll_budget(token)
 
 
