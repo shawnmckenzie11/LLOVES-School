@@ -2652,9 +2652,7 @@ class LovesDB:
         self.it_email = it_email.lower().strip()
         self._lock = threading.RLock()
         self._sweep_at: dict[int, float] = {}
-        self._live_state_attendee_reuse: tuple[int, list[dict[str, Any]]] | None = (
-            None
-        )
+        self._live_state_attendee_reuse_local = threading.local()
         self.presence = None
         self.hot_sqlite_writes = 0
         self._live_database_url = live_database_url
@@ -22176,12 +22174,14 @@ class SchoolDB(LovesDB):
             session_id: ``live_class_sessions.id``.
             present_only: When True, omit attendees with ``left_at`` set.
         """
-        reuse = self._live_state_attendee_reuse
+        reuse = self._live_state_attendee_frame()
         if reuse is not None and int(reuse[0]) == int(session_id):
             cached = reuse[1]
             if present_only:
-                return [row for row in cached if not row.get("left_at")]
-            return cached
+                return [
+                    dict(row) for row in cached if not row.get("left_at")
+                ]
+            return [dict(row) for row in cached]
         sql = """
             SELECT * FROM live_session_attendees
             WHERE live_session_id = ?
@@ -22231,7 +22231,35 @@ class SchoolDB(LovesDB):
                     people = merged
         if present_only and presence is not None:
             people = [row for row in people if not row.get("left_at")]
-        return people
+        return [dict(row) for row in people]
+
+    def _live_state_attendee_frame(
+        self,
+    ) -> tuple[int, list[dict[str, Any]]] | None:
+        """Return the current thread's live-state attendee reuse frame.
+
+        Returns:
+            ``(session_id, attendee_rows)`` when this thread is building
+            staff live state, else ``None``.
+        """
+        return getattr(self._live_state_attendee_reuse_local, "frame", None)
+
+    def _set_live_state_attendee_frame(
+        self, session_id: int, attendees: list[dict[str, Any]]
+    ) -> None:
+        """Pin one attendee snapshot for nested list calls on this thread only.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            attendees: Rows from the first overlay in this state build.
+        """
+        copies = [dict(row) for row in attendees]
+        self._live_state_attendee_reuse_local.frame = (int(session_id), copies)
+
+    def _clear_live_state_attendee_frame(self) -> None:
+        """Drop the reuse frame for the current thread."""
+        if hasattr(self._live_state_attendee_reuse_local, "frame"):
+            delattr(self._live_state_attendee_reuse_local, "frame")
 
     @emits("present.stale", _ev_stale)
     def sweep_stale_live_attendees(
@@ -57322,7 +57350,7 @@ class SchoolDB(LovesDB):
                 self._publish_restored_team_lock(session_id)
         self.sweep_stale_live_attendees(session_id)
         attendees = self.list_live_session_attendees(session_id)
-        self._live_state_attendee_reuse = (int(session_id), attendees)
+        self._set_live_state_attendee_frame(session_id, attendees)
         try:
             return self._finish_live_session_state(
                 session_id,
@@ -57331,7 +57359,7 @@ class SchoolDB(LovesDB):
                 light=light,
             )
         finally:
-            self._live_state_attendee_reuse = None
+            self._clear_live_state_attendee_frame()
 
     def _finish_live_session_state(
         self,

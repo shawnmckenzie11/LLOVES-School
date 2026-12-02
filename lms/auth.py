@@ -504,25 +504,47 @@ def resolve_student_visit_token_for_request(
         allow_left: When True, include attendees already marked left.
 
     Returns:
-        Same shape as :meth:`SchoolDB.resolve_student_visit_token`.
+        A read-only copy with the same shape as
+        :meth:`SchoolDB.resolve_student_visit_token`.
     """
-    from flask import g
+    from flask import request
 
     cleaned = (token or "").strip()
     if not cleaned:
         return None
     if not has_request_context():
         return school.resolve_student_visit_token(cleaned, allow_left=allow_left)
-    cache = g.get("_mck592_visit_token_cache")
+    memo_key = "lloves.mck592.visit_token_cache"
+    cache = request.environ.get(memo_key)
     if cache is None:
         cache = {}
-        g._mck592_visit_token_cache = cache
+        request.environ[memo_key] = cache
     key = (cleaned, bool(allow_left))
     if key in cache:
-        return cache[key]
+        return _copy_resolved_visit_token(cache[key])
     resolved = school.resolve_student_visit_token(cleaned, allow_left=allow_left)
     cache[key] = resolved
-    return resolved
+    return _copy_resolved_visit_token(resolved)
+
+
+def _copy_resolved_visit_token(
+    resolved: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return a shallow copy so callers cannot mutate the request memo.
+
+    Args:
+        resolved: ``resolve_student_visit_token`` payload, or ``None``.
+    """
+    if resolved is None:
+        return None
+    attendee = resolved.get("attendee")
+    session_row = resolved.get("session")
+    item = dict(resolved)
+    if isinstance(attendee, dict):
+        item["attendee"] = dict(attendee)
+    if isinstance(session_row, dict):
+        item["session"] = dict(session_row)
+    return item
 
 
 def _tap_staff_class_list(db: SchoolDB, live_session_id: int, student_id: Any) -> None:
