@@ -25,6 +25,8 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from app import create_app  # noqa: E402
 from student_live_build_cache import (  # noqa: E402
+    begin_student_live_build,
+    end_student_live_build,
     SHARED_CACHE_TTL_S,
     clear_student_shared_cache,
     freeze_student_shared_slices,
@@ -416,6 +418,89 @@ class Mck594ImmutabilityUnitTests(unittest.TestCase):
         hit2, _ = get_student_shared_slices(key)
         assert hit2 is not None
         self.assertFalse(hit2["teacher_state"].get("eyes_up"))
+
+
+
+class Mck594RawSqlTeacherInvalidationTests(LiveBackendStateTests):
+    """Raw SQL teacher_state writers must bust MCK-599 memo and MCK-594 LRU."""
+
+    def test_release_eyes_up_clears_stale_teacher_memo(self) -> None:
+        """``release_eyes_up`` after commit matches sqlite on the next memo read."""
+        payload = dict(
+            self.school._build_live_session_teacher_state_payload(self.session_id)
+        )
+        payload["eyes_up"] = True
+        payload["state_seq"] = int(payload.get("state_seq") or 0) + 1
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE live_class_sessions SET teacher_state_json = ? WHERE id = ?",
+                (json.dumps(payload), int(self.session_id)),
+            )
+            self.school.conn.commit()
+        begin_student_live_build(self.session_id, self.class_id)
+        try:
+            first = self.school.live_session_teacher_state_payload(self.session_id)
+            first["eyes_up"] = True
+            self.school.release_eyes_up(self.session_id)
+            memo = self.school.live_session_teacher_state_payload(self.session_id)
+            db = self.school._build_live_session_teacher_state_payload(self.session_id)
+            self.assertEqual(memo.get("eyes_up"), db.get("eyes_up"))
+            self.assertFalse(memo.get("eyes_up"))
+        finally:
+            end_student_live_build()
+
+    def test_dismiss_ended_celebrations_clears_stale_teacher_memo(self) -> None:
+        """Ended-session celebrate clear busts teacher memo."""
+        self.school.close_live_class_for_celebration(int(self.class_id))
+        sid = int(self.session_id)
+        begin_student_live_build(sid, self.class_id)
+        try:
+            first = self.school.live_session_teacher_state_payload(sid)
+            first["celebrate"] = True
+            self.school.dismiss_ended_celebrations(int(self.class_id), [sid])
+            memo = self.school.live_session_teacher_state_payload(sid)
+            db = self.school._build_live_session_teacher_state_payload(sid)
+            self.assertEqual(memo.get("celebrate"), db.get("celebrate"))
+            self.assertFalse(memo.get("celebrate"))
+        finally:
+            end_student_live_build()
+
+    def test_lesson_slides_relabel_clears_stale_teacher_memo(self) -> None:
+        """``_relabel_run_rows`` commit path busts teacher memo for touched sessions."""
+        from lesson_slides_restore import _relabel_run_rows
+
+        session = self.school.get_live_session(self.session_id)
+        assert session is not None
+        run_key = str(session.get("run_key") or "")
+        module = str(session.get("live_module") or "M1")
+        slot = str(session.get("live_slot") or "C2")
+        begin_student_live_build(self.session_id, self.class_id)
+        try:
+            self.school.live_session_teacher_state_payload(self.session_id)
+            with self.school._lock:
+                self.school.conn.execute("BEGIN IMMEDIATE")
+                _counts, teacher_session_ids = _relabel_run_rows(
+                    self.school,
+                    int(self.class_id),
+                    run_key,
+                    module,
+                    slot,
+                    "M1",
+                    "C1",
+                    "",
+                    apply=True,
+                )
+                self.school.conn.execute("COMMIT")
+            for relabel_sid in teacher_session_ids:
+                self.school._invalidate_teacher_state_caches_after_raw_write(
+                    int(relabel_sid)
+                )
+            memo = self.school.live_session_teacher_state_payload(self.session_id)
+            db = self.school._build_live_session_teacher_state_payload(self.session_id)
+            self.assertEqual(memo.get("live_slot"), db.get("live_slot"))
+            self.assertEqual(memo.get("live_slot"), "C1")
+        finally:
+            end_student_live_build()
 
 
 if __name__ == "__main__":

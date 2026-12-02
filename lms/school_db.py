@@ -52284,6 +52284,7 @@ class SchoolDB(LovesDB):
                 (json.dumps(stored), int(session_id)),
             )
             self.conn.commit()
+        self._invalidate_teacher_state_caches_after_raw_write(int(session_id))
         return self.live_session_teacher_state_payload(int(session_id))
 
     def _unsaved_live_answers_remain(self, session_id: int) -> bool:
@@ -52844,6 +52845,7 @@ class SchoolDB(LovesDB):
         if not session_ids:
             return 0
         updated = 0
+        updated_session_ids: list[int] = []
         with self._lock:
             for sid in session_ids:
                 row = self.conn.execute(
@@ -52878,8 +52880,11 @@ class SchoolDB(LovesDB):
                     (json.dumps(stored), int(sid), int(class_id)),
                 )
                 updated += 1
+                updated_session_ids.append(int(sid))
             if updated and self.conn.in_transaction:
                 self.conn.commit()
+        for sid in updated_session_ids:
+            self._invalidate_teacher_state_caches_after_raw_write(sid)
         return updated
 
     def _delete_quit_owned_rows_unlocked(
@@ -58537,6 +58542,24 @@ class SchoolDB(LovesDB):
             teacher_state=teacher_state,
             metadata=metadata,
         )
+
+    def _invalidate_teacher_state_caches_after_raw_write(self, session_id: int) -> None:
+        """Bust MCK-599 teacher memo and MCK-594 shared LRU after direct SQL writes.
+
+        Raw ``teacher_state_json`` updates that bypass ``_write_teacher_state``
+        must call this after ``commit`` so student builds do not serve stale
+        teacher slices from thread memo or the per-worker LRU.
+
+        Args:
+            session_id: ``live_class_sessions.id`` that was updated.
+        """
+        invalidate_teacher_state(int(session_id))
+        session_row = self.get_live_session(int(session_id))
+        if session_row is not None:
+            self.invalidate_student_live_shared_slices(
+                class_id=int(session_row["class_id"]),
+                session_id=int(session_id),
+            )
 
     def invalidate_student_live_shared_slices(
         self,
