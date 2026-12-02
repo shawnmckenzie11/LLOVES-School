@@ -96,13 +96,21 @@ class ClearQuestionSkipTests(unittest.TestCase):
         )
         return int(created["id"])
 
-    def _start(self, class_id: int, teacher_id: int, *, is_test: bool = False) -> int:
+    def _start(
+        self,
+        class_id: int,
+        teacher_id: int,
+        *,
+        is_test: bool = False,
+        replace_saved: bool = False,
+    ) -> int:
         """Start one live session and return its id.
 
         Args:
             class_id: Game-show ``classes.id``.
             teacher_id: Staff ``users.id``.
             is_test: True for a rehearsal.
+            replace_saved: MCK-586 confirm when targeting a saved real slot.
         """
         live = self.school.start_live_class_session(
             int(class_id),
@@ -110,6 +118,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
             live_module="M1",
             live_slot="C1",
             is_test=is_test,
+            replace_saved=bool(replace_saved),
         )
         return int(live["id"])
 
@@ -388,7 +397,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
             question_key="first",
         )
         self.school.end_live_class_session(first, record_participation=False)
-        second = self._start(self.class_id, self.teacher_id)
+        second = self._start(self.class_id, self.teacher_id, replace_saved=True)
         second_key = self._run_key(second)
         self._insert_skip(
             class_id=self.class_id,
@@ -429,7 +438,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
             question_key="kept",
         )
         self.school.end_live_class_session(kept, record_participation=True)
-        removed = self._start(self.class_id, self.teacher_id)
+        removed = self._start(self.class_id, self.teacher_id, replace_saved=True)
         removed_key = self._run_key(removed)
         self._insert_skip(
             class_id=self.class_id,
@@ -592,7 +601,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
 
     def test_restore_keeps_the_run_skips(self) -> None:
         """Restore writes the run back and leaves its skip rows in place."""
-        restored = self._start(self.class_id, self.teacher_id)
+        restored = self._start(self.class_id, self.teacher_id, replace_saved=True)
         restored_key = self._run_key(restored)
         self.school.end_live_class_session(restored, record_participation=False)
         self._insert_skip(
@@ -669,7 +678,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
             question_key="owned-b",
         )
         self.school.end_live_class_session(owned, record_participation=False)
-        owned_again = self._start(self.class_id, self.teacher_id)
+        owned_again = self._start(self.class_id, self.teacher_id, replace_saved=True)
         owned_again_key = self._run_key(owned_again)
         self._insert_skip(
             class_id=self.class_id,
@@ -689,7 +698,7 @@ class ClearQuestionSkipTests(unittest.TestCase):
             question_key="other",
         )
         self.school.end_live_class_session(other, record_participation=False)
-        other_again = self._start(self.other_class_id, self.other_teacher_id)
+        other_again = self._start(self.other_class_id, self.other_teacher_id, replace_saved=True)
         other_again_key = self._run_key(other_again)
         self._insert_skip(
             class_id=self.other_class_id,

@@ -576,6 +576,15 @@ def _json_error(exc: BaseException):
         return jsonify({"ok": False, "error": f"Not found: {exc.args[0]}"}), 404
     if isinstance(exc, FileNotFoundError):
         return jsonify({"ok": False, "error": str(exc)}), 404
+    try:
+        from school_db import SavedClassReplaceNotConfirmed
+    except ImportError:
+        from lms.school_db import SavedClassReplaceNotConfirmed
+    if isinstance(exc, SavedClassReplaceNotConfirmed):
+        return (
+            jsonify({"ok": False, "error": str(exc), "needs_confirm": True}),
+            409,
+        )
     if isinstance(exc, ValueError):
         return jsonify({"ok": False, "error": str(exc)}), 400
     # KeyError, FileNotFoundError, and ValueError are the API contract.

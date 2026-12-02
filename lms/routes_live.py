@@ -6,6 +6,10 @@ endpoint names match the routes that were registered on the app.
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 from routes_common import LaneBlueprint
 from app import (
     BoardOpRejected,
@@ -397,14 +401,78 @@ def register_live(app, school, shared):
             return _already_ended_page()
         # Test or Live was chosen at Start. A posted end-time run_mode is ignored.
         live_run = True
-        # The run this request saw as active. If another End closes it
-        # first, this one is a no-op instead of a new column (MCK-72).
-        ended = school.finish_live_class(
-            int(class_id),
-            celebrate=True,
-            run_key=str(active.get("run_key") or "") or None,
-            live_run=live_run,
+        replace_saved = client_json_true(request.form.get("replace_saved")) or client_json_true(
+            (request.get_json(silent=True) or {}).get("replace_saved")
         )
+        try:
+            ended = school.finish_live_class(
+                int(class_id),
+                celebrate=True,
+                run_key=str(active.get("run_key") or "") or None,
+                live_run=live_run,
+                replace_saved=replace_saved,
+            )
+        except SavedClassReplaceNotConfirmed as exc:
+            back = url_for("staff_course", class_id=int(class_id), tab="live")
+            body = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Replace saved class?</title>"
+                "<link rel=\"stylesheet\" href=\"/static/lloves.css\"></head>"
+                "<body><div class=\"wrap\"><h1>Could not end class yet</h1>"
+                f"<p class=\"sub\">{html_escape(str(exc))}</p>"
+                "<p class=\"sub\">The class is still open. Replace the saved class or "
+                "pick another class number, then press End Class again.</p>"
+                f"<p><a class=\"btn\" href=\"{html_escape(back)}\">Back to the class</a></p>"
+                "</div></body></html>"
+            )
+            return body, 409, {"Content-Type": "text/html; charset=utf-8"}
+        except ValueError as exc:
+            back = url_for("staff_course", class_id=int(class_id), tab="live")
+            body = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Could not end class</title>"
+                "<link rel=\"stylesheet\" href=\"/static/lloves.css\"></head>"
+                "<body><div class=\"wrap\"><h1>Could not end class</h1>"
+                f"<p class=\"sub\">{html_escape(str(exc))}</p>"
+                "<p class=\"sub\">The class is still open. Fix the issue and press "
+                "End Class again.</p>"
+                f"<p><a class=\"btn\" href=\"{html_escape(back)}\">Back to the class</a></p>"
+                "</div></body></html>"
+            )
+            return body, 400, {"Content-Type": "text/html; charset=utf-8"}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("staff End Class failed class=%s", class_id)
+            back = url_for("staff_course", class_id=int(class_id), tab="live")
+            message = html_escape(str(exc) or "Something went wrong")
+            body = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Could not end class</title>"
+                "<link rel=\"stylesheet\" href=\"/static/lloves.css\"></head>"
+                "<body><div class=\"wrap\"><h1>Could not end class</h1>"
+                f"<p class=\"sub\">{message}</p>"
+                "<p class=\"sub\">The class is still open. Try again in a moment.</p>"
+                f"<p><a class=\"btn\" href=\"{html_escape(back)}\">Back to the class</a></p>"
+                "</div></body></html>"
+            )
+            return body, 409, {"Content-Type": "text/html; charset=utf-8"}
+        if isinstance(ended, dict) and ended.get("save_failed"):
+            back = url_for("staff_course", class_id=int(class_id), tab="live")
+            message = html_escape(str(ended.get("error") or "Could not save the class"))
+            body = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>Could not end class</title>"
+                "<link rel=\"stylesheet\" href=\"/static/lloves.css\"></head>"
+                "<body><div class=\"wrap\"><h1>Could not end class</h1>"
+                f"<p class=\"sub\">{message}</p>"
+                "<p class=\"sub\">The class is still open. Try again in a moment.</p>"
+                f"<p><a class=\"btn\" href=\"{html_escape(back)}\">Back to the class</a></p>"
+                "</div></body></html>"
+            )
+            return body, 409, {"Content-Type": "text/html; charset=utf-8"}
         if isinstance(ended, dict) and ended.get("already_ended"):
             return _already_ended_page()
         if isinstance(ended, dict) and ended.get("finish_busy"):
@@ -8307,14 +8375,15 @@ def register_live(app, school, shared):
         def run(body):
             """Apply End Game, then save the live class unless preserved."""
             chosen = _optional_date(body.get("meeting_date"))
-            # MCK-171: a Team challenge never stepped to its points pays
-            # before the game day closes.
+            replace_saved = client_json_true(body.get("replace_saved"))
             school.award_pending_rank_races_for_class(class_id)
             result = school.game.end_game(class_id, meeting_date=chosen)
             preserve = bool((body or {}).get("preserve_live_session"))
             if not preserve:
                 ended = school.end_active_live_sessions_for_class(
-                    class_id, record_participation=True
+                    class_id,
+                    record_participation=True,
+                    replace_saved=replace_saved,
                 )
                 result["live_sessions_ended"] = [row["id"] for row in ended]
             else:

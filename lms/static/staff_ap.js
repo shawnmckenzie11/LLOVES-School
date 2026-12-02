@@ -535,6 +535,8 @@ let deckSeedCatalog = null;
 let savedSlotsMeta = {};
 /** POST ``replace_saved: true`` on the next live-session start after Start confirm. */
 let pendingReplaceSaved = false;
+/** Slot key (``M1C1``) the teacher already confirmed Replace for. */
+let replaceSavedDecidedKey = "";
 
 /**
  * Attach ``replace_saved: true`` when the teacher already confirmed Replace.
@@ -4660,6 +4662,8 @@ async function confirmReplaceSaved(pick = {}) {
       const slot = String(
         pick.slot || $("live-class-select")?.value || teacherState.live_slot || "C1"
       ).toUpperCase();
+      const decidedKey = `${module}${slot}`;
+      if (pendingReplaceSaved && replaceSavedDecidedKey === decidedKey) return true;
       const mode = pick.mode || (setClassKind === "office" ? "office" : "live");
       const staleSaved = { ...savedSlotsMap() };
       const staleMeta = { ...readSavedSlotsMeta() };
@@ -4706,6 +4710,7 @@ async function confirmReplaceSaved(pick = {}) {
       });
       if (choice === "replace") {
         pendingReplaceSaved = true;
+        replaceSavedDecidedKey = `${module}${slot}`;
         return true;
       }
       $("live-class-select")?.focus();
@@ -14055,15 +14060,31 @@ $("ap-oq-profile-select")?.addEventListener("change", async (event) => {
 });
 
 async function endGame() {
-  try {
-    const meeting = sessionIso();
+  const meeting = sessionIso();
+  const baseBody = meeting ? { meeting_date: meeting } : {};
+  const postEnd = async (extra = {}) => {
     await api(`/api/classes/${classId}/game/end`, {
       method: "POST",
-      body: JSON.stringify(meeting ? { meeting_date: meeting } : {}),
+      body: JSON.stringify({ ...baseBody, ...extra }),
     });
+  };
+  try {
+    await postEnd(
+      pendingReplaceSaved ? { replace_saved: true } : {}
+    );
   } catch (err) {
-    showError("#ap-overlay-error", err);
-    return;
+    const needsReplace = Boolean(err && err.needsConfirm);
+    if (needsReplace && (await confirmReplaceSaved())) {
+      try {
+        await postEnd({ replace_saved: true });
+      } catch (retryErr) {
+        showError("#ap-overlay-error", friendlyFetchError(retryErr));
+        return;
+      }
+    } else {
+      showError("#ap-overlay-error", friendlyFetchError(err));
+      return;
+    }
   }
   resetGamePointsVer();
   stopLiveSessionPolling();
@@ -14614,6 +14635,19 @@ $("live-round-set")?.addEventListener("click", () => {
  * @param {string} moduleId
  * @param {string} slot
  */
+/**
+ * Turn network errors into a short teacher-facing message.
+ * @param {unknown} err
+ * @returns {Error}
+ */
+function friendlyFetchError(err) {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  if (/failed to fetch/i.test(raw) || /networkerror/i.test(raw)) {
+    return new Error("Could not reach the server. Check your connection and try again.");
+  }
+  return err instanceof Error ? err : new Error(raw || "Something went wrong");
+}
+
 async function applyLivePackChoice(moduleId, slot) {
   const module = String(moduleId || "M1").toUpperCase();
   const liveSlot = String(slot || "C1").toUpperCase();
@@ -14630,7 +14664,7 @@ async function applyLivePackChoice(moduleId, slot) {
     try {
       await refreshSavedSlotsFromServer();
     } catch (err) {
-      showError("#ap-overlay-error", err);
+      showError("#ap-overlay-error", friendlyFetchError(err));
       if (classSelect && setupPhase) classSelect.value = priorSlot;
       if (moduleSelect && setupPhase) moduleSelect.value = priorModule;
       return;

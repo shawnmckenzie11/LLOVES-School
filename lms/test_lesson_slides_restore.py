@@ -213,10 +213,20 @@ class RestoreLessonSlidesTests(_RestoreFixture):
         original = self.school._capture_participation_unlocked
         self.school._capture_participation_unlocked = fail_capture
         try:
-            self.school.finish_live_class(self.class_id, celebrate=True, live_run=True)
+            with self.assertRaises(RuntimeError):
+                self.school.finish_live_class(
+                    self.class_id, celebrate=True, live_run=True
+                )
         finally:
             self.school._capture_participation_unlocked = original
+        self.assertEqual(self.school.get_live_session(sid)["status"], "active")
+        self.assertTrue(self.school._unsaved_live_answers_remain(sid))
         self.assertFalse(self._row("M3C2")["has_run"])
+        self.school.conn.execute(
+            "UPDATE live_class_sessions SET status = 'ended', ended_at = ? WHERE id = ?",
+            (f"{DAY}T20:00:00", sid),
+        )
+        self.school.conn.commit()
         diag = diagnose_lesson_slides_day(self.school, DAY)[0]
         self.assertTrue(diag.unsaved_answers)
         self.assertIn("save failed", diag.cause)

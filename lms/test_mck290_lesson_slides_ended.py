@@ -988,21 +988,22 @@ class EndedLessonSlidesTests(EndLiveToggleTests):
         original = self.school._capture_participation_unlocked
         self.school._capture_participation_unlocked = fail_capture
         try:
-            self.school.finish_live_class(
-                self.class_id, celebrate=True, live_run=True
-            )
+            with self.assertRaises(RuntimeError):
+                self.school.finish_live_class(
+                    self.class_id, celebrate=True, live_run=True
+                )
         finally:
             self.school._capture_participation_unlocked = original
         status = self.school.conn.execute(
             "SELECT status FROM live_class_sessions WHERE id = ?",
             (sid,),
         ).fetchone()
-        self.assertEqual(str(status["status"]), "ended")
+        self.assertEqual(str(status["status"]), "active")
         self.assertGreaterEqual(self._live_answer_count(sid), 1)
         self.assertEqual(self._saved_answer_count(), 0)
         self.assertFalse(self.school.list_catchup_links(self.class_id))
         self._assert_not_run("M6C2")
-        self.school.end_live_class_session(sid)
+        self.school.end_live_class_session(sid, record_participation=True)
         run = self.school.conn.execute(
             """
             SELECT COALESCE(is_real, 0)

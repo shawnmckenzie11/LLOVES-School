@@ -579,13 +579,15 @@
                   {% endfor %}
                 </select>
               </label>
-              <label class="live-pack-field live-class-select-wrap" for="live-class-select"{% if course_simple %} hidden{% endif %}>
+              <label class="live-pack-field" for="live-class-select"{% if course_simple %} hidden{% endif %}>
                 <span>Class</span>
+                <div class="live-class-select-wrap">
                 <select id="live-class-select" aria-label="Class">
                   {% for slot in (packs.slots_by_module or {}).get(set_class.module, ['C1', 'C2', 'C3', 'C4']) %}
                   <option value="{{ slot }}"{% if slot == set_class.slot %} selected{% endif %}>{{ set_class.module }} {{ slot }}</option>
                   {% endfor %}
                 </select>
+                </div>
                 <div id="live-slot-switch-popover" class="live-slot-switch-popover" hidden role="dialog" aria-modal="true" aria-labelledby="live-slot-switch-title">
                   <h3 class="live-slot-switch-title" id="live-slot-switch-title"></h3>
                   <p class="live-slot-switch-body" id="live-slot-switch-body"></p>
