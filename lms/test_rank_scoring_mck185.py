@@ -751,7 +751,8 @@ class Mck192StaffPollTests(unittest.TestCase):
         self.assertIn('staffPollAbortReason = "timeout"', timer)
         self.assertIn("pollAbort.abort()", timer)
         self.assertIn("STAFF_STATE_TIMEOUT_MS", timer)
-        self.assertIn("api(`/api/live-sessions/${id}/state${qs}`, fetchOpts)", self.src)
+        self.assertIn("fetchStaffLiveState(", self.src)
+        self.assertIn("const first = await fetchStaffLiveState(", self.src)
         retry = self.src[self.src.index("function reissueLiveStateOnce()"):]
         retry = retry[: retry.index("\n}\n")]
         self.assertIn("sessionPollAbort.abort();", retry)

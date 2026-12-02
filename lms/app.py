@@ -336,6 +336,9 @@ logger = logging.getLogger(__name__)
 _gone_live_sessions_logged: set[int] = set()
 
 
+_POLL_SHED_RETRY_AFTER_S = "2"
+
+
 def _poll_shed_response():
     """JSON retry when every heavy ``/state`` slot is already taken.
 
@@ -345,7 +348,7 @@ def _poll_shed_response():
     Returns:
         HTTP 200 ``{retry: true}``.
     """
-    return jsonify(
+    response = jsonify(
         {
             "ok": True,
             "error": "state unavailable",
@@ -354,6 +357,8 @@ def _poll_shed_response():
             "fault": "Live class is busy. Retry.",
         }
     )
+    response.headers["Retry-After"] = _POLL_SHED_RETRY_AFTER_S
+    return response
 
 
 def _guard_live_poll(view):

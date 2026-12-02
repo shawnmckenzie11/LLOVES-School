@@ -36,21 +36,25 @@ import {
 import { paintEyesUp } from "/static/eyes_up.js";
 import { noteBoardShow, noteBoardShowAll, syncPollFromPayload, syncShownBoards } from "/static/poll_board_show.js";
 import {
+  POLL_BACKOFF_BASE_MS,
   RECONNECT_PENDING_MS,
   RECONNECT_STUCK_MS,
+  STUDENT_RECONNECT_PILL_COPY,
+  STUDENT_STALENESS_PILL_MS,
+  applyPollRtt,
   artifactMountAction,
   isLiveStateBusy,
-  jitterPollDelay,
-  mediaMountKey,
-  nextPollBackoffMs,
+  notePollBusyBackoff,
   reconnectCopy,
   reconnectMode,
+  retryAfterMsFromResponse,
+  studentStaleReconnectMode,
+  scheduledPollDelayMs,
   shouldApplyLiveSnapshot,
 } from "/static/live_poll_feel.js";
 import { draftFailureNote, groupFlowReplySkipsResync } from "/static/phone_save.js";
 import {
   CATCHING_UP_COPY,
-  FALLBACK_POLL_MS,
   connectLiveNewsWire,
   newsStateDelayMs,
   newsStreamOpen,
@@ -614,6 +618,10 @@ let studentPollQueued = false;
 let studentPollTimer = 0;
 /** Automatic delay after busy/503. ``0`` keeps the slow fallback poll. */
 let studentBackoffMs = 0;
+/** Consecutive fast /state polls for MCK-596 reset. */
+let studentFastStreak = 0;
+/** Epoch ms when live data went stale (backoff/slow/busy). ``0`` when fresh. */
+let studentStaleSince = 0;
 /** News-driven /state. Pending copy says Catching up… and does not reload. */
 let studentNewsFetch = false;
 /** Quiet retries after a pushed-question ``/state`` was shed. Not the 20s net. */
@@ -626,7 +634,6 @@ let studentNewsWire = null;
 let studentOutageStartedAt = 0;
 let studentPendingTimer = 0;
 let studentStuckTimer = 0;
-const STUDENT_POLL_BASE_MS = FALLBACK_POLL_MS;
 /**
  * True once a full /state says ended or celebrate. The healthy poll then
  * slows to ``ENDED_POLL_MS`` (MCK-88 M1). ``unchanged`` bodies keep it.
@@ -1910,7 +1917,11 @@ function ensureStudentBoardPoll() {
           return { status: status || 302 };
         }
         if (status === 429 || status === 503 || status >= 500) {
-          return { status, busy: true };
+          return {
+            status,
+            busy: true,
+            retryAfterMs: retryAfterMsFromResponse(res, Date.now()),
+          };
         }
         let data = null;
         try {
@@ -6935,15 +6946,28 @@ function paintStudentReconnect(mode) {
   const el = document.getElementById("student-reconnect");
   const copy = el?.querySelector(".live-reconnect-copy");
   if (mode === "ok") {
-    if (el instanceof HTMLElement) el.hidden = true;
+    if (el instanceof HTMLElement) {
+      el.hidden = true;
+      el.classList.remove("is-stale-pill");
+    }
     if (copy) copy.textContent = "Reconnecting…";
     setStudentRetryVisible(false);
     return;
   }
-  if (el instanceof HTMLElement) el.hidden = false;
+  if (el instanceof HTMLElement) {
+    el.hidden = false;
+    el.classList.toggle(
+      "is-stale-pill",
+      mode === "pending" && !studentNewsFetch
+    );
+  }
   if (copy) {
     copy.textContent =
-      mode === "pending" && studentNewsFetch ? CATCHING_UP_COPY : reconnectCopy(mode);
+      mode === "pending" && studentNewsFetch
+        ? CATCHING_UP_COPY
+        : mode === "pending"
+          ? STUDENT_RECONNECT_PILL_COPY
+          : reconnectCopy(mode);
   }
   setStudentRetryVisible(mode === "stuck");
 }
@@ -6975,15 +6999,57 @@ function armStudentStuckTimer() {
 /**
  * Hide the strip and let the next poll use the healthy interval.
  */
-function clearStudentOutage() {
+/**
+ * Clear reconnect chrome. Backoff resets only after two fast polls (MCK-596).
+ * @param {{resetBackoff?: boolean}} [opts]
+ */
+function clearStudentOutage(opts = {}) {
   // A good /state means the visit is signed in again; ink may post (MCK-75).
   studentBoardSignedOut = false;
   studentOutageStartedAt = 0;
-  studentBackoffMs = 0;
+  if (opts.resetBackoff) {
+    studentBackoffMs = 0;
+    studentFastStreak = 0;
+    studentStaleSince = 0;
+  }
   studentNewsFetch = false;
   clearStudentFeelTimers();
-  paintStudentReconnect("ok");
+  syncStudentStalePill();
   void flushUnsentAnswers();
+}
+
+/**
+ * Paint the neutral pill after ``STUDENT_STALENESS_PILL_MS`` without blocking input.
+ */
+function syncStudentStalePill(now = Date.now()) {
+  if (!studentStaleSince || studentOutageStartedAt) {
+    if (!studentOutageStartedAt) paintStudentReconnect("ok");
+    return;
+  }
+  const mode = studentStaleReconnectMode(studentStaleSince, now);
+  if (mode === "ok") {
+    paintStudentReconnect("ok");
+    return;
+  }
+  const el = document.getElementById("student-reconnect");
+  if (el instanceof HTMLElement) el.hidden = false;
+  paintStudentReconnect(mode);
+  armStudentStuckTimer();
+}
+
+/**
+ * Record a successful poll RTT and update backoff (MCK-596).
+ * @param {number} rttMs
+ */
+function noteStudentPollRtt(rttMs) {
+  const health = applyPollRtt(studentBackoffMs, studentFastStreak, rttMs);
+  studentBackoffMs = health.backoffMs;
+  studentFastStreak = health.fastStreak;
+  if (health.slowStep && !studentStaleSince) studentStaleSince = Date.now();
+  if (health.resetBackoff) studentStaleSince = 0;
+  clearStudentOutage({ resetBackoff: health.resetBackoff });
+  syncStudentStalePill();
+  if (health.slowStep || studentBackoffMs > 0) scheduleStudentPoll();
 }
 
 /**
@@ -7372,8 +7438,14 @@ function armStudentPendingFeel() {
 /**
  * Lengthen the next automatic /state after busy/503. Never uses delay 0.
  */
-function noteStudentPollBusy() {
-  studentBackoffMs = nextPollBackoffMs(studentBackoffMs, STUDENT_POLL_BASE_MS);
+/**
+ * Lengthen the next automatic /state after busy/503 (MCK-596).
+ * @param {number} [retryAfterMs]
+ */
+function noteStudentPollBusy(retryAfterMs = 0) {
+  studentBackoffMs = notePollBusyBackoff(studentBackoffMs, retryAfterMs);
+  if (!studentStaleSince) studentStaleSince = Date.now();
+  studentFastStreak = 0;
   setStudentReconnectBanner(true);
   scheduleStudentPoll();
 }
@@ -7387,10 +7459,10 @@ function scheduleStudentPoll() {
   // hears no publish postcard, so it must not wait the slow 20s net.
   // After End / celebrate nothing can publish, so the poll slows right down.
   // Healthy delays are jittered so shed tabs do not re-align (MCK-88).
-  const ms =
-    studentBackoffMs > 0
-      ? jitterPollDelay(studentBackoffMs)
-      : studentFallbackPollMs(studentNewsWire, studentSessionIsOver);
+  const ms = scheduledPollDelayMs(
+    studentBackoffMs,
+    studentFallbackPollMs(studentNewsWire, studentSessionIsOver)
+  );
   studentPollTimer = window.setTimeout(() => {
     studentPollTimer = 0;
     void tick();
@@ -7478,9 +7550,11 @@ async function tick() {
     const pollSentAt = Date.now();
     const res = await fetch(`/api/student/state${qs}`, visitFetchInit());
     const pollReceivedAt = Date.now();
+    const pollRttMs = pollReceivedAt - pollSentAt;
+    const retryAfterMs = retryAfterMsFromResponse(res, pollReceivedAt);
     if (!res.ok) {
       setStudentReconnectBanner(true);
-      noteStudentPollBusy();
+      noteStudentPollBusy(retryAfterMs);
       return;
     }
     const data = await res.json();
@@ -7499,10 +7573,11 @@ async function tick() {
         return;
       }
       setStudentReconnectBanner(true);
-      noteStudentPollBusy();
+      noteStudentPollBusy(retryAfterMs);
       return;
     }
     if (!shouldApplyLiveSnapshot(data, lastStateSeq < 0 ? 0 : lastStateSeq)) {
+      noteStudentPollRtt(pollRttMs);
       setStudentReconnectBanner(false);
       return;
     }
@@ -7536,6 +7611,7 @@ async function tick() {
         ensureStudentNewsWire(data.live_session_id);
       }
       studentNewsWire?.noteSeq(lastStateSeq);
+      noteStudentPollRtt(pollRttMs);
       setStudentReconnectBanner(false);
       return;
     }
@@ -7626,11 +7702,12 @@ async function tick() {
       void clearLiveQuestionHttpCache();
     }
     maybeNoteLivePortalProbe();
+    noteStudentPollRtt(pollRttMs);
     setStudentReconnectBanner(false);
   } catch (_err) {
     if (statePainting) window.llovesSentryReport?.(_err, "student-state-paint");
     setStudentReconnectBanner(true);
-    noteStudentPollBusy();
+    noteStudentPollBusy(0);
   } finally {
     studentPollInFlight = false;
     studentNewsFetch = false;
@@ -7653,6 +7730,19 @@ window.addEventListener("online", () => {
   void flushUnsentAnswers();
   reissueStudentStateOnce();
 });
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || studentPollInFlight) return;
+  if (studentBackoffMs > 0 || studentStaleSince) reissueStudentStateOnce();
+});
+document.getElementById("live-response")?.addEventListener(
+  "pointerdown",
+  () => {
+    if (studentPollInFlight) return;
+    if (studentBackoffMs > 0 || studentStaleSince) reissueStudentStateOnce();
+  },
+  { passive: true }
+);
 
 document.getElementById("live-response")?.addEventListener("keydown", (event) => {
   const row = event.target instanceof Element ? event.target.closest("[data-rank-id]") : null;

@@ -8761,6 +8761,81 @@ def shoot_mck558(out_dir: Path) -> list[Path]:
     return written
 
 
+def shoot_mck596_poll_chrome(
+    base: str, state: Path, out_dir: Path, sqlite: Path | None = None
+) -> list[Path]:
+    """Capture MCK-596 student pill and teacher delay note on seeded localhost."""
+    from playwright.sync_api import sync_playwright
+
+    base = base.rstrip("/")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staff_url = f"{base}/staff/class/1?tab=live"
+    path = sqlite or db_path()
+    student_url = mck208_live_home_url(base, path)
+    pill_copy = "Reconnecting… Saved answers stay saved."
+    teacher_copy = "Live data delayed"
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        staff_ctx = browser.new_context(
+            storage_state=str(state), viewport={"width": 1280, "height": 900}
+        )
+        staff_page = staff_ctx.new_page()
+        staff_page.goto(staff_url, wait_until="networkidle", timeout=60_000)
+        staff_page.locator("#ap-root").wait_for(state="attached", timeout=60_000)
+        staff_ready = staff_page.evaluate(
+            """(copy) => {
+              const el = document.getElementById("live-data-delay");
+              if (!el) return false;
+              el.removeAttribute("hidden");
+              el.style.display = "block";
+              const line = el.querySelector(".live-data-delay-copy");
+              if (line) line.textContent = copy;
+              return true;
+            }""",
+            teacher_copy,
+        )
+        if not staff_ready:
+            raise SystemExit(
+                "MCK-596 shoot: #live-data-delay missing on staff live tab "
+                "(restart localhost LMS after template changes)."
+            )
+        teacher_png = out_dir / "mck596-teacher-delay-note.png"
+        staff_page.locator("#live-data-delay").screenshot(path=str(teacher_png))
+        written.append(teacher_png)
+        staff_ctx.close()
+
+        student_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+        student_page = student_ctx.new_page()
+        student_page.goto(student_url, wait_until="domcontentloaded", timeout=60_000)
+        student_page.locator("#student-reconnect, .student-home").first.wait_for(
+            timeout=60_000
+        )
+        student_ready = student_page.evaluate(
+            """(copy) => {
+              const el = document.getElementById("student-reconnect");
+              if (!el) return false;
+              el.removeAttribute("hidden");
+              el.style.display = "block";
+              el.classList.add("is-stale-pill");
+              const line = el.querySelector(".live-reconnect-copy");
+              if (line) line.textContent = copy;
+              const retry = document.getElementById("student-reconnect-retry");
+              if (retry) retry.setAttribute("hidden", "hidden");
+              return true;
+            }""",
+            pill_copy,
+        )
+        if not student_ready:
+            raise SystemExit("MCK-596 shoot: #student-reconnect missing on student home.")
+        student_png = out_dir / "mck596-student-reconnect-pill.png"
+        student_page.locator("#student-reconnect").screenshot(path=str(student_png))
+        written.append(student_png)
+        student_ctx.close()
+        browser.close()
+    return written
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry: seed, log in once, then shoot URLs or the catch-up scenario."""
     parser = argparse.ArgumentParser(description="Headless local LMS screenshots.")
@@ -8825,6 +8900,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck556",
             "mck558",
             "mck572",
+            "mck596",
         ),
         default="",
         help=(
@@ -8961,6 +9037,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck529(args.base, out, path))
         if args.scenario == "mck572":
             written.extend(shoot_mck572(args.base, out, path))
+        if args.scenario == "mck596":
+            written.extend(shoot_mck596_poll_chrome(args.base, state, out, path))
         if args.scenario == "mck551":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck551_qa(args.base, state, out, path, widths))

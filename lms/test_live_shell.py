@@ -2981,10 +2981,11 @@ class LiveShellTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("function setStudentReconnectBanner(", js)
-        self.assertIn("STUDENT_POLL_BASE_MS = FALLBACK_POLL_MS", js)
+        self.assertIn("notePollBusyBackoff", js)
+        self.assertIn("POLL_BACKOFF_BASE_MS", js)
         self.assertIn("ensureStudentNewsWire", js)
         self.assertIn("Catching up…", js)
-        self.assertNotIn("const STUDENT_POLL_BASE_MS = 4000", js)
+        self.assertNotIn("STUDENT_POLL_BASE_MS = FALLBACK_POLL_MS", js)
         self.assertIn("Reconnecting…", home)
         self.assertIn("student-reconnect-retry", home)
         tick = js.split("async function tick()")[1].split(

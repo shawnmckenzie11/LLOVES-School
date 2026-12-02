@@ -417,7 +417,11 @@ class ImportPaintSourceTests(unittest.TestCase):
         )[0]
         self.assertLess(
             poll.index("if (staffPollShowsPendingStrip(opts)) armStaffPendingFeel();"),
-            poll.index("await api("),
+            poll.index("fetchStaffLiveState("),
+        )
+        self.assertLess(
+            poll.index("const first = await fetchStaffLiveState("),
+            poll.index("settleStaffPollNetwork()"),
         )
         self.assertIn("staffPollMayApplyDeck(deckEpochAtFetch, teacherDeckEpoch)", poll)
         self.assertIn("if (staffPollCoalesceArmsStrip(opts)) armStaffPendingFeel();", poll)
@@ -447,6 +451,8 @@ OUTAGE_FUNCTIONS = (
     "staffPollCoalesceArmsStrip",
     "shouldShowStaffReconnectPending",
     "armStaffPendingFeel",
+    "settleStaffPollNetwork",
+    "fetchStaffLiveState",
     "pollLiveSessionAttendees",
 )
 
@@ -500,7 +506,13 @@ const ctx = {
   reconnectCopy: (mode) => (mode === "pending" ? "Reconnecting…" : ""),
   paintStaffReconnect: (mode, message) => { paints.push({ mode, message, at: now }); },
   armStaffStuckTimer: () => {},
+  noteStaffPollBusy: () => {},
+  noteStaffPollRtt: () => {},
+  retryAfterMsFromResponse: () => 0,
+  isLiveStateBusy: () => false,
+  shouldApplyLiveSnapshot: () => true,
   window: { setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout },
+  fetch: () => new Promise(() => {}),
   api: () => new Promise(() => {}),
 };
 vm.createContext(ctx);

@@ -13,6 +13,24 @@ export const RECONNECT_STUCK_MS = 4000;
 export const POLL_BACKOFF_BASE_MS = 2000;
 /** Cap so a long lock does not wait forever between calm retries. */
 export const POLL_BACKOFF_MAX_MS = 16000;
+/**
+ * A /state round trip longer than this backs off even on HTTP 200 (MCK-596).
+ * Sits between the pending chrome delay and the 4 s shed poll interval.
+ */
+export const POLL_SLOW_RESPONSE_MS = 1500;
+/** Two consecutive polls faster than this restore the healthy interval. */
+export const POLL_FAST_RESPONSE_MS = 500;
+/** Student neutral reconnect pill after this much staleness without a fresh frame. */
+export const STUDENT_STALENESS_PILL_MS = 8000;
+/** Teacher muted delay note after this much staleness (not on the projector overlay). */
+export const TEACHER_DELAY_NOTE_MS = 5000;
+/** ``Retry-After`` is honoured but never above this (MCK-596). */
+export const RETRY_AFTER_MAX_MS = POLL_BACKOFF_MAX_MS;
+
+// TODO(wonder): Wonder owns final student reconnect pill copy.
+export const STUDENT_RECONNECT_PILL_COPY =
+  "Reconnecting… Saved answers stay saved.";
+export const TEACHER_DELAY_NOTE_COPY = "Live data delayed";
 
 /**
  * True when a /state body is a shed, lock, or 503-class retry.
@@ -34,10 +52,27 @@ export function isLiveStateBusy(payload) {
 }
 
 /**
+ * Parse ``Retry-After`` (delta-seconds or HTTP-date) to milliseconds.
+ *
+ * @param {string|null|undefined} header
+ * @param {number} [now] Epoch ms for date form.
+ * @returns {number} Zero when missing or unparsable.
+ */
+export function parseRetryAfterMs(header, now = Date.now()) {
+  const raw = String(header || "").trim();
+  if (!raw) return 0;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1000);
+  const when = Date.parse(raw);
+  if (!Number.isFinite(when)) return 0;
+  return Math.max(0, when - Number(now));
+}
+
+/**
  * Next automatic poll delay after busy/503. The result is never 0.
  *
  * @param {number} current Current backoff, or 0 when the poll was healthy.
- * @param {number} [floor] Minimum delay. Student polls pass their base interval.
+ * @param {number} [floor] Minimum delay per backoff step (default 2 s).
  * @returns {number}
  */
 export function nextPollBackoffMs(current, floor = POLL_BACKOFF_BASE_MS) {
@@ -45,6 +80,27 @@ export function nextPollBackoffMs(current, floor = POLL_BACKOFF_BASE_MS) {
   const prev = Number(current) || 0;
   if (prev <= 0) return min;
   return Math.min(POLL_BACKOFF_MAX_MS, Math.max(min, prev * 2));
+}
+
+/**
+ * Merge exponential backoff with an optional ``Retry-After`` floor (capped).
+ *
+ * @param {number} currentMs
+ * @param {{ retryAfterMs?: number, floorMs?: number }} [options]
+ * @returns {number}
+ */
+export function mergePollBackoffMs(currentMs, options = {}) {
+  const floor = Math.max(
+    POLL_BACKOFF_BASE_MS,
+    Number(options.floorMs) || POLL_BACKOFF_BASE_MS
+  );
+  const doubled = nextPollBackoffMs(currentMs, floor);
+  const retry = Math.min(
+    RETRY_AFTER_MAX_MS,
+    Math.max(0, Number(options.retryAfterMs) || 0)
+  );
+  if (retry <= 0) return doubled;
+  return Math.min(POLL_BACKOFF_MAX_MS, Math.max(doubled, Math.max(floor, retry)));
 }
 
 /**
@@ -60,6 +116,86 @@ export function jitterPollDelay(ms, rand = Math.random()) {
   const unit = Math.min(1, Math.max(0, Number(rand)));
   const delta = Math.round((unit * 2 - 1) * spread);
   return Math.max(250, base + delta);
+}
+
+/**
+ * Read ``Retry-After`` from a fetch ``Response`` or header map.
+ *
+ * @param {Response|{headers?: {get?: (name: string) => string|null}}} res
+ * @param {number} [now]
+ * @returns {number}
+ */
+export function retryAfterMsFromResponse(res, now = Date.now()) {
+  try {
+    const getter =
+      res && typeof res.headers?.get === "function"
+        ? res.headers.get.bind(res.headers)
+        : null;
+    if (!getter) return 0;
+    const raw =
+      getter("Retry-After") ||
+      getter("retry-after") ||
+      getter("Retry-after");
+    return parseRetryAfterMs(raw, now);
+  } catch (_err) {
+    return 0;
+  }
+}
+
+/**
+ * Bump backoff after busy/503 (optional ``Retry-After`` floor).
+ *
+ * @param {number} currentMs
+ * @param {number} [retryAfterMs]
+ * @returns {number}
+ */
+export function notePollBusyBackoff(currentMs, retryAfterMs = 0) {
+  return mergePollBackoffMs(currentMs, { retryAfterMs });
+}
+
+/**
+ * Adjust backoff from a successful poll round-trip time.
+ *
+ * @param {number} backoffMs
+ * @param {number} fastStreak
+ * @param {number} rttMs
+ * @returns {{ backoffMs: number, fastStreak: number, slowStep: boolean, resetBackoff: boolean }}
+ */
+export function applyPollRtt(backoffMs, fastStreak, rttMs) {
+  const rtt = Math.max(0, Number(rttMs) || 0);
+  let nextBackoff = Number(backoffMs) || 0;
+  let streak = Number(fastStreak) || 0;
+  let slowStep = false;
+  let resetBackoff = false;
+  if (rtt > POLL_SLOW_RESPONSE_MS) {
+    nextBackoff = mergePollBackoffMs(nextBackoff, {});
+    streak = 0;
+    slowStep = true;
+  } else if (rtt > 0 && rtt < POLL_FAST_RESPONSE_MS) {
+    streak += 1;
+    if (streak >= 2) {
+      nextBackoff = 0;
+      streak = 0;
+      resetBackoff = true;
+    }
+  } else if (rtt > 0) {
+    streak = 0;
+  }
+  return { backoffMs: nextBackoff, fastStreak: streak, slowStep, resetBackoff };
+}
+
+/**
+ * Next scheduled poll delay: healthy cadence or jittered backoff.
+ *
+ * @param {number} backoffMs
+ * @param {number} healthyMs
+ * @param {number} [rand]
+ * @returns {number}
+ */
+export function scheduledPollDelayMs(backoffMs, healthyMs, rand = Math.random()) {
+  const backoff = Number(backoffMs) || 0;
+  if (backoff > 0) return jitterPollDelay(backoff, rand);
+  return Math.max(0, Number(healthyMs) || 0);
 }
 
 /**
@@ -84,14 +220,30 @@ export function reconnectCopy(mode) {
  * @param {number} startedAt Epoch ms, or 0 when there is no outage.
  * @param {number} now
  * @param {"ok"|"inflight"|"busy"} kind
+ * @param {number} [pendingMs] Override pending threshold (students use 8s staleness).
  * @returns {"ok"|"pending"|"busy"|"stuck"}
  */
-export function reconnectMode(startedAt, now, kind) {
+/**
+ * Student stale-data pill timing (no stuck/retry branch).
+ *
+ * @param {number} startedAt
+ * @param {number} now
+ * @returns {"ok"|"pending"}
+ */
+export function studentStaleReconnectMode(startedAt, now) {
+  if (!startedAt) return "ok";
+  const elapsed = Math.max(0, Number(now) - Number(startedAt));
+  if (elapsed >= STUDENT_STALENESS_PILL_MS) return "pending";
+  return "ok";
+}
+
+export function reconnectMode(startedAt, now, kind, pendingMs = RECONNECT_PENDING_MS) {
   if (kind === "ok" || !startedAt) return "ok";
   const elapsed = Math.max(0, Number(now) - Number(startedAt));
+  const pending = Math.max(0, Number(pendingMs) || RECONNECT_PENDING_MS);
   if (elapsed >= RECONNECT_STUCK_MS) return "stuck";
   if (kind === "busy") return "busy";
-  if (elapsed >= RECONNECT_PENDING_MS) return "pending";
+  if (elapsed >= pending) return "pending";
   return "ok";
 }
 

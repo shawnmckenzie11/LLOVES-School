@@ -76,13 +76,16 @@ import { featureOn } from "/static/teacher_features.js";
 import {
   RECONNECT_PENDING_MS,
   RECONNECT_STUCK_MS,
+  TEACHER_DELAY_NOTE_COPY,
+  TEACHER_DELAY_NOTE_MS,
+  applyPollRtt,
   artifactMountAction,
   isLiveStateBusy,
-  jitterPollDelay,
-  mediaMountKey,
-  nextPollBackoffMs,
+  notePollBusyBackoff,
   reconnectCopy,
   reconnectMode,
+  retryAfterMsFromResponse,
+  scheduledPollDelayMs,
   shouldApplyLiveSnapshot,
 } from "/static/live_poll_feel.js";
 import {
@@ -237,6 +240,11 @@ let staffPollAwaitingNetwork = false;
 let sessionPollQueued = null;
 /** Automatic delay after a busy/503. ``0`` means the slow fallback poll. */
 let pollBackoffMs = 0;
+/** Consecutive fast staff /state polls (MCK-596). */
+let staffPollFastStreak = 0;
+/** Epoch ms when counts may be stale while the calm frame remains. */
+let staffStaleSince = 0;
+let staffDelayNoteTimer = 0;
 /** News-driven /state. Pending copy says Catching up…, not a reload. */
 let staffNewsFetch = false;
 /** @type {{stop: () => void, noteSeq: (seq: number) => void, sessionId: number}|null} */
@@ -8546,8 +8554,7 @@ function scheduleLiveSessionPoll() {
   if (sessionPollStopped) return;
   if (!liveSessionId && !readLiveSessionId()) return;
   if (sessionPollTimer) window.clearTimeout(sessionPollTimer);
-  const ms =
-    pollBackoffMs > 0 ? jitterPollDelay(pollBackoffMs) : desiredSessionPollMs();
+  const ms = scheduledPollDelayMs(pollBackoffMs, desiredSessionPollMs());
   sessionPollMs = ms;
   sessionPollTimer = window.setTimeout(() => {
     sessionPollTimer = null;
@@ -8740,12 +8747,81 @@ function armStaffStuckTimer() {
 /**
  * Hide the strip and return the automatic poll to the healthy interval.
  */
-function clearStaffOutage() {
+/**
+ * Clear staff reconnect chrome (MCK-596 backoff resets only after two fast polls).
+ * @param {{resetBackoff?: boolean}} [opts]
+ */
+function clearStaffOutage(opts = {}) {
   staffOutageStartedAt = 0;
-  pollBackoffMs = 0;
+  if (opts.resetBackoff) {
+    pollBackoffMs = 0;
+    staffPollFastStreak = 0;
+    staffStaleSince = 0;
+  }
+  if (staffDelayNoteTimer) window.clearTimeout(staffDelayNoteTimer);
+  staffDelayNoteTimer = 0;
   clearReconnectFeelTimers();
   paintStaffReconnect("ok", "", false);
+  syncStaffDataDelayNote();
   paintGroupPollFeel("ok");
+}
+
+/**
+ * Muted delay note for the teacher shell (not the projector overlay).
+ * @param {boolean} visible
+ */
+function paintStaffDataDelayNote(visible) {
+  const el = $("live-data-delay");
+  if (!(el instanceof HTMLElement)) return;
+  if (!visible) {
+    el.hidden = true;
+    return;
+  }
+  const busy = $("live-reconnect");
+  if (busy instanceof HTMLElement && !busy.hidden) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const copy = el.querySelector(".live-data-delay-copy");
+  if (copy) copy.textContent = TEACHER_DELAY_NOTE_COPY;
+}
+
+/**
+ * Arm or hide the teacher delay note after ``TEACHER_DELAY_NOTE_MS``.
+ */
+function syncStaffDataDelayNote(now = Date.now()) {
+  if (staffDelayNoteTimer) window.clearTimeout(staffDelayNoteTimer);
+  staffDelayNoteTimer = 0;
+  if (!staffStaleSince || staffOutageStartedAt) {
+    paintStaffDataDelayNote(false);
+    return;
+  }
+  const wait = Math.max(0, TEACHER_DELAY_NOTE_MS - (now - staffStaleSince));
+  if (wait <= 0) {
+    paintStaffDataDelayNote(true);
+    return;
+  }
+  staffDelayNoteTimer = window.setTimeout(() => {
+    staffDelayNoteTimer = 0;
+    if (!staffStaleSince || staffOutageStartedAt) return;
+    paintStaffDataDelayNote(true);
+  }, wait);
+}
+
+/**
+ * Record a successful staff /state RTT (MCK-596).
+ * @param {number} rttMs
+ */
+function noteStaffPollRtt(rttMs) {
+  const health = applyPollRtt(pollBackoffMs, staffPollFastStreak, rttMs);
+  pollBackoffMs = health.backoffMs;
+  staffPollFastStreak = health.fastStreak;
+  if (health.slowStep && !staffStaleSince) staffStaleSince = Date.now();
+  if (health.resetBackoff) staffStaleSince = 0;
+  clearStaffOutage({ resetBackoff: health.resetBackoff });
+  syncStaffDataDelayNote();
+  if (health.slowStep || pollBackoffMs > 0) scheduleLiveSessionPoll();
 }
 
 /**
@@ -8789,8 +8865,15 @@ function setLiveReconnectBanner(visible, message) {
 /**
  * Lengthen the next automatic /state after busy/503. Never schedules at 0.
  */
-function noteStaffPollBusy() {
-  pollBackoffMs = nextPollBackoffMs(pollBackoffMs);
+/**
+ * Lengthen staff poll backoff after busy/503 (MCK-596).
+ * @param {number} [retryAfterMs]
+ */
+function noteStaffPollBusy(retryAfterMs = 0) {
+  pollBackoffMs = notePollBusyBackoff(pollBackoffMs, retryAfterMs);
+  if (!staffStaleSince) staffStaleSince = Date.now();
+  staffPollFastStreak = 0;
+  paintStaffDataDelayNote(false);
   setLiveReconnectBanner(true);
   scheduleLiveSessionPoll();
 }
@@ -8926,6 +9009,43 @@ function armGroupPollFeel() {
 }
 
 /**
+ * Fetch staff ``/state`` with RTT and ``Retry-After`` for poll backoff (MCK-596).
+ * @param {string} path
+ * @param {RequestInit} [fetchOpts]
+ * @returns {Promise<{data: any, retryAfterMs: number, rttMs: number}>}
+ */
+async function fetchStaffLiveState(path, fetchOpts = {}) {
+  const sent = Date.now();
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+    ...fetchOpts,
+  });
+  const received = Date.now();
+  const retryAfterMs = retryAfterMsFromResponse(res, received);
+  const rttMs = received - sent;
+  const text = await res.text();
+  let data = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw Object.assign(new Error(text || `HTTP ${res.status}`), {
+        retryAfterMs,
+        rttMs,
+      });
+    }
+  }
+  if (!res.ok || data.ok === false) {
+    throw Object.assign(new Error(data.error || `HTTP ${res.status}`), {
+      retryAfterMs,
+      rttMs,
+    });
+  }
+  return { data, retryAfterMs, rttMs };
+}
+
+/**
  * Fetch live-session state and auto-mark present attendees on the roster.
  * One staff /state poll is in flight; a forced tick coalesces behind it.
  * Light polls omit cards and scoreboard until ``state_seq`` moves, and
@@ -8981,16 +9101,34 @@ async function pollLiveSessionAttendees(opts = {}) {
       }, STAFF_STATE_TIMEOUT_MS)
     : 0;
   const fetchOpts = pollAbort ? { signal: pollAbort.signal } : {};
+  let pollRttMs = 0;
+  let lastRetryAfterMs = 0;
   try {
     const qs = wantFull ? "" : "?light=1";
     let payload;
     try {
-      payload = await api(`/api/live-sessions/${id}/state${qs}`, fetchOpts);
+      const first = await fetchStaffLiveState(
+        `/api/live-sessions/${id}/state${qs}`,
+        fetchOpts
+      );
+      payload = first.data;
+      pollRttMs = first.rttMs;
+      lastRetryAfterMs = first.retryAfterMs;
     } catch (err) {
+      if (err && typeof err === "object") {
+        pollRttMs = Number(err.rttMs) || pollRttMs;
+        lastRetryAfterMs = Number(err.retryAfterMs) || lastRetryAfterMs;
+      }
       if (!wantFull || pollAbort?.signal.aborted) throw err;
       const message = String(err?.message || err || "");
       if (/busy|503|unavailable|overloaded|locked/i.test(message)) throw err;
-      payload = await api(`/api/live-sessions/${id}/state?light=1`, fetchOpts);
+      const light = await fetchStaffLiveState(
+        `/api/live-sessions/${id}/state?light=1`,
+        fetchOpts
+      );
+      payload = light.data;
+      pollRttMs = light.rttMs;
+      lastRetryAfterMs = light.retryAfterMs;
     }
     settleStaffPollNetwork();
     statePainting = true;
@@ -9015,10 +9153,11 @@ async function pollLiveSessionAttendees(opts = {}) {
       paintGroupPollFeel("ok");
       staffReconnectNextCause = staffReconnectCause(null, { busy: true });
       setLiveReconnectBanner(true);
-      noteStaffPollBusy();
+      noteStaffPollBusy(lastRetryAfterMs);
       return;
     }
     if (!shouldApplyLiveSnapshot(payload, lastGoodStateSeq)) {
+      noteStaffPollRtt(pollRttMs);
       clearStaffOutage();
       return;
     }
@@ -9126,6 +9265,7 @@ async function pollLiveSessionAttendees(opts = {}) {
     staffStateNeedsFull = false;
     clearGroupPollFeelTimers();
     paintGroupPollFeel("ok");
+    noteStaffPollRtt(pollRttMs);
     setLiveReconnectBanner(false);
     if (!wantFull && Number.isFinite(nextSeq) && nextSeq !== prevSeq) {
       sessionPollQueued = {
@@ -9144,7 +9284,11 @@ async function pollLiveSessionAttendees(opts = {}) {
       });
     }
     setLiveReconnectBanner(true);
-    noteStaffPollBusy();
+    const retryAfterMs =
+      err && typeof err === "object" && err.retryAfterMs != null
+        ? Number(err.retryAfterMs) || 0
+        : lastRetryAfterMs;
+    noteStaffPollBusy(retryAfterMs);
   } finally {
     settleStaffPollNetwork();
     if (pollTimeout) window.clearTimeout(pollTimeout);
@@ -15593,6 +15737,10 @@ document.addEventListener("visibilitychange", () => {
     return;
   }
   if (staffHiddenAt) staffResumedAt = Date.now();
+  if (sessionPollInFlight) return;
+  if (pollBackoffMs > 0 || staffStaleSince) {
+    void pollLiveSessionAttendees({ force: true, quiet: true });
+  }
 });
 
 if (root?.dataset.apView === "live") {

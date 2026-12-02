@@ -81,7 +81,10 @@ class LiveViewFlickerTests(unittest.TestCase):
         self.assertIn("const TILE_POLL_MS = 2000", self.board_js)
         self.assertIn("const PANEL_POLL_MS = 500", self.board_js)
         self.assertIn("return fallbackPollMs(staffNewsWire)", self.staff_js)
-        self.assertIn("api(`/api/live-sessions/${id}/state${qs}`", self.staff_js)
+        poll_block = self.staff_js.split("async function pollLiveSessionAttendees(")[1].split(
+            "\nasync function "
+        )[0]
+        self.assertIn("fetchStaffLiveState(", poll_block)
         for name, text in (
             ("mc_results_graph.js", self.graph_js),
             ("formative_live_board.js", self.board_js),
