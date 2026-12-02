@@ -761,36 +761,36 @@ class LivePresenceStore:
             previous = raw.autocommit
             raw.autocommit = False
             try:
-                found_attendees = raw.execute(
+                found_attendees = conn.execute(
                     """
                     SELECT COUNT(*) AS n FROM live_presence_attendees
                     WHERE live_session_id = %s
                     """,
                     (sid,),
                 ).fetchone()
-                found_session = raw.execute(
+                found_session = conn.execute(
                     "SELECT COUNT(*) AS n FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 ).fetchone()
                 removed = int(
                     int(found_attendees["n"] or 0) or int(found_session["n"] or 0)
                 )
-                raw.execute(
+                conn.execute(
                     "DELETE FROM live_presence_attendees WHERE live_session_id = %s",
                     (sid,),
                 )
-                raw.execute(
+                conn.execute(
                     "DELETE FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 )
-                left_attendees = raw.execute(
+                left_attendees = conn.execute(
                     """
                     SELECT COUNT(*) AS n FROM live_presence_attendees
                     WHERE live_session_id = %s
                     """,
                     (sid,),
                 ).fetchone()
-                left_session = raw.execute(
+                left_session = conn.execute(
                     "SELECT COUNT(*) AS n FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 ).fetchone()
@@ -830,7 +830,7 @@ class LivePresenceStore:
             raw.autocommit = False
             try:
                 marks = ",".join(["%s"] * len(living))
-                present = raw.execute(
+                present = conn.execute(
                     f"""
                     SELECT COUNT(*) AS n FROM live_presence_sessions
                     WHERE id NOT IN ({marks})
@@ -839,14 +839,14 @@ class LivePresenceStore:
                 ).fetchone()
                 removed = int(present["n"] or 0)
                 if removed:
-                    raw.execute(
+                    conn.execute(
                         f"""
                         DELETE FROM live_presence_attendees
                         WHERE live_session_id NOT IN ({marks})
                         """,
                         living,
                     )
-                    raw.execute(
+                    conn.execute(
                         f"""
                         DELETE FROM live_presence_sessions
                         WHERE id NOT IN ({marks})

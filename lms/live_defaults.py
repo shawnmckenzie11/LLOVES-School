@@ -53,7 +53,7 @@ def _connection_is_sqlite(conn: Any) -> bool:
     Args:
         conn: Open database connection.
     """
-    return type(conn).__module__.startswith("sqlite3")
+    return isinstance(conn, sqlite3.Connection)
 
 
 def ensure_votable_column(conn: Any) -> None:

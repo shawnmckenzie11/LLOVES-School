@@ -787,11 +787,26 @@ class GameShowDB:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        factory: type[sqlite3.Connection] = sqlite3.Connection
+        _gameshow_sqlite_factory = None
+        try:
+            from sentry_db_trace import gameshow_sqlite_connection_factory as _gameshow_sqlite_factory
+        except ImportError:
+            try:
+                from lms.sentry_db_trace import (
+                    gameshow_sqlite_connection_factory as _gameshow_sqlite_factory,
+                )
+            except ImportError:
+                _gameshow_sqlite_factory = None
+        if _gameshow_sqlite_factory is not None:
+            factory = _gameshow_sqlite_factory()
+
         self.conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
             timeout=30,
             isolation_level=None,
+            factory=factory,
         )
         self._configure_sqlite(self.conn)
         self.conn.executescript(SCHEMA)
