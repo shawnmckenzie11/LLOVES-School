@@ -85,15 +85,27 @@ try:
     from student_live_build_cache import (
         begin_student_live_build,
         end_student_live_build,
+        get_student_shared_slices,
+        invalidate_student_shared_cache,
         invalidate_teacher_state,
+        make_shared_cache_key,
         memoized_teacher_state,
+        note_student_shared_cache_write,
+        put_student_shared_slices,
+        shared_cache_dirty_for_active_build,
     )
 except ImportError:
     from lms.student_live_build_cache import (
         begin_student_live_build,
         end_student_live_build,
+        get_student_shared_slices,
+        invalidate_student_shared_cache,
         invalidate_teacher_state,
+        make_shared_cache_key,
         memoized_teacher_state,
+        note_student_shared_cache_write,
+        put_student_shared_slices,
+        shared_cache_dirty_for_active_build,
     )
 
 try:
@@ -19131,6 +19143,8 @@ class SchoolDB(LovesDB):
             drop.append(key)
         for key in drop:
             self._live_metadata_cache.pop(key, None)
+        if class_id is not None:
+            self.invalidate_student_live_shared_slices(class_id=int(class_id))
 
 
     def _class_library_id(self, class_id: int) -> int | None:
@@ -25470,6 +25484,12 @@ class SchoolDB(LovesDB):
             )
             self.conn.commit()
         invalidate_teacher_state(int(session_id))
+        session_row = self.get_live_session(int(session_id))
+        if session_row is not None:
+            self.invalidate_student_live_shared_slices(
+                class_id=int(session_row["class_id"]),
+                session_id=int(session_id),
+            )
 
     def _push_card_session_context(
         self, item: dict[str, Any]
@@ -26059,7 +26079,7 @@ class SchoolDB(LovesDB):
         return [self._prompt_row_to_dict(row) for row in rows]
 
     def _named_teams_for_live_session(
-        self, session_id: int
+        self, session_id: int, *, game_id: int | None = None
     ) -> list[dict[str, Any]]:
         """Return current non-Class teams for a live session."""
 
@@ -26067,7 +26087,9 @@ class SchoolDB(LovesDB):
         if session_row is None:
             return []
         try:
-            state = self.game.game_state(int(session_row["class_id"]))
+            state = self.game.game_state(
+                int(session_row["class_id"]), game_id=game_id
+            )
         except Exception:  # noqa: BLE001 - group setup may not exist yet
             return []
         teams = [
@@ -26381,6 +26403,7 @@ class SchoolDB(LovesDB):
                 (live_item_id, int(team_id), int(student_id), now),
             )
             self.conn.commit()
+        self._note_student_shared_cache_write(int(item["live_session_id"]))
 
     def _group_card_phase(self, row: dict[str, Any]) -> str:
         """Return drafting, ready, or submitted for one shared MC row.
@@ -28893,6 +28916,7 @@ class SchoolDB(LovesDB):
                 raise RankRaceStepConflict(have)
         if self._rank_race_pays(item) and want >= rank_challenge.points_step(spots):
             self._award_rank_race_points(session_id, item)
+        self._note_student_shared_cache_write(int(session_id))
         return {"step": want, "results": self._rank_race_results(session_id, item)}
 
     def rank_race_step_view(self, session_id: int, placement_or_item: str | int) -> dict[str, Any]:
@@ -38748,6 +38772,7 @@ class SchoolDB(LovesDB):
                 "timer closed answers session=%s items=%s", session_id, closed
             )
             self._emit_timer_close_news(session_id, closed)
+            self._note_student_shared_cache_write(int(session_id))
         return closed
 
     def _emit_timer_close_news(
@@ -38880,6 +38905,12 @@ class SchoolDB(LovesDB):
     ) -> dict[str, Any]:
         """Load teacher state from sqlite, bypassing the student-build memo (MCK-599)."""
         invalidate_teacher_state(int(session_id))
+        session_row = self.get_live_session(int(session_id))
+        if session_row is not None:
+            note_student_shared_cache_write(
+                class_id=int(session_row["class_id"]),
+                session_id=int(session_id),
+            )
         return dict(self._build_live_session_teacher_state_payload(int(session_id)))
 
     def _build_live_session_teacher_state_payload(
@@ -39083,15 +39114,26 @@ class SchoolDB(LovesDB):
         return public
 
     def apply_student_live_group_projection(
-        self, payload: dict[str, Any], session_id: int
+        self,
+        payload: dict[str, Any],
+        session_id: int,
+        *,
+        teacher: dict[str, Any] | None = None,
+        public_groups: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Gate teammate and scoreboard payloads by session-global flags."""
 
-        teacher = self.live_session_teacher_state_payload(session_id)
+        if teacher is None:
+            teacher = self.live_session_teacher_state_payload(session_id)
         run = bool(teacher.get("run_as_group"))
         board_on = bool(teacher.get("scoreboard_visible"))
-        raw_groups = self._named_teams_for_live_session(session_id) if run else []
-        groups = self._student_public_groups(raw_groups) if run else []
+        if public_groups is None:
+            raw_groups = self._named_teams_for_live_session(session_id) if run else []
+            groups = self._student_public_groups(raw_groups) if run else []
+        else:
+            groups = [dict(team) for team in public_groups]
+            for team in groups:
+                team["members"] = [dict(m) for m in team.get("members") or []]
         payload["groups"] = groups
         if not run:
             payload["my_team"] = None
@@ -39187,6 +39229,12 @@ class SchoolDB(LovesDB):
                 )
                 self.conn.commit()
         invalidate_teacher_state(int(session_id))
+        session_row = self.get_live_session(int(session_id))
+        if session_row is not None:
+            self.invalidate_student_live_shared_slices(
+                class_id=int(session_row["class_id"]),
+                session_id=int(session_id),
+            )
         return public_teacher_state(payload)
 
     def live_session_canvas_sync(self, session_id: int) -> dict[str, Any]:
@@ -56596,6 +56644,7 @@ class SchoolDB(LovesDB):
                 (int(facts["class_id"]), int(student_id), ref, _now()),
             )
             self.conn.commit()
+            self._note_student_shared_cache_write(int(session_id))
 
     def _seed_open_mvp_tallies(self, session_id: int) -> None:
         """Zero-fill tallies for the current winning team.
@@ -58489,6 +58538,193 @@ class SchoolDB(LovesDB):
             metadata=metadata,
         )
 
+    def invalidate_student_live_shared_slices(
+        self,
+        *,
+        class_id: int | None = None,
+        session_id: int | None = None,
+    ) -> int:
+        """Drop MCK-594 per-worker shared ``/state`` slices for a class/session.
+
+        Teacher writes and group changes call this so the next student poll
+        does not reuse a stale class-wide snapshot on that worker.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            session_id: ``live_class_sessions.id``.
+
+        Returns:
+            Number of LRU entries removed.
+        """
+        return invalidate_student_shared_cache(
+            class_id=class_id,
+            session_id=session_id,
+            mark_dirty=False,
+        )
+
+    def _note_student_shared_cache_write(self, session_id: int) -> None:
+        """Drop shared LRU rows after a poll-path side effect (MCK-594)."""
+        session_row = self.get_live_session(int(session_id))
+        if session_row is None:
+            return
+        note_student_shared_cache_write(
+            class_id=int(session_row["class_id"]),
+            session_id=int(session_id),
+        )
+
+    def _student_shared_game_key(self, class_id: int) -> tuple[int, str]:
+        """Return ``(game_id, status)`` for student shared-cache keying.
+
+        Uses the open live game when present; otherwise the latest game row
+        so ended games key separately from ``none``.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+
+        Returns:
+            ``(games.id, games.status)`` or ``(0, "none")`` when no row exists.
+        """
+        live = self.game.live_game_for_class(int(class_id))
+        if live is not None:
+            return int(live["game_id"]), str(live.get("status") or "live")
+        with self._lock:
+            row = self.game.conn.execute(
+                """
+                SELECT id, status FROM games
+                WHERE class_id = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (int(class_id),),
+            ).fetchone()
+        if row is None:
+            return 0, "none"
+        return int(row["id"]), str(row["status"] or "")
+
+    def _student_shared_run_key(self, session_row: dict[str, Any] | None) -> str:
+        """Stable run nonce for shared cache keys and ``live_run_key``."""
+        if not isinstance(session_row, dict):
+            return ""
+        token = str(session_row.get("run_key") or "").strip()
+        if not token:
+            token = str(session_row.get("started_at") or "").strip()
+        return token
+
+    def _build_student_shared_live_slices(
+        self,
+        live_session_id: int,
+        class_id: int,
+        session_row: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Build class-wide student ``/state`` slices (post allow-list groups).
+
+        Per-student overlays (answers, ``me``, engagement, gamification) are
+        intentionally omitted. Returned groups use
+        ``_student_public_groups`` only.
+
+        Args:
+            live_session_id: ``live_class_sessions.id``.
+            class_id: Game-show ``classes.id``.
+            session_row: Session row already loaded for this poll.
+
+        Returns:
+            Dict with only keys accepted by ``freeze_student_shared_slices``.
+        """
+        with _live_span("live.state", "live.state.build.shared"):
+            media = self.live_session_active_media_payload(int(live_session_id))
+            if isinstance(media, dict) and is_jigsawable_media(media):
+                media = dict(media)
+                media.pop("linked_prompt", None)
+                media.pop("state_events", None)
+            ensure_poll_budget()
+            teacher_state = self.live_session_teacher_state_payload(int(live_session_id))
+            if session_row is None or session_row.get("status") != "active":
+                teacher_state = dict(teacher_state)
+                teacher_state["eyes_up"] = False
+            ensure_poll_budget()
+            google_slide = self.student_google_slide(int(live_session_id))
+            run = bool(teacher_state.get("run_as_group"))
+            game_id, game_status = self._student_shared_game_key(int(class_id))
+            session_active = (
+                isinstance(session_row, dict) and session_row.get("status") == "active"
+            )
+            groups: list[dict[str, Any]] = []
+            if (
+                run
+                and session_active
+                and game_id > 0
+                and game_status not in ("ended", "none")
+            ):
+                gid = game_id if game_id > 0 else None
+                raw_groups = self._named_teams_for_live_session(
+                    int(live_session_id), game_id=gid
+                )
+                groups = self._student_public_groups(raw_groups)
+            group_controls = {
+                "groups_configured": bool(teacher_state.get("groups_configured")),
+                "run_as_group": run,
+                "scoreboard_visible": bool(teacher_state.get("scoreboard_visible")),
+            }
+            ensure_poll_budget()
+            live_metadata = self.student_live_class_metadata_for_session(
+                int(live_session_id)
+            )
+            shown = str(
+                teacher_state.get("whiteboard_projected_board") or ""
+            ).strip()
+            if shown:
+                class_board = self.whiteboard_class_board(
+                    int(live_session_id),
+                    teacher_state=teacher_state,
+                    session_row=session_row if isinstance(session_row, dict) else None,
+                )
+            else:
+                class_board = None
+            class_boards = self.whiteboard_class_boards(
+                int(live_session_id),
+                teacher_state=teacher_state,
+                session_row=session_row if isinstance(session_row, dict) else None,
+                for_student=True,
+            )
+        return {
+            "active_media": media,
+            "teacher_state": teacher_state,
+            "google_slide": google_slide,
+            "groups": groups,
+            "group_controls": group_controls,
+            "live_metadata": live_metadata,
+            "class_board": class_board,
+            "class_boards": class_boards,
+        }
+
+    def _apply_student_shared_live_slices(
+        self,
+        payload: dict[str, Any],
+        shared: dict[str, Any],
+        live_session_id: int,
+        class_id: int,
+    ) -> None:
+        """Merge thawed shared slices and finish per-student group scoreboard bits.
+
+        Args:
+            payload: In-progress student snapshot (per-student base already set).
+            shared: Thawed bundle from ``get_student_shared_slices``.
+            live_session_id: ``live_class_sessions.id``.
+            class_id: Game-show ``classes.id``.
+        """
+        payload["active_media"] = shared.get("active_media")
+        payload["teacher_state"] = dict(shared.get("teacher_state") or {})
+        payload["google_slide"] = shared.get("google_slide")
+        payload["live_metadata"] = shared.get("live_metadata")
+        payload["class_board"] = shared.get("class_board")
+        payload["class_boards"] = shared.get("class_boards")
+        self.apply_student_live_group_projection(
+            payload,
+            int(live_session_id),
+            teacher=payload["teacher_state"],
+            public_groups=shared.get("groups") or [],
+        )
+
     def _stamp_student_run_key(
         self, payload: dict[str, Any], session_row: dict[str, Any] | None
     ) -> None:
@@ -58582,32 +58818,60 @@ class SchoolDB(LovesDB):
             self._stamp_student_run_key(payload, session_row)
             return payload
         ensure_poll_budget()
-        with _live_span("live.state", "live.state.build.media_teacher"):
-            media = self.live_session_active_media_payload(int(live_session_id))
-            if isinstance(media, dict) and is_jigsawable_media(media):
-                media = dict(media)
-                # Stage-ask stems stay on the prompt channel. Students watch
-                # the visualizer; they do not receive the unarmed ask packet.
-                media.pop("linked_prompt", None)
-                media.pop("state_events", None)
-            payload["active_media"] = media
-            ensure_poll_budget()
-            teacher_state = self.live_session_teacher_state_payload(
-                int(live_session_id)
+        class_poll_stamp = self.live_student_poll_stamp(
+            int(live_session_id), int(class_id), student_id=None
+        )
+        try:
+            state_seq = int(str(class_poll_stamp).split(":", 1)[0])
+        except (TypeError, ValueError, IndexError):
+            state_seq = int(
+                self.live_session_teacher_state_payload(int(live_session_id)).get(
+                    "state_seq"
+                )
+                or 0
             )
-            if session_row is None or session_row.get("status") != "active":
-                # MCK-26: an ended (celebrating) or inactive session never
-                # pauses students, even if a stale blob still says eyes_up.
-                teacher_state = dict(teacher_state)
-                teacher_state["eyes_up"] = False
-            payload["teacher_state"] = teacher_state
-            payload["google_slide"] = self.student_google_slide(int(live_session_id))
-        ensure_poll_budget()
-        with _live_span("live.state", "live.state.build.groups_meta"):
-            self.apply_student_live_group_projection(payload, int(live_session_id))
-            ensure_poll_budget()
-            payload["live_metadata"] = self.student_live_class_metadata_for_session(
-                int(live_session_id)
+        status = str(
+            (session_row or {}).get("status")
+            if isinstance(session_row, dict)
+            else ""
+        )
+        game_id, game_status = self._student_shared_game_key(int(class_id))
+        cache_key = make_shared_cache_key(
+            class_id=int(class_id),
+            session_id=int(live_session_id),
+            class_poll_stamp=class_poll_stamp,
+            state_seq=state_seq,
+            status=status,
+            run_key=self._student_shared_run_key(
+                session_row if isinstance(session_row, dict) else None
+            ),
+            game_id=game_id,
+            game_status=game_status,
+        )
+        shared, _cached_bytes = get_student_shared_slices(cache_key)
+        if shared is not None and shared_cache_dirty_for_active_build():
+            shared = None
+        if shared is None:
+            with _live_span("live.state", "live.state.build.media_teacher"):
+                shared = self._build_student_shared_live_slices(
+                    int(live_session_id),
+                    int(class_id),
+                    session_row if isinstance(session_row, dict) else None,
+                )
+            stamp_after = self.live_student_poll_stamp(
+                int(live_session_id), int(class_id), student_id=None
+            )
+            if (
+                stamp_after == class_poll_stamp
+                and not shared_cache_dirty_for_active_build()
+            ):
+                put_student_shared_slices(cache_key, shared)
+        with _live_span("live.state", "live.state.build.shared_merge"):
+            self._apply_student_shared_live_slices(
+                payload,
+                shared,
+                int(live_session_id),
+                int(class_id),
             )
         ensure_poll_budget()
         with _live_span("live.state", "live.state.build.engagement"):
@@ -58625,29 +58889,6 @@ class SchoolDB(LovesDB):
             payload["gamification"] = self.gamification_winner_payload(
                 int(live_session_id), int(class_id), sid
             )
-        shown = ""
-        if isinstance(payload.get("teacher_state"), dict):
-            shown = str(
-                payload["teacher_state"].get("whiteboard_projected_board") or ""
-            ).strip()
-        if shown:
-            payload["class_board"] = self.whiteboard_class_board(
-                int(live_session_id),
-                teacher_state=payload["teacher_state"],
-                session_row=session_row if isinstance(session_row, dict) else None,
-            )
-        else:
-            payload["class_board"] = None
-        # MCK-338: the student snapshot carries the stripped grid, not the
-        # named teacher copy.
-        payload["class_boards"] = self.whiteboard_class_boards(
-            int(live_session_id),
-            teacher_state=payload["teacher_state"]
-            if isinstance(payload.get("teacher_state"), dict)
-            else None,
-            session_row=session_row if isinstance(session_row, dict) else None,
-            for_student=True,
-        )
         if sid not in (None, "") and not payload.get("board_key"):
             try:
                 key = self._board_key_from_open_session(
