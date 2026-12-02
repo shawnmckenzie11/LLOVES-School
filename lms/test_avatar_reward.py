@@ -332,7 +332,7 @@ class AvatarRewardTests(unittest.TestCase):
         self.assertEqual(self._grants(self.maple)[1]["status"], "pending")
 
     def test_new_award_period_is_a_new_appearance(self) -> None:
-        """MCK-133: a repeat winner after Start fresh gets a second reward.
+        """MCK-133/MCK-579: a new award period is a new appearance; prior winners are skipped.
 
         Period 0 keeps the bare key and never grants twice; the new period's
         key gains ``:p<period>``, granted once however often they log in.
@@ -350,8 +350,18 @@ class AvatarRewardTests(unittest.TestCase):
         self.assertNotIn(":p", first[0]["source_ref"])
         self.assertTrue(first[0]["source_ref"].endswith(":MCF3M"))
         self._quit_live()
+        for meeting_date in (
+            "2026-09-10",
+            "2026-09-11",
+            "2026-09-14",
+            "2026-09-15",
+            "2026-09-16",
+            "2026-09-17",
+            "2026-09-18",
+        ):
+            self._log_day(meeting_date, [self.maple])
         clock = patch.object(
-            celebration_periods, "school_now", return_value=datetime(2026, 9, 10, 8, 0)
+            celebration_periods, "school_now", return_value=datetime(2026, 9, 17, 8, 0)
         )
         clock.start()
         self.addCleanup(clock.stop)
@@ -367,21 +377,49 @@ class AvatarRewardTests(unittest.TestCase):
         self._landing(self._login("Maple"))
         self.assertEqual(len(self._grants(self.maple)), 1)
         self._quit_live()
-        # Maple wins the new period at its first saved class.
-        self._log_day("2026-09-11", [self.maple])
+        # Aspen wins the new period; Maple is skipped as a prior winner.
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO mck542_recompute_log (
+                    run_id, applied_at, kind, class_id, column_id, student_id
+                ) VALUES ('avatar-test', '2026-10-22T12:00:00', 'attendance', 1, 1, 1)
+                """
+            )
+            self.school.conn.commit()
+        for meeting_date in (
+            "2026-10-05",
+            "2026-10-06",
+            "2026-10-07",
+            "2026-10-08",
+            "2026-10-09",
+            "2026-10-13",
+            "2026-10-14",
+        ):
+            self._log_day(meeting_date, [self.aspen])
+        with patch.object(
+            celebration_periods, "school_now", return_value=datetime(2026, 10, 15, 8, 0)
+        ):
+            again = self.staff.post(
+                "/api/staff/celebrations/start-fresh",
+                json={"scope": "class", "class_id": self.class_id},
+            )
+        self.assertEqual(again.status_code, 200, again.get_json())
+        closed_period = int(again.get_json()["previews"][0]["period_id"])
+        self.assertGreaterEqual(closed_period, period)
         clear_public_celebration_memo()
         board = self.app.test_client().get("/api/celebrations").get_json()
         engaged = [c for c in board["cards"] if c.get("key") == "engaged"]
-        self.assertEqual([c.get("names") for c in engaged], [["Maple"]])
+        self.assertEqual([c.get("names") for c in engaged], [["Aspen"]])
         self._run_live()
-        self._landing(self._login("Maple"))
+        self._landing(self._login("Aspen"))
         for _ in range(2):
-            self._landing(self._next_login("Maple"))
-        grants = self._grants(self.maple)
-        self.assertEqual(len(grants), 2)
-        self.assertEqual(grants[0]["source_ref"], first[0]["source_ref"])
-        self.assertEqual(grants[1]["source_ref"], first[0]["source_ref"] + f":p{period}")
-        self.assertEqual(self._grants(self.aspen), [])
+            self._landing(self._next_login("Aspen"))
+        maple_grants = self._grants(self.maple)
+        self.assertEqual(len(maple_grants), 1)
+        aspen_grants = self._grants(self.aspen)
+        self.assertEqual(len(aspen_grants), 1)
+        self.assertTrue(aspen_grants[0]["source_ref"].endswith(f":MCF3M:p{closed_period}"))
 
     def test_shoutout_once_per_feature_and_blurb_edit_does_not_regrant(self) -> None:
         """Shoutout Aspen: one grant; a new blurb keeps it; re-featuring is new."""

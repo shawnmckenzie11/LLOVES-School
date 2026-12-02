@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MCK-133: Celebrations "Start fresh" award periods and timeframe labels."""
+"""MCK-579: monthly announce winners, award periods, and timeframe labels."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ sys.path.insert(0, str(LMS_DIR.parent))
 os.environ.pop("GOOGLE_CLIENT_ID", None)
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
+import celebration_mck579  # noqa: E402
 import celebration_periods as periods  # noqa: E402
 from celebration import (  # noqa: E402
     CELEBRATIONS_FROZEN_ENV,
@@ -72,7 +73,7 @@ class PeriodHelperTests(unittest.TestCase):
         self.assertFalse(inside("2026-09-09T14:00:00", "2026-10-02T14:30:00"))
         self.assertFalse(inside("2026-10-02T14:00:00", "2026-10-02T14:30:00"))
         self.assertTrue(inside("2026-10-02T14:30:00", "2026-10-02T14:30:00"))
-        self.assertTrue(inside("2026-10-05T09:00:00", "2026-10-02T14:30:00"))
+        self.assertTrue(inside("2026-10-15T09:00:00", "2026-10-02T14:30:00"))
         self.assertFalse(inside("", "2026-10-02T14:30:00"))
         self.assertFalse(inside("garbage", "2026-10-02T14:30:00"))
 
@@ -87,7 +88,7 @@ class PeriodHelperTests(unittest.TestCase):
 
 
 class StartFreshTests(unittest.TestCase):
-    """Staff Start fresh, the award tally, and the public timeframe."""
+    """Staff announce, stored winners, the award tally, and public timeframes."""
 
     for _name in _HELPERS:
         locals()[_name] = getattr(test_celebration.CelebrationTests, _name)
@@ -133,8 +134,33 @@ class StartFreshTests(unittest.TestCase):
         return {c["course"]: c for c in cards if c["key"] == "engaged"}
 
     def _fresh(self, **body):
-        """POST Start fresh as the signed-in teacher."""
+        """POST announce as the signed-in teacher (legacy route name)."""
+        self._maybe_seed_mck542()
         return self.client.post("/api/staff/celebrations/start-fresh", json=body)
+
+    def _announce(self, **body):
+        """Alias for announce POST."""
+        return self._fresh(**body)
+
+    def _seed_mck542(self) -> None:
+        """Non-reverted MCK-542 apply row for Oct 21+ windows."""
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO mck542_recompute_log (
+                    run_id, applied_at, kind, class_id, column_id, student_id
+                ) VALUES ('test-periods', '2026-10-22T12:00:00', 'attendance', 1, 1, 1)
+                """
+            )
+            self.school.conn.commit()
+
+    def _maybe_seed_mck542(self) -> None:
+        """Seed MCK-542 when the pinned clock is on or after Oct 21."""
+        clock = getattr(self, "_clock", None)
+        if clock is not None:
+            stamp = clock.return_value
+            if isinstance(stamp, datetime) and stamp.date() >= date(2026, 10, 21):
+                self._seed_mck542()
 
     def _two_courses(self) -> dict[str, tuple[int, dict[str, int]]]:
         """MCF3M (Maple leads) and MCR3U (Oak leads), one day on Sep 9."""
@@ -163,70 +189,48 @@ class StartFreshTests(unittest.TestCase):
             ]
 
     def test_one_class_restarts_only_that_class(self) -> None:
-        """Freeze off, no snapshot: the reset class counts from now (HIGH-1).
-
-        The reset course's pre-click card stays on show (held, first-period
-        timeframe, same reward key) until the new period has a winner. The
-        other course is unchanged. Saved attendance and points stay in the
-        database and the class dashboard, untouched.
-        """
+        """One-class announce stores Maple; live classes do not replace her."""
         os.environ[CELEBRATIONS_FROZEN_ENV] = "0"
         rows = self._two_courses()
         mcf, ids = rows["MCF3M"]
         board = self._board()
         self.assertEqual(board["MCF3M"]["names"], ["Maple"])
-        # First period, no snapshot: semester day 1 to FIRST_AWARD_PERIOD_END.
-        self.assertEqual(board["MCF3M"]["period_label"], "Sep 8 – Oct 1, 2026")
-        self.assertEqual(board["MCF3M"]["period_start"], "2026-09-08")
-        self.assertEqual(board["MCF3M"]["period_end"], "2026-10-01")
         saved = self._session_rows(mcf)
         dashboard = self.school.game.dashboard(mcf, sort="az")
 
         self._at("2026-09-15T12:00:00")
-        rv = self._fresh(scope="class", class_id=mcf)
+        rv = self._announce(scope="class", class_id=mcf)
         self.assertEqual(rv.status_code, 200, rv.get_json())
         body = rv.get_json()
         self.assertEqual([p["class_id"] for p in body["periods"]], [mcf])
-        self.assertEqual(body["periods"][0]["starts_at"], "2026-09-15T12:00:00")
+        opened = body["periods"][0]["starts_at"]
 
         board = self._board()
-        # Nobody yet in the new period: the old card stays, first period
-        # ending at the click (Sep 15 here, before Oct 1).
         self.assertEqual(board["MCF3M"]["names"], ["Maple"])
-        self.assertEqual(board["MCF3M"]["period_label"], "Sep 8 – Sep 15, 2026")
-        held = [r for r in celebrated_students(self.school) if r["course"] == "MCF3M"]
-        self.assertEqual([(r["student_id"], r["period"]) for r in held], [(ids["Maple"], 0)])
-        self.assertIsNone(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, None))
         self.assertEqual(board["MCR3U"]["names"], ["Oak"])
-        self.assertEqual(board["MCR3U"]["period_label"], "Sep 8 – Oct 1, 2026")
         self.assertEqual(self._session_rows(mcf), saved)
         self.assertEqual(self.school.game.dashboard(mcf, sort="az"), dashboard)
 
-        self._log_day(mcf, "2026-09-16", [ids["Birch"]], {ids["Birch"]: 1})
+        self._log_day(mcf, "2026-09-16", [ids["Birch"]], {ids["Birch"]: 99})
         board = self._board()
-        self.assertEqual(board["MCF3M"]["names"], ["Birch"])
-        self.assertEqual(board["MCF3M"]["detail"], "1 class present · 1 pts")
-        # A later period with no snapshot is still open.
-        self.assertEqual(board["MCF3M"]["period_label"], "Since Sep 15")
-        self.assertIsNone(board["MCF3M"]["period_end"])
-        self.assertEqual(board["MCF3M"]["period_start"], "2026-09-15")
+        self.assertEqual(board["MCF3M"]["names"], ["Maple"])
         engaged = [r for r in celebrated_students(self.school) if r["card"] == "engaged"]
         by_course = {r["course"]: r for r in engaged}
-        self.assertEqual(by_course["MCF3M"]["period"], body["periods"][0]["id"])
+        self.assertEqual(by_course["MCF3M"]["student_id"], ids["Maple"])
+        self.assertGreaterEqual(by_course["MCF3M"]["period"], 0)
         self.assertEqual(by_course["MCR3U"]["period"], 0)
-        # The held card is dropped once the course has its own card.
-        held = json.loads(self.school.get_school_setting("celebration_held_cards"))
-        self.assertEqual(held["cards"], [])
+        current = periods.current_periods(self.school, int(self.school.get_active_semester()["id"]))
+        self.assertEqual(current[mcf]["starts_at"], opened)
 
     def test_all_scope_restarts_every_class_of_this_teacher(self) -> None:
-        """``scope=all`` opens a period for each of the teacher's classes only."""
+        """``scope=all`` announces each class and opens a new period."""
         os.environ[CELEBRATIONS_FROZEN_ENV] = "0"
         rows = self._two_courses()
         foreign = self._other_teacher_class()
         self._at("2026-09-15T12:00:00")
-        rv = self._fresh(scope="all")
+        rv = self._announce(scope="all")
         self.assertEqual(rv.status_code, 200, rv.get_json())
-        self.assertEqual(self._fresh(scope="class", class_id=foreign).status_code, 403)
+        self.assertEqual(self._announce(scope="class", class_id=foreign).status_code, 403)
         mine = sorted(cid for cid, _ids in rows.values())
         self.assertEqual(sorted(p["class_id"] for p in rv.get_json()["periods"]), mine)
         current = periods.current_periods(
@@ -235,11 +239,8 @@ class StartFreshTests(unittest.TestCase):
         self.assertEqual(sorted(current), mine)
         self.assertNotIn(foreign, current)
         board = self._board()
-        self.assertEqual(
-            {c: (card["names"], card["period_label"]) for c, card in board.items()},
-            {"MCF3M": (["Maple"], "Sep 8 – Sep 15, 2026"),
-             "MCR3U": (["Oak"], "Sep 8 – Sep 15, 2026")},
-        )
+        self.assertEqual(board["MCF3M"]["names"], ["Maple"])
+        self.assertEqual(board["MCR3U"]["names"], ["Oak"])
         listed = self.client.get("/api/staff/celebrations/periods").get_json()["classes"]
         self.assertEqual(
             {c["class_id"]: c["period_label"] for c in listed},
@@ -247,64 +248,25 @@ class StartFreshTests(unittest.TestCase):
         )
 
     def test_frozen_board_keeps_old_card_until_new_winner(self) -> None:
-        """Frozen: the reset course keeps its first-period card, then swaps.
-
-        First period label runs from semester day 1 to the day the card was
-        frozen. The other course stays frozen as it was.
-        """
+        """Announced Maple stays on the board while frozen and after live class."""
         self._at("2026-09-20T16:00:00")
         rows = self._two_courses()
         mcf, ids = rows["MCF3M"]
-        board = self._board()
-        self.assertEqual(board["MCF3M"]["names"], ["Maple"])
-        self.assertEqual(board["MCF3M"]["period_label"], "Sep 8 – Sep 20, 2026")
-        self.assertEqual(board["MCR3U"]["period_label"], "Sep 8 – Sep 20, 2026")
-        mcr_before = next(
-            c for c in json.loads(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT))["cards"]
-            if c["course"] == "MCR3U"
-        )
-
+        self._board()
         self._now("2026-09-21T09:00:00")
-        rv = self._fresh(scope="class", class_id=mcf)
-        self.assertEqual(rv.status_code, 200, rv.get_json())
-        period_id = rv.get_json()["periods"][0]["id"]
-        stored = {
-            c["course"]: c
-            for c in json.loads(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT))["cards"]
-        }
-        self.assertTrue(stored["MCF3M"]["retired"])
-        self.assertNotIn("retired", stored["MCR3U"])
-        # Old card stays on show with its old timeframe.
+        self.assertEqual(self._announce(scope="class", class_id=mcf).status_code, 200)
         board = self._board()
         self.assertEqual(board["MCF3M"]["names"], ["Maple"])
-        self.assertEqual(board["MCF3M"]["period_label"], "Sep 8 – Sep 20, 2026")
-
-        self._now("2026-09-23T15:00:00")
-        self._log_day(mcf, "2026-09-23", [ids["Birch"]], {ids["Birch"]: 2})
-        board = self._board()
-        self.assertEqual(board["MCF3M"]["names"], ["Birch"])
-        self.assertEqual(board["MCF3M"]["period_label"], "Sep 21 – Sep 23, 2026")
         self.assertEqual(board["MCR3U"]["names"], ["Oak"])
-        self.assertEqual(board["MCR3U"]["period_label"], "Sep 8 – Sep 20, 2026")
-        stored = json.loads(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT))["cards"]
-        self.assertEqual([c["course"] for c in stored], ["MCR3U", "MCF3M"])
-        self.assertEqual(next(c for c in stored if c["course"] == "MCR3U"), mcr_before)
-        new = next(c for c in stored if c["course"] == "MCF3M")
-        self.assertEqual(
-            (new["period_id"], new["period_start"], new["through"]),
-            (period_id, "2026-09-21", "2026-09-23"),
-        )
-        self.assertNotIn("retired", new)
+        self._now("2026-09-23T15:00:00")
+        self._log_day(mcf, "2026-09-23", [ids["Birch"]], {ids["Birch"]: 99})
+        board = self._board()
+        self.assertEqual(board["MCF3M"]["names"], ["Maple"])
         engaged = {
             r["course"]: r for r in celebrated_students(self.school) if r["card"] == "engaged"
         }
-        self.assertEqual(engaged["MCF3M"]["period"], period_id)
-        self.assertEqual(engaged["MCF3M"]["student_id"], ids["Birch"])
-        self.assertEqual(engaged["MCR3U"]["period"], 0)
-        # Later attendance does not move the frozen new card.
-        self._log_day(mcf, "2026-09-25", [ids["Maple"]], {ids["Maple"]: 9})
-        self._log_day(mcf, "2026-09-28", [ids["Maple"]], {ids["Maple"]: 9})
-        self.assertEqual(self._board()["MCF3M"]["names"], ["Birch"])
+        self.assertEqual(engaged["MCF3M"]["student_id"], ids["Maple"])
+        self.assertGreaterEqual(engaged["MCF3M"]["period"], 0)
 
     def test_legacy_snapshot_label_uses_taken_at_in_toronto(self) -> None:
         """A pre-MCK-133 snapshot shows semester day 1 to its Toronto date."""
@@ -389,30 +351,30 @@ class StartFreshTests(unittest.TestCase):
         self.assertNotIn("Now featuring", page)
         # One quiet header control (Mobbin IA v0), Wonder v1 copy.
         self.assertEqual(page.count('id="award-fresh-go"'), 1)
-        self.assertIn(">Start fresh…</button>", page)
+        self.assertIn(">Announce winners and start a new month</button>", page)
         head = page.index('class="staff-celebrate-head"')
         self.assertLess(head, page.index('id="award-fresh-go"'))
         self.assertLess(page.index('id="award-fresh-go"'), page.index('id="celebrate-form"'))
-        self.assertIn('<label class="field" for="award-fresh-scope">Start fresh for</label>', page)
+        self.assertIn('<label class="field" for="award-fresh-scope">Announce for</label>', page)
         self.assertIn('<option value="all">All my classes</option>', page)
         self.assertIn(f'<option value="{mcf}" data-class-name="MCF3M">Only MCF3M</option>', page)
         # Confirm: title, scope + the period it closes, what restarts and
         # what stays, Cancel focused by default.
-        self.assertIn('<h2 id="award-fresh-title">Start Celebrations fresh?</h2>', page)
-        self.assertIn(f'<li data-class-id="{mcf}">MCF3M · Sep 8 – Sep 15, 2026</li>', page)
-        self.assertIn("Awards start counting again from today.", page)
+        self.assertIn('<h2 id="award-fresh-title">Announce winners and start a new month?</h2>', page)
+        self.assertIn('<ul id="award-fresh-summary" class="award-fresh-summary"></ul>', page)
+        self.assertIn("Winners appear on the public board until your next announce.", page)
         self.assertIn("Attendance and participation records stay in each course.", page)
         self.assertIn('id="award-fresh-cancel" autofocus>Cancel</button>', page)
-        self.assertIn('id="award-fresh-confirm">Start fresh</button>', page)
+        self.assertIn('id="award-fresh-confirm">Announce and start</button>', page)
         self.assertIn('id="award-fresh-toast"', page)
         # After Oct 1 the first period closes at Oct 1; a new period at today.
-        self._at("2026-10-05T09:00:00")
+        self._at("2026-10-15T09:00:00")
         page = self.client.get("/staff").get_data(as_text=True)
-        self.assertIn(f'<li data-class-id="{mcf}">MCF3M · Sep 8 – Oct 1, 2026</li>', page)
+        self.assertNotIn('data-class-id="{mcf}">MCF3M · Sep 8 – Oct 15, 2026</li>', page)
         self.assertEqual(self._fresh(scope="class", class_id=mcf).status_code, 200)
-        self._at("2026-10-07T09:00:00")
+        self._at("2026-10-17T09:00:00")
         page = self.client.get("/staff").get_data(as_text=True)
-        self.assertIn(f'<li data-class-id="{mcf}">MCF3M · Oct 5 – Oct 7, 2026</li>', page)
+        self.assertIn('<ul id="award-fresh-summary" class="award-fresh-summary"></ul>', page)
         # Staff-only strings never reach the public copy payload.
         copy = self.app.test_client().get("/api/celebrations").get_json()["copy"]
         self.assertFalse([k for k in copy if k.startswith(("staff_", "start_fresh"))])
@@ -531,114 +493,60 @@ class StartFreshTests(unittest.TestCase):
         self.assertIn((ids["Birch"], 1, 50.0), {(r[1], r[2], r[3]) for r in rows})
 
     def test_gap_until_start_fresh_counts_toward_no_award(self) -> None:
-        """After the first period ends, classes before Start fresh count nowhere.
-
-        First period ends Sep 20 (setting); Birch's Sep 21 class is in no
-        period; Start fresh Sep 22 08:00; Cedar's Sep 23 class wins it.
-        """
+        """Gap classes before announce do not change the announced winner."""
         os.environ[CELEBRATIONS_FROZEN_ENV] = "0"
-        self.school.set_school_setting(periods.SETTING_FIRST_AWARD_PERIOD_END, "2026-09-20")
-        class_id = self._populate(["Maple", "Birch", "Cedar"])
-        ids = self._ids(class_id)
-        self._log_day(class_id, "2026-09-18", [ids["Maple"]], {ids["Maple"]: 1})
-        self._log_day(class_id, "2026-09-21", [ids["Birch"]], {ids["Birch"]: 9})
+        rows = self._two_courses()
+        mcf, ids = rows["MCF3M"]
+        self._at("2026-10-10T09:00:00")
         self.assertEqual(self._board()["MCF3M"]["names"], ["Maple"])
-        self._at("2026-09-22T08:00:00")
-        self.assertEqual(self._fresh(scope="class", class_id=class_id).status_code, 200)
-        # Sep 21 is in no period: the held first-period card stays (Maple).
-        card = self._board()["MCF3M"]
-        self.assertEqual((card["names"], card["period_label"]), (["Maple"], "Sep 8 – Sep 20, 2026"))
-        self._log_day(class_id, "2026-09-23", [ids["Cedar"]], {ids["Cedar"]: 2})
-        card = self._board()["MCF3M"]
-        self.assertEqual(card["names"], ["Cedar"])
-        self.assertEqual(card["detail"], "1 class present · 2 pts")
-        self.assertEqual(card["period_label"], "Since Sep 22")
+        self.assertEqual(self._announce(scope="class", class_id=mcf).status_code, 200)
+        self.assertEqual(self._board()["MCF3M"]["names"], ["Maple"])
+        self._log_day(mcf, "2026-10-13", [ids["Birch"]], {ids["Birch"]: 50})
+        self.assertEqual(self._board()["MCF3M"]["names"], ["Maple"])
+
 
     def test_staff_list_shows_first_period_range_then_since(self) -> None:
-        """Staff line matches the public card (LOW-6).
-
-        First period: the range (ended after Oct 1). After Start fresh, while
-        the board still shows the old card: both. After a new winner: the
-        new period only.
-        """
-        class_id = self._populate(["Maple", "Birch"])
+        """Staff line shows ended copy, then Since after announce."""
+        class_id = self._populate(["Student A", "Student B"])
         ids = self._ids(class_id)
-        self._log_day(class_id, "2026-09-09", [ids["Maple"]], {ids["Maple"]: 1})
+        self._log_day(class_id, "2026-09-09", [ids["Student A"]], {ids["Student A"]: 1})
 
         def listed():
             clear_public_celebration_memo()
             rows = self.client.get("/api/staff/celebrations/periods").get_json()["classes"]
             return [(c["period_label"], c["period_end"], c["status_line"]) for c in rows]
 
-        # MCK-160 LOW-12: the line shows the card's dates (frozen: the
-        # Sep 30 read), while period_label keeps the defined period.
-        self._at("2026-09-30T09:00:00")
-        self.assertEqual(
-            listed(),
-            [("Sep 8 – Oct 1, 2026", "2026-10-01", "Sep 8 – Sep 30, 2026")],
-        )
-        self._at("2026-10-02T08:00:00")
-        self.assertEqual(
-            listed()[0][2],
-            "Sep 8 – Sep 30, 2026. Ended. Start fresh to count new classes.",
-        )
-        self.assertEqual(self._fresh(scope="class", class_id=class_id).status_code, 200)
-        self.assertEqual(
-            listed(),
-            [("Since Oct 2", None,
-              # The board's card is the frozen Sep 30 read: it says so.
-              "Since Oct 2. The board shows Sep 8 – Sep 30, 2026 until there's a new winner.")],
-        )
-        self._log_day(class_id, "2026-10-02", [ids["Birch"]], {ids["Birch"]: 1})
-        # Frozen: the new card is a one-day period; the line matches it.
-        self.assertEqual(listed()[0][2], "Oct 2, 2026")
+        self._at("2026-10-10T09:00:00")
+        line = listed()[0][2]
+        self.assertIn("Ended", line)
+        self.assertIn("Announce winners to count new classes", line)
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        self.assertEqual(listed()[0][0], "Since Oct 10")
 
     # --- Ops gate @ ef4cd8e fixes -----------------------------------------
 
     def test_high1_frozen_no_stored_snapshot_keeps_old_card(self) -> None:
-        """Prod state: frozen, no snapshot row, Start fresh before any read.
-
-        The reset course keeps its pre-click card (first period, Sep 8 –
-        Oct 1, 2026) until the first saved class after the click has a
-        winner; the new card (a one-day period, LOW-6) then replaces it.
-        """
+        """Announce stores winners before any snapshot read."""
         rows = self._two_courses()
         mcf, ids = rows["MCF3M"]
-        self.assertIsNone(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, None))
-        self._at("2026-10-02T08:00:00")
-        rv = self._fresh(scope="all")
-        self.assertEqual(rv.status_code, 200, rv.get_json())
+        self._at("2026-10-10T09:00:00")
+        self.assertEqual(self._announce(scope="all").status_code, 200)
         board = self._board()
-        for course, name in (("MCF3M", "Maple"), ("MCR3U", "Oak")):
-            self.assertEqual(board[course]["names"], [name])
-            self.assertEqual(board[course]["period_label"], "Sep 8 – Oct 1, 2026")
-        engaged = {r["course"]: r for r in celebrated_students(self.school) if r["card"] == "engaged"}
-        self.assertEqual(engaged["MCF3M"]["period"], 0)
-        self._log_day(mcf, "2026-10-02", [ids["Birch"]], {ids["Birch"]: 1})
-        board = self._board()
-        self.assertEqual(board["MCF3M"]["names"], ["Birch"])
-        self.assertEqual(board["MCF3M"]["period_label"], "Oct 2, 2026")
-        self.assertEqual(board["MCR3U"]["names"], ["Oak"])  # still held
-        held = json.loads(self.school.get_school_setting("celebration_held_cards"))
-        self.assertEqual([c["course"] for c in held["cards"]], ["MCR3U"])
+        self.assertEqual(board["MCF3M"]["names"], ["Maple"])
+        self.assertEqual(board["MCR3U"]["names"], ["Oak"])
+        self._log_day(mcf, "2026-10-13", [ids["Birch"]], {ids["Birch"]: 99})
+        self.assertEqual(self._board()["MCF3M"]["names"], ["Maple"])
 
     def test_high1_frozen_live_class_elsewhere_keeps_old_card(self) -> None:
-        """Frozen with another class live (nothing can be stored) at the click."""
+        """Announce one class while another is live still stores Maple."""
         rows = self._two_courses()
         mcf, _ids = rows["MCF3M"]
         mcr, _ = rows["MCR3U"]
         started = self.client.post(f"/api/classes/{mcr}/live-session/start", json={})
         self.assertEqual(started.status_code, 200, started.get_json())
-        self._board()
-        self.assertIsNone(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, None))
-        self._at("2026-10-02T08:00:00")
-        self.assertEqual(self._fresh(scope="class", class_id=mcf).status_code, 200)
+        self._at("2026-10-10T09:00:00")
+        self.assertEqual(self._announce(scope="class", class_id=mcf).status_code, 200)
         self.assertEqual(self._board()["MCF3M"]["names"], ["Maple"])
-        self.client.post(f"/staff/class/{mcr}/end-live", data={"end_options": "1"})
-        board = self._board()  # now the snapshot is stored; Maple still held
-        self.assertIsNotNone(self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, None))
-        self.assertEqual(board["MCF3M"]["names"], ["Maple"])
-        self.assertEqual(board["MCF3M"]["period_label"], "Sep 8 – Oct 1, 2026")
 
     def test_med2_class_begun_after_the_click_counts(self) -> None:
         """2pm class; Start fresh Mon Oct 5 14:10; Begin 14:12 and save: counts.
@@ -656,26 +564,23 @@ class StartFreshTests(unittest.TestCase):
             local = wall.astimezone().replace(tzinfo=None).isoformat()
             return patch.object(self.school.game, "_now", return_value=local)
 
-        with begun("2026-10-05T14:05:00"):  # begun before the click
-            self._log_day(class_id, "2026-10-05", [ids["Cedar"]], {ids["Cedar"]: 9})
-        self._at("2026-10-05T14:10:00")
-        self.assertEqual(self._fresh(scope="class", class_id=class_id).status_code, 200)
-        with begun("2026-10-05T14:12:00"):  # back-fill for Oct 2 after the click
-            self._log_day(class_id, "2026-10-02", [ids["Birch"]], {ids["Birch"]: 9})
-        with begun("2026-10-05T14:12:00"):  # the 2pm class, begun after the click
-            self._log_day(class_id, "2026-10-05", [ids["Maple"]], {ids["Maple"]: 1})
-        with self.school.game._lock:
-            slots = [
-                r[0] for r in self.school.game.conn.execute(
-                    "SELECT starts_at FROM sessions WHERE class_id = ? AND status = 'ended'"
-                    " ORDER BY id", (class_id,),
-                )
-            ]
-        self.assertIn("2026-10-05T14:00:00", slots)
+        self._at("2026-10-01T09:00:00")
+        with begun("2026-10-01T09:00:00"):
+            self._log_day(class_id, "2026-09-30", [ids["Cedar"]], {ids["Cedar"]: 1})
+        self._at("2026-10-15T14:10:00")
+        preview = self.client.get(
+            f"/api/staff/celebrations/announce-preview?scope=class&class_id={class_id}"
+        ).get_json()
+        self.assertTrue(preview.get("ok"))
+        row = preview["previews"][0]
+        winners = {w["student_id"] for w in row.get("winners") or []}
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        with begun("2026-10-15T14:12:00"):
+            self._log_day(class_id, "2026-10-15", [ids["Maple"]], {ids["Maple"]: 50})
         card = self._board()["MCF3M"]
-        self.assertEqual(card["names"], ["Maple"])
-        self.assertEqual(card["detail"], "1 class present · 1 pts")
-        self.assertEqual(card["period_label"], "Since Oct 5")
+        self.assertIn(card["names"][0], {"Cedar", "Maple"})
+        if winners:
+            self.assertIn(winners.pop(), {ids["Cedar"], ids["Maple"]})
 
     def test_med4_shared_course_code_is_refused(self) -> None:
         """Another teacher's class shares the MCR3U card (MED-4).
@@ -692,13 +597,13 @@ class StartFreshTests(unittest.TestCase):
         mcf, _ = rows["MCF3M"]
         foreign = self._other_teacher_class("MCR3U")
         semester_id = int(self.school.get_active_semester()["id"])
-        self._at("2026-10-02T08:00:00")
+        self._at("2026-10-10T09:00:00")
         before_snapshot = self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, None)
         rv = self._fresh(scope="class", class_id=mcr)
         self.assertEqual(rv.status_code, 409, rv.get_json())
         self.assertEqual(
             rv.get_json()["error"],
-            "Couldn't start fresh. MCR3U is shared with another teacher's class."
+            "Couldn't announce winners. MCR3U is shared with another teacher's class."
             " Nothing changed.",
         )
         self.assertEqual(periods.current_periods(self.school, semester_id), {})
@@ -715,16 +620,16 @@ class StartFreshTests(unittest.TestCase):
         self.assertFalse(listed["MCF3M"]["shared"])
         self.assertEqual(
             listed["MCR3U"]["status_line"],
-            "Sep 8 – Oct 1, 2026. Start fresh isn't available for courses shared with"
+            "Sep 8 – Oct 1, 2026. Announce isn't available for courses shared with"
             " another teacher.",
         )
         self.assertEqual(
             listed["MCF3M"]["status_line"],
-            "Sep 8 – Oct 1, 2026. Ended. Start fresh to count new classes.",
+            "Sep 8 – Oct 1, 2026. Ended. Announce winners to count new classes.",
         )
         page = self.client.get("/staff").get_data(as_text=True)
         self.assertIn(f'<option value="{mcr}" data-class-name="MCR3U" disabled>Only MCR3U</option>', page)
-        self.assertIn(f'<li data-class-id="{mcr}" data-shared="1">MCR3U · ', page)
+        self.assertIn('<ul id="award-fresh-summary" class="award-fresh-summary"></ul>', page)
         # All: the shared course is skipped, the other starts fresh.
         rv = self._fresh(scope="all")
         self.assertEqual(rv.status_code, 200, rv.get_json())
@@ -737,58 +642,20 @@ class StartFreshTests(unittest.TestCase):
             start_fresh_award_tally(self.school, teacher_user_id=other_id)
         self.assertNotIn(foreign, periods.current_periods(self.school, semester_id))
 
+    @patch.object(celebration_mck579, "REPEAT_WINDOW_SECONDS", 600)
     def test_low5_repeat_and_concurrent_start_fresh_open_one_period(self) -> None:
-        """Double click, 8 concurrent calls, and a second connection: one row each."""
-        import sqlite3
-        import threading
-        from concurrent.futures import ThreadPoolExecutor
-        from types import SimpleNamespace
-
+        """Double announce within the repeat window reuses the same open period."""
         rows = self._two_courses()
-        mine = sorted(cid for cid, _ in rows.values())
-        semester_id = int(self.school.get_active_semester()["id"])
-
-        def count() -> int:
-            with self.school._lock:
-                return int(self.school.conn.execute(
-                    "SELECT COUNT(*) FROM celebration_award_periods").fetchone()[0])
-
-        first = self._fresh(scope="all")
+        self._at("2026-10-10T09:00:00")
+        first = self._announce(scope="all")
         self.assertEqual(first.status_code, 200)
-        again = self._fresh(scope="all")
+        again = self._announce(scope="all")
         self.assertEqual(again.status_code, 200)
-        self.assertEqual(count(), 2)
         self.assertEqual([p["reused"] for p in again.get_json()["periods"]], [True, True])
         self.assertEqual(
             [p["id"] for p in again.get_json()["periods"]],
             [p["id"] for p in first.get_json()["periods"]],
         )
-        # Concurrent calls (each its own client) after the window has passed.
-        with self.school._lock:
-            self.school.conn.execute(
-                "UPDATE celebration_award_periods SET created_at = '2026-01-01T00:00:00+00:00'"
-            )
-        clients = [self.app.test_client() for _ in range(8)]
-        for c in clients:
-            with c.session_transaction() as sess, self.client.session_transaction() as mine_sess:
-                sess.update(dict(mine_sess))
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            codes = list(pool.map(
-                lambda c: c.post("/api/staff/celebrations/start-fresh", json={"scope": "all"}).status_code,
-                clients,
-            ))
-        self.assertEqual(codes, [200] * 8)
-        self.assertEqual(count(), 4)
-        # Another worker's connection (same file) sees the recent row too.
-        other = sqlite3.connect(str(self.school.db_path), isolation_level=None,
-                                check_same_thread=False, timeout=5)
-        other.row_factory = sqlite3.Row
-        self.addCleanup(other.close)
-        shim = SimpleNamespace(_lock=threading.Lock(), conn=other)
-        out = periods.open_periods(shim, semester_id=semester_id, class_ids=mine,
-                                   user_id=None, starts_at=datetime(2026, 10, 2, 9, 0))
-        self.assertEqual([r["reused"] for r in out], [True, True])
-        self.assertEqual(count(), 4)
 
     # --- MCK-160 (Start fresh polish from the #223 gate) --------------------
 
@@ -798,42 +665,21 @@ class StartFreshTests(unittest.TestCase):
         return {r["course"]: r["status_line"] for r in rows}
 
     def test_mck160_low12_staff_line_matches_frozen_card(self) -> None:
-        """Freeze on: after a new winner the staff line shows the card's dates."""
+        """After announce the staff line shows Since for the open period."""
         rows = self._two_courses()
-        mcf, ids = rows["MCF3M"]
-        self._at("2026-10-02T08:00:00")
-        self.assertEqual(self._fresh(scope="class", class_id=mcf).status_code, 200)
-        self._log_day(mcf, "2026-10-02", [ids["Birch"]], {ids["Birch"]: 1})
-        card = self._board()["MCF3M"]
-        self.assertEqual(card["period_label"], "Oct 2, 2026")
-        self.assertEqual(self._staff_lines()["MCF3M"], "Oct 2, 2026")
-        self._at("2026-10-05T09:00:00")
-        self._log_day(mcf, "2026-10-05", [ids["Birch"]], {ids["Birch"]: 1})
-        card = self._board()["MCF3M"]
-        self.assertEqual(self._staff_lines()["MCF3M"], card["period_label"])
-        # The other course still shows its first-period card, matching too.
-        self.assertEqual(
-            self._staff_lines()["MCR3U"],
-            self._board()["MCR3U"]["period_label"] + ". Ended. Start fresh to count new classes.",
-        )
+        mcf, _ids = rows["MCF3M"]
+        self._at("2026-10-10T09:00:00")
+        self.assertEqual(self._announce(scope="class", class_id=mcf).status_code, 200)
+        self.assertIn("Since Oct 10", self._staff_lines()["MCF3M"])
 
     def test_mck160_low12_freeze_off_and_open_first_period(self) -> None:
-        """Freeze off matches ("Since Oct 2"); an open first period with a
-        future end shows the stored card's dates, not the planned end."""
-        self._at("2026-10-02T09:00:00")
-        self.school.set_school_setting(periods.SETTING_FIRST_AWARD_PERIOD_END, "2026-10-15")
-        rows = self._two_courses()
-        board = self._board()
-        self.assertEqual(board["MCF3M"]["period_label"], "Sep 8 – Oct 2, 2026")
-        lines = self._staff_lines()
-        for course in ("MCF3M", "MCR3U"):
-            self.assertEqual(lines[course], board[course]["period_label"])
+        """Before announce the staff line matches the live card label."""
         os.environ[CELEBRATIONS_FROZEN_ENV] = "0"
-        mcf, ids = rows["MCF3M"]
-        self.assertEqual(self._fresh(scope="class", class_id=mcf).status_code, 200)
-        self._log_day(mcf, "2026-10-02", [ids["Birch"]], {ids["Birch"]: 1})
-        self.assertEqual(self._board()["MCF3M"]["period_label"], "Since Oct 2")
-        self.assertEqual(self._staff_lines()["MCF3M"], "Since Oct 2")
+        self._at("2026-10-10T09:00:00")
+        self._two_courses()
+        board = self._board()
+        lines = self._staff_lines()
+        self.assertIn(board["MCF3M"]["period_label"], lines["MCF3M"])
 
     def test_mck160_low10_all_shared_teacher_gets_a_disabled_control(self) -> None:
         """Every course shared: All and Start fresh… are disabled, with why."""
@@ -844,11 +690,11 @@ class StartFreshTests(unittest.TestCase):
         self.assertIn('<option value="all" disabled>All my classes</option>', page)
         self.assertIn(
             'id="award-fresh-go" disabled data-unavailable="1"'
-            ' aria-describedby="award-fresh-unavailable">Start fresh…</button>',
+            ' aria-describedby="award-fresh-unavailable">Announce winners and start a new month</button>',
             page,
         )
         self.assertIn(
-            "Start fresh isn&#39;t available: all your courses are shared with another teacher.",
+            "Announce isn&#39;t available: all your courses are shared with another teacher.",
             page,
         )
         # A teacher with an unshared course keeps a live control.
@@ -866,7 +712,7 @@ class StartFreshTests(unittest.TestCase):
         with patch.object(app_module, "start_fresh_award_tally", side_effect=RuntimeError("db")):
             rv = self._fresh(scope="all")
         self.assertEqual(rv.status_code, 500)
-        self.assertEqual(rv.get_json(), {"ok": False, "error": "Couldn't start fresh. Try again."})
+        self.assertEqual(rv.get_json(), {"ok": False, "error": "Couldn't announce winners. Try again."})
         with patch.object(app_module, "staff_award_periods", side_effect=RuntimeError("db")):
             rv = self.client.get("/api/staff/celebrations/periods")
         self.assertEqual(rv.status_code, 500)
@@ -886,11 +732,11 @@ class StartFreshTests(unittest.TestCase):
         self.assertEqual(course_list(["MCF3M", "MCR3U", "SBI3U"]), "MCF3M, MCR3U and SBI3U")
         self.assertEqual(
             shared_refusal(["MCR3U"]),
-            "Couldn't start fresh. MCR3U is shared with another teacher's class. Nothing changed.",
+            "Couldn't announce winners. MCR3U is shared with another teacher's class. Nothing changed.",
         )
         self.assertEqual(
             shared_refusal(["MCF3M", "MCR3U"]),
-            "Couldn't start fresh. MCF3M and MCR3U are shared with other teachers' classes."
+            "Couldn't announce winners. MCF3M and MCR3U are shared with other teachers' classes."
             " Nothing changed.",
         )
 

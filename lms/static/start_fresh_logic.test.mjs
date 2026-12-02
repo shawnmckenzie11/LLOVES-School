@@ -5,10 +5,13 @@
  */
 import {
   FRESH_COPY,
+  FRESH_TOAST_KEYS,
   FreshError,
+  consumeStartFreshToast,
   errorText,
   joinCourses,
   postStartFresh,
+  previewLineText,
   successText,
 } from "./start_fresh_logic.js";
 
@@ -44,15 +47,15 @@ eq(joinCourses(["MCF3M", "MCR3U", "SBI3U"]), "MCF3M, MCR3U and SBI3U", "join thr
 
 // successText
 eq(successText({ value: "all" }), FRESH_COPY.toastAll, "all, nothing skipped");
-eq(successText({ value: "7", name: "MCF3M" }), "Celebrations started fresh for MCF3M. Past records are kept.", "one class");
+eq(successText({ value: "7", name: "MCF3M" }), "Winners announced for MCF3M.", "one class");
 eq(
   successText({ value: "all", started: ["MCF3M"], skipped: ["MCR3U"] }),
-  "Celebrations started fresh for MCF3M. Past records are kept. MCR3U skipped: shared with another teacher's class.",
+  "Winners announced for MCF3M. MCR3U skipped: shared with another teacher's class.",
   "all with one skipped names what started",
 );
 eq(
   successText({ value: "all", started: ["MCF3M"], skipped: ["MCR3U", "SBI3U"] }),
-  "Celebrations started fresh for MCF3M. Past records are kept. MCR3U and SBI3U skipped: shared with other teachers' classes.",
+  "Winners announced for MCF3M. MCR3U and SBI3U skipped: shared with other teachers' classes.",
   "all with two skipped",
 );
 
@@ -110,6 +113,42 @@ for (const [status, body] of generic) {
   eq(errorText(new Error("<html>")), FRESH_COPY.error, "plain Error is generic");
   eq(errorText(undefined), FRESH_COPY.error, "undefined is generic");
 }
+
+
+
+// consumeStartFreshToast (toast bug: course name in storage, not the key)
+{
+  const storage = {
+    data: { [FRESH_TOAST_KEYS.one]: "MCR3U" },
+    getItem(k) { return this.data[k] || null; },
+    removeItem(k) { delete this.data[k]; },
+  };
+  eq(consumeStartFreshToast(storage), "Winners announced for MCR3U.", "toast one uses stored course");
+  eq(storage.getItem(FRESH_TOAST_KEYS.one), null, "toast one key cleared");
+}
+
+// previewLineText empty row
+eq(
+  previewLineText({
+    course: "MCF3M",
+    window_label: "Oct 2 – Nov 30, 2026",
+    empty: true,
+    winners: [],
+  }),
+  "MCF3M · Oct 2 – Nov 30, 2026 · No winner will be announced",
+  "empty course preview line",
+);
+
+// previewLineText blocked
+eq(
+  previewLineText({
+    course: "MCF3M",
+    window_label: "Oct 2 – Nov 30, 2026",
+    blocked: "A class is running.",
+  }),
+  "MCF3M · Oct 2 – Nov 30, 2026 — A class is running.",
+  "blocked preview line",
+);
 
 if (failures) {
   console.error(`${failures} failure(s)`);

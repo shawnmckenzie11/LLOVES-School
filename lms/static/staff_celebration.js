@@ -1,5 +1,15 @@
 import { api, hideError, showError } from "/static/common.js";
-import { FRESH_COPY, errorText, postStartFresh, successText } from "/static/start_fresh_logic.js";
+import {
+  FRESH_COPY,
+  FRESH_TOAST_KEYS,
+  consumeStartFreshToast,
+  errorText,
+  fetchAnnouncePreview,
+  postStartFresh,
+  previewLineParts,
+  previewLineText,
+  successText,
+} from "/static/start_fresh_logic.js";
 
 /**
  * Wire the staff-home Shoutout picker (featured Codename + optional blurb).
@@ -52,7 +62,6 @@ function bindCelebrateForm() {
   }
 }
 
-/** MCK-133 Start fresh copy (Wonder v1). */
 /**
  * LOW-7: bring a message into view (at 390 px it can sit far above).
  * @param {Element | null} el
@@ -61,28 +70,43 @@ function revealMessage(el) {
   if (!el || typeof el.scrollIntoView !== "function") return;
   el.scrollIntoView({ block: "center", behavior: "smooth" });
 }
-const FRESH_TOAST_KEY = "mck133-start-fresh-toast";
 
 /**
- * Ask in the page's dialog (Cancel / Start fresh); resolves true on confirm.
- * The dialog names the scope and the period each class closes
- * ("MCR3U · Sep 8 – Oct 1, 2026"); Cancel has focus. Falls back to the
- * browser confirm where <dialog> is missing.
- * @param {string} value "all" or a class id
+ * Build one preview `<li>` (Tied renders as a chip).
+ * @param {object} row
+ * @returns {HTMLLIElement}
+ */
+function buildPreviewListItem(row) {
+  const item = document.createElement("li");
+  item.dataset.classId = String(row.class_id || "");
+  const parts = previewLineParts(row);
+  if (row.blocked) item.dataset.blocked = "1";
+  if (parts.type === "blocked" || parts.type === "empty") {
+    item.textContent = `${parts.text || ""}${parts.suffix || ""}`;
+    return item;
+  }
+  const lead = document.createTextNode(parts.prefix || "");
+  item.appendChild(lead);
+  if (parts.names && parts.names.length) {
+    item.appendChild(document.createTextNode(` — ${parts.names.join(", ")}`));
+    if (parts.tied) {
+      item.appendChild(document.createTextNode(" "));
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.textContent = FRESH_COPY.tied;
+      item.appendChild(chip);
+    }
+  }
+  if (parts.suffix) item.appendChild(document.createTextNode(parts.suffix));
+  return item;
+}
+
+/**
+ * Open the confirm dialog and resolve when it closes.
+ * @param {HTMLDialogElement} dialog
  * @returns {Promise<boolean>}
  */
-function confirmStartFresh(value) {
-  const dialog = document.getElementById("award-fresh-dialog");
-  const rows = dialog ? Array.from(dialog.querySelectorAll("#award-fresh-summary li")) : [];
-  // "All" skips courses shared with another teacher (the server does too).
-  const shown = rows.filter((row) => (value === "all" ? !row.dataset.shared : row.dataset.classId === value));
-  rows.forEach((row) => {
-    row.hidden = !shown.includes(row);
-  });
-  if (!(dialog instanceof HTMLDialogElement) || typeof dialog.showModal !== "function") {
-    const scopeLines = shown.map((row) => (row.textContent || "").trim()).join("\n");
-    return Promise.resolve(window.confirm(`${FRESH_COPY.title}\n\n${scopeLines}\n\n${FRESH_COPY.body}`));
-  }
+function waitForFreshDialog(dialog) {
   return new Promise((resolve) => {
     dialog.returnValue = "";
     dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
@@ -92,38 +116,77 @@ function confirmStartFresh(value) {
   });
 }
 
-/** Show the success toast saved before the reload, once. */
+/**
+ * Ask in the page's dialog; resolves true on confirm.
+ * @param {string} value "all" or a class id
+ * @returns {Promise<boolean>}
+ */
+async function confirmStartFresh(value) {
+  const dialog = document.getElementById("award-fresh-dialog");
+  const summary = document.getElementById("award-fresh-summary");
+  const confirmBtn = document.getElementById("award-fresh-confirm");
+  const payload =
+    value === "all" ? { scope: "all" } : { scope: "class", class_id: Number(value) };
+  const hasDialog = dialog instanceof HTMLDialogElement && typeof dialog.showModal === "function";
+
+  let preview;
+  try {
+    preview = await fetchAnnouncePreview(window.fetch.bind(window), payload);
+  } catch (err) {
+    if (!hasDialog) return false;
+    if (summary) {
+      summary.replaceChildren();
+      const item = document.createElement("li");
+      item.textContent = errorText(err);
+      summary.appendChild(item);
+    }
+    if (confirmBtn) confirmBtn.disabled = true;
+    return waitForFreshDialog(dialog);
+  }
+
+  const rows = Array.isArray(preview.previews) ? preview.previews : [];
+  const shown =
+    value === "all" ? rows : rows.filter((row) => String(row.class_id) === String(value));
+  let blocked = false;
+  if (summary) {
+    summary.replaceChildren();
+    for (const row of shown) {
+      if (row.blocked) blocked = true;
+      summary.appendChild(buildPreviewListItem(row));
+    }
+  }
+  if (confirmBtn) confirmBtn.disabled = blocked;
+
+  if (!hasDialog) {
+    if (blocked) return false;
+    const lines = shown.map((row) => previewLineText(row)).join("\n");
+    return window.confirm(`${FRESH_COPY.title}\n\n${lines}\n\n${FRESH_COPY.body}`);
+  }
+  return waitForFreshDialog(dialog);
+}
+
+/** Show the success toast from session flags, once. */
 function showStartFreshToast() {
   const toast = document.getElementById("award-fresh-toast");
-  let text = "";
-  try {
-    text = window.sessionStorage.getItem(FRESH_TOAST_KEY) || "";
-    window.sessionStorage.removeItem(FRESH_TOAST_KEY);
-  } catch {
-    text = "";
-  }
-  if (!toast || !text) return;
+  if (!toast) return;
+  const text = consumeStartFreshToast(window.sessionStorage);
+  if (!text) return;
   toast.textContent = text;
   toast.hidden = false;
   revealMessage(toast);
 }
 
 /**
- * MCK-133: "Start fresh" restarts the Celebrations award tally for all of
- * this teacher's classes or one class.
+ * MCK-579: monthly announce for one or all classes.
  */
 function bindStartFresh() {
   const button = document.getElementById("award-fresh-go");
   const scope = document.getElementById("award-fresh-scope");
   if (!button || !scope) return;
   showStartFreshToast();
-  // MCK-160 LOW-10: every course is shared, so the server rendered the
-  // control disabled with a reason; never wire it up.
   if (button.dataset.unavailable) return;
   /**
-   * Re-enable the trigger and give it focus back (MCK-160 LOW-9). Native
-   * focus restore skips it while it is still disabled at dialog close.
-   * @param {boolean} [keepScroll] don't scroll (an error was just revealed)
+   * @param {boolean} [keepScroll]
    */
   const release = (keepScroll = false) => {
     busy = false;
@@ -132,15 +195,12 @@ function bindStartFresh() {
   };
   let busy = false;
   button.addEventListener("click", async () => {
-    // LOW-5: one request at a time; disabled before the confirm so a double
-    // click cannot open two dialogs.
     if (busy) return;
     busy = true;
     button.disabled = true;
     const value = scope.value || "all";
     const option = scope.options[scope.selectedIndex];
     const name = (option && option.dataset.className) || "";
-    // The button stays disabled from the first click until the dialog closes.
     let ok = false;
     try {
       ok = await confirmStartFresh(value);
@@ -166,15 +226,21 @@ function bindStartFresh() {
         .filter(Boolean);
       const toast = successText({ value, name, started, skipped });
       try {
-        window.sessionStorage.setItem(FRESH_TOAST_KEY, toast);
+        if (value !== "all" && name) {
+          window.sessionStorage.setItem(FRESH_TOAST_KEYS.one, name);
+        } else {
+          window.sessionStorage.setItem(FRESH_TOAST_KEYS.all, "1");
+        }
       } catch {
-        // No storage: reload without the toast.
+        // Reload without toast.
       }
-      window.location.reload();
+      const toastEl = document.getElementById("award-fresh-toast");
+      if (toastEl) {
+        toastEl.textContent = toast;
+        toastEl.hidden = false;
+      }
+      window.setTimeout(() => window.location.reload(), 400);
     } catch (err) {
-      // Server reasons (a class is running, a shared course) are shown as
-      // sent; HTML pages, proxy text and network errors get Wonder's
-      // generic error (MCK-160 LOW-11).
       showError("#error", errorText(err));
       revealMessage(document.getElementById("error"));
       release(true);

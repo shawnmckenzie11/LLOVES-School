@@ -902,6 +902,10 @@ body.student-home:has(#canvas-pane:not([hidden])) {
   z-index: 1;
 }
 
+.live-canvas-stage > canvas.live-canvas-ink {
+  z-index: 2;
+}
+
 .live-canvas-toolbar-cluster,
 .wb-formative-toolbar {
   position: absolute;

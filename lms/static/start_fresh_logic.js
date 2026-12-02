@@ -1,20 +1,29 @@
 /**
- * MCK-133 / MCK-160: pure helpers for the staff "Start fresh" control (no
- * DOM), so node tests can cover the copy and the error handling.
+ * MCK-133 / MCK-579: pure helpers for staff monthly announce (no DOM).
  */
 
-/** Wonder v1 copy (MCK-133) plus MCK-160 additions. */
+/** Wonder v1 copy plus MCK-579 announce strings. */
 export const FRESH_COPY = {
-  title: "Start Celebrations fresh?",
-  body: "Awards start counting again from today. Attendance and participation records stay in each course.",
-  toastAll: "Celebrations started fresh for all your classes. Past records are kept.",
-  toastOne: "Celebrations started fresh for {class}. Past records are kept.",
-  error: "Couldn't start fresh. Try again.",
+  title: "Announce winners and start a new month?",
+  body: "Winners appear on the public board until your next announce. Attendance and participation records stay in each course.",
+  toastAll: "Winners announced for all your classes.",
+  toastOne: "Winners announced for {class}.",
+  error: "Couldn't announce winners. Try again.",
   skipped: "{courses} skipped: shared with another teacher's class.",
   skippedMany: "{courses} skipped: shared with other teachers' classes.",
+  tied: "Tied",
+  skippedWinners: "Skipped {n} earlier winners in this course",
+  announcedPanel: "On the public board until you announce next month.",
 };
 
 export const START_FRESH_URL = "/api/staff/celebrations/start-fresh";
+export const ANNOUNCE_PREVIEW_URL = "/api/staff/celebrations/announce-preview";
+
+/** sessionStorage keys for post-reload announce toasts (values are flags or a course title). */
+export const FRESH_TOAST_KEYS = {
+  all: "mck579-announce-all",
+  one: "mck579-announce-one",
+};
 
 /**
  * "MCR3U", "MCR3U and SBI3U", "MCF3M, MCR3U and SBI3U".
@@ -28,8 +37,7 @@ export function joinCourses(names) {
 }
 
 /**
- * Success line after Start fresh. With All and skipped (shared) courses it
- * names the classes that did start fresh, so the two sentences agree.
+ * Success line after announce.
  * @param {{value: string, name?: string, started?: string[], skipped?: string[]}} opts
  * @returns {string}
  */
@@ -51,7 +59,7 @@ export function successText({ value, name = "", started = [], skipped = [] }) {
   return text;
 }
 
-/** An error from the Start fresh request; ``reason`` is safe to show. */
+/** An error from the announce request; ``reason`` is safe to show. */
 export class FreshError extends Error {
   /**
    * @param {string} reason server reason ("" when none or not showable)
@@ -75,10 +83,30 @@ function notShowable(text) {
 }
 
 /**
- * POST Start fresh. Resolves with the JSON body on success. Rejects with a
- * FreshError whose ``reason`` is the server's JSON ``error`` (a class is
- * running, a shared course) or "" for anything else: HTML 500 pages, proxy
- * text, empty bodies (LOW-11). Network failures reject as thrown by fetch.
+ * Read and clear one-shot announce toast copy from sessionStorage.
+ * @param {{ getItem: (k: string) => string | null, removeItem: (k: string) => void }} storage
+ * @returns {string}
+ */
+export function consumeStartFreshToast(storage) {
+  if (!storage || typeof storage.getItem !== "function") return "";
+  try {
+    if (storage.getItem(FRESH_TOAST_KEYS.all)) {
+      storage.removeItem(FRESH_TOAST_KEYS.all);
+      return FRESH_COPY.toastAll;
+    }
+    if (storage.getItem(FRESH_TOAST_KEYS.one)) {
+      const course = storage.getItem(FRESH_TOAST_KEYS.one) || "";
+      storage.removeItem(FRESH_TOAST_KEYS.one);
+      return FRESH_COPY.toastOne.replace("{class}", course);
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+/**
+ * POST announce. Resolves with the JSON body on success.
  * @param {typeof fetch} fetchImpl
  * @param {object} payload
  * @returns {Promise<object>}
@@ -108,8 +136,80 @@ export async function postStartFresh(fetchImpl, payload) {
 }
 
 /**
- * The message to show for a failed Start fresh: the server's reason when it
- * sent a showable one, else Wonder's generic error.
+ * GET dry-run preview for the confirm dialog.
+ * @param {typeof fetch} fetchImpl
+ * @param {object} payload
+ * @returns {Promise<object>}
+ */
+export async function fetchAnnouncePreview(fetchImpl, payload) {
+  const scope = String(payload.scope || "all");
+  const params = new URLSearchParams({ scope });
+  if (scope === "class" && payload.class_id != null) {
+    params.set("class_id", String(payload.class_id));
+  }
+  const res = await fetchImpl(`${ANNOUNCE_PREVIEW_URL}?${params.toString()}`, {
+    method: "GET",
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  });
+  let text = "";
+  try {
+    text = await res.text();
+  } catch {
+    text = "";
+  }
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (res.ok && data && typeof data === "object" && data.ok !== false) return data;
+  const raw = data && typeof data === "object" && typeof data.error === "string" ? data.error : "";
+  throw new FreshError(notShowable(raw) ? "" : raw.trim(), Number(res.status) || 0);
+}
+
+/**
+ * Structured parts for one confirm-dialog preview row (DOM or plain text).
+ * @param {object} row
+ * @returns {{ type: string, text?: string, prefix?: string, names?: string[], tied?: boolean, suffix?: string }}
+ */
+export function previewLineParts(row) {
+  const course = String(row.course || "").trim();
+  const windowLabel = String(row.window_label || "").trim();
+  const winners = Array.isArray(row.winners) ? row.winners : [];
+  const names = winners.map((w) => String((w && w.name) || "").trim()).filter(Boolean);
+  let prefix = course;
+  if (windowLabel) prefix += ` · ${windowLabel}`;
+  if (row.blocked) {
+    return { type: "blocked", text: `${prefix} — ${String(row.blocked).trim()}` };
+  }
+  const skipped = Number(row.skipped_prior) || 0;
+  const suffix = skipped > 0 ? ` · ${FRESH_COPY.skippedWinners.replace("{n}", String(skipped))}` : "";
+  if (!names.length && row.empty) {
+    return { type: "empty", text: `${prefix} · No winner will be announced`, suffix };
+  }
+  return { type: "winners", prefix, names, tied: Boolean(row.tied), suffix };
+}
+
+/**
+ * Build one confirm-dialog list item from a preview row.
+ * @param {object} row
+ * @returns {string}
+ */
+export function previewLineText(row) {
+  const parts = previewLineParts(row);
+  if (parts.type === "blocked") return parts.text || "";
+  if (parts.type === "empty") return `${parts.text || ""}${parts.suffix || ""}`;
+  let line = parts.prefix || "";
+  if (parts.names && parts.names.length) {
+    line += ` — ${parts.names.join(", ")}`;
+    if (parts.tied) line += ` (${FRESH_COPY.tied})`;
+  }
+  return `${line}${parts.suffix || ""}`;
+}
+
+/**
  * @param {unknown} err
  * @returns {string}
  */

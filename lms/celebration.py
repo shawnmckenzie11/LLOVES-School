@@ -34,7 +34,7 @@ import os
 import time
 import unicodedata
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from threading import Lock
 from typing import Any
 
@@ -110,22 +110,29 @@ STAFF_COPY: dict[str, str] = {
     # when the course's card is from the class's current period, the line
     # uses the card's own label (MCK-160 LOW-12).
     "staff_period_first": "{label}",  # Wonder copy slot
-    "staff_period_first_ended": "{label}. Ended. Start fresh to count new classes.",  # Wonder copy slot
+    "staff_period_first_ended": "{label}. Ended. Announce winners to count new classes.",  # Wonder copy slot
     "staff_period_new": "{since}",  # Wonder copy slot
     "staff_period_new_board": "{since}. The board shows {board} until there's a new winner.",  # Wonder copy slot
     # Appended (after the line's own text) for a course whose card also
     # covers another teacher's class: Start fresh is not offered (MED-4).
-    "staff_period_shared": "{line}. Start fresh isn't available for courses shared with another teacher.",  # Wonder copy slot
+    "staff_period_shared": "{line}. Announce isn't available for courses shared with another teacher.",  # Wonder copy slot
     # Start fresh refused: the course card covers another teacher's class.
-    "start_fresh_shared": "Couldn't start fresh. {courses} is shared with another teacher's class. Nothing changed.",  # Wonder copy slot
-    "start_fresh_shared_many": "Couldn't start fresh. {courses} are shared with other teachers' classes. Nothing changed.",  # Wonder copy slot
+    "start_fresh_shared": "Couldn't announce winners. {courses} is shared with another teacher's class. Nothing changed.",  # Wonder copy slot
+    "start_fresh_shared_many": "Couldn't announce winners. {courses} are shared with other teachers' classes. Nothing changed.",  # Wonder copy slot
     # MCK-160 LOW-10: every course this teacher has is shared.
-    "start_fresh_all_shared": "Start fresh isn't available: all your courses are shared with another teacher.",  # Wonder copy slot
+    "start_fresh_all_shared": "Announce isn't available: all your courses are shared with another teacher.",  # Wonder copy slot
     # MCK-160 LOW-11: an unexpected server error (always sent as JSON).
     "start_fresh_failed": "Couldn't start fresh. Try again.",  # Wonder copy slot
+    # MCK-579: monthly announce (Wonder placeholder copy).
+    "staff_announced_panel": "On the public board until you announce next month.",  # Wonder copy slot
+    "staff_period_running": "{since} — attendance counts toward the next announce.",  # Wonder copy slot
+    "announce_stale": "Another announce finished while this one was loading. Refresh the page and try again.",  # Wonder copy slot
+    "announce_failed": "Couldn't announce winners. Try again.",  # Wonder copy slot
 }
 
-START_FRESH_FAILED = STAFF_COPY["start_fresh_failed"]
+ANNOUNCE_FAILED = STAFF_COPY["announce_failed"]
+START_FRESH_FAILED = ANNOUNCE_FAILED
+
 
 
 def course_list(courses: list[str]) -> str:
@@ -276,6 +283,121 @@ def _active_class_rows(school: Any) -> list[dict[str, Any]]:
 # provisional joins that End-without-save resets (status back to
 # ``template``). Templates are empty grid columns.
 COUNTED_SESSION_STATUSES = frozenset({"ended"})
+
+_PUBLIC_TIE_NAME_CAP = 6
+_POINTS_MATCH_EPSILON = 1e-6
+
+
+def session_explore_points_delta(
+    school: Any, class_id: int, student_id: int, run_key: str
+) -> float:
+    """Explore-weighted participation delta for one run (MCK-548), one student.
+
+    Args:
+        school: ``SchoolDB`` instance.
+        class_id: Game-show ``classes.id``.
+        student_id: Roster id.
+        run_key: Live run tied to the session column.
+
+    Returns:
+        Net weight added or removed by teacher cell changes in that run.
+    """
+    run = str(run_key or "").strip()
+    if not run:
+        return 0.0
+    try:
+        from lesson_slides_explore import class_has_changes, read_run_cells, run_questions
+    except ImportError:
+        from lms.lesson_slides_explore import (  # type: ignore
+            class_has_changes,
+            read_run_cells,
+            run_questions,
+        )
+
+    if not class_has_changes(school, int(class_id)):
+        return 0.0
+    questions = run_questions(school, int(class_id), run)
+    if not questions:
+        return 0.0
+    cells = read_run_cells(
+        school,
+        int(class_id),
+        run,
+        student_ids=[int(student_id)],
+        questions=questions,
+    )
+    delta = 0.0
+    for question in questions:
+        weight = float(question.get("weight") or 0)
+        if weight <= 0:
+            continue
+        cell = cells.get((int(student_id), str(question["question_key"])))
+        if not cell or not cell.get("changed"):
+            continue
+        auto_part = bool((cell.get("auto") or {}).get("participated"))
+        adj_part = bool((cell.get("adjusted") or {}).get("participated"))
+        if adj_part and not auto_part:
+            delta += weight
+        elif not adj_part and auto_part:
+            delta -= weight
+    return delta
+
+
+def session_ranking_participation_points(
+    school: Any,
+    class_id: int,
+    student_id: int,
+    session_id: int,
+    *,
+    dashboard_cell_points: float,
+    session_score_points: float,
+    run_key: str | None,
+    live_module: str | None,
+) -> float:
+    """Participation points for Most Engaged ranking in one session column.
+
+    Uses the dashboard cell ``points`` value. When it still matches the raw
+    ``session_scores`` points, adds vote bonuses and Explore-weighted deltas so
+    ranking agrees with the Participation tab.
+
+    Args:
+        school: ``SchoolDB`` instance.
+        class_id: Game-show ``classes.id``.
+        student_id: Roster id.
+        session_id: Tracker session id (unused; kept for tracing).
+        dashboard_cell_points: ``game.dashboard`` cell points.
+        session_score_points: Raw ``session_scores.points``.
+        run_key: Participation run for the column, if known.
+        live_module: Module label for vote bonus rollup.
+
+    Returns:
+        Adjusted points for this session column.
+    """
+    _ = session_id
+    cell_pts = float(dashboard_cell_points or 0)
+    raw_pts = float(session_score_points or 0)
+    if abs(cell_pts - raw_pts) > _POINTS_MATCH_EPSILON:
+        return round(cell_pts, 2)
+    try:
+        from vote_build import vote_bonus_adjustment
+    except ImportError:
+        from lms.vote_build import vote_bonus_adjustment  # type: ignore
+
+    mod = str(live_module or "").strip().upper()
+    run = str(run_key or "").strip() or None
+    bonus = float(
+        vote_bonus_adjustment(
+            school,
+            int(class_id),
+            mod,
+            int(student_id),
+            run,
+            counted_runs_only=True,
+        )
+        or 0
+    )
+    explore = session_explore_points_delta(school, int(class_id), int(student_id), run or "")
+    return round(cell_pts + bonus + explore, 2)
 
 
 def _gather_stats(school: Any) -> list[dict[str, Any]]:
@@ -756,28 +878,42 @@ def _public_labels(school: Any, card: dict[str, Any]) -> list[tuple[dict[str, in
 
 
 def _public_shape(card: dict[str, Any], names: list[str]) -> dict[str, Any] | None:
-    """Public JSON card: no roster ids, every tied name kept.
+    """Public JSON card: no roster ids; ties show up to six names.
 
     Args:
         card: Internal or snapshot card (``key``, ``course``, ``detail``...).
-        names: Public names in display order.
+        names: Public names in display order (already tie-sorted).
 
     Returns:
-        ``key``, ``name`` (names joined with ", "), ``names``, ``course``,
-        ``detail``, ``title``, and ``kicker``, or None when no name is left.
+        ``key``, ``name`` (joined, with "and N more" past six), ``names`` (up
+        to six), ``course``, ``detail``, ``title``, and ``kicker``, or None
+        when no name is left.
     """
     names = [str(n).strip() for n in names if str(n or "").strip()]
     if not names:
         return None
-    return {
+    shown = names[:_PUBLIC_TIE_NAME_CAP]
+    extra = len(names) - len(shown)
+    window_label = str(card.get("window_label") or "").strip()
+    period_label = str(card.get("period_label") or "").strip()
+    if extra > 0:
+        display_name = f"{', '.join(shown)}, and {extra} more"
+    else:
+        display_name = ", ".join(names)
+    out = {
         "key": str(card.get("key") or ""),
-        "name": ", ".join(names),
-        "names": names,
+        "name": display_name,
+        "names": shown,
         "course": str(card.get("course") or "").strip(),
         "detail": str(card.get("detail") or ""),
         "title": str(card.get("title") or ""),
         "kicker": str(card.get("kicker") or ""),
     }
+    if window_label:
+        out["window_label"] = window_label
+    if period_label:
+        out["period_label"] = period_label
+    return out
 
 
 def _public_card(school: Any, card: dict[str, Any]) -> dict[str, Any] | None:
@@ -861,6 +997,245 @@ def _engaged_snapshot_cards(
             }
         )
     return out
+
+
+def _winners_for_course(school: Any, course: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Latest closed period and winner rows for one section code."""
+    semester_id = _active_semester_id(school)
+    if semester_id is None:
+        return None, []
+    class_ids = [
+        int(r["class_id"])
+        for r in _active_class_rows(school)
+        if str(r.get("course") or "").upper() == course.upper()
+    ]
+    if not class_ids:
+        return None, []
+    try:
+        with school._lock:
+            row = school.conn.execute(
+                """
+                SELECT p.*
+                FROM celebration_award_periods p
+                WHERE p.semester_id = ? AND p.class_id IN ({})
+                  AND p.closed_at IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM celebration_period_winners w
+                      WHERE w.period_id = p.id AND w.award_key = 'engaged'
+                  )
+                ORDER BY p.id DESC
+                LIMIT 1
+                """.format(",".join("?" * len(class_ids))),
+                (int(semester_id), *class_ids),
+            ).fetchone()
+            if row is None:
+                return None, []
+            winners = [
+                dict(w)
+                for w in school.conn.execute(
+                    """
+                    SELECT * FROM celebration_period_winners
+                    WHERE period_id = ? AND award_key = 'engaged'
+                    ORDER BY rank, student_id
+                    """,
+                    (int(row["id"]),),
+                )
+            ]
+    except Exception:  # noqa: BLE001
+        return None, []
+    return dict(row), winners
+
+
+
+def _last_closed_award_period(
+    school: Any, semester_id: int, class_id: int
+) -> dict[str, Any] | None:
+    """Newest closed award period for one class, if any."""
+    try:
+        with school._lock:
+            row = school.conn.execute(
+                """
+                SELECT id, class_id, starts_at, created_at, closed_at, window_end,
+                       closed_by_user_id
+                FROM celebration_award_periods
+                WHERE semester_id = ? AND class_id = ? AND closed_at IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (int(semester_id), int(class_id)),
+            ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return dict(row) if row else None
+
+
+def _winners_for_period(school: Any, period_id: int) -> list[dict[str, Any]]:
+    """Winner rows for one closed period, names sorted for display."""
+    try:
+        with school._lock:
+            rows = [
+                dict(w)
+                for w in school.conn.execute(
+                    """
+                    SELECT * FROM celebration_period_winners
+                    WHERE period_id = ? AND award_key = 'engaged'
+                    ORDER BY rank, student_id
+                    """,
+                    (int(period_id),),
+                )
+            ]
+    except sqlite3.OperationalError:
+        return []
+    out: list[dict[str, Any]] = []
+    for win in rows:
+        row = _roster_row(school, win["class_id"], win["student_id"])
+        if row is None:
+            continue
+        out.append(
+            {
+                **win,
+                "name": student_public_name(row),
+            }
+        )
+    out.sort(key=lambda w: str(w.get("name") or "").lower())
+    return out
+
+
+def staff_announced_panel_rows(school: Any, teacher_user_id: int) -> list[dict[str, Any]]:
+    """Last announced Most Engaged row per staff class for the home panel.
+
+    School-wide roster linking across courses is a later follow-up; each row
+  is scoped to one class roster.
+    """
+    semester_id = _active_semester_id(school)
+    if semester_id is None:
+        return []
+    rows: list[dict[str, Any]] = []
+    for cls in _classes_on_dashboard(school, int(teacher_user_id)):
+        class_id = int(cls["id"])
+        course = teacher_course_title(school, cls)
+        period = _last_closed_award_period(school, int(semester_id), class_id)
+        if period is None:
+            continue
+        start = award_periods.school_date(period.get("starts_at"))
+        end = award_periods.school_date(period.get("window_end") or period.get("closed_at"))
+        window_label = award_periods.period_label(start, end, WONDER_COPY)
+        winners = _winners_for_period(school, int(period["id"]))
+        names = [str(w.get("name") or "").strip() for w in winners if str(w.get("name") or "").strip()]
+        rows.append(
+            {
+                "class_id": class_id,
+                "course": course,
+                "window_label": window_label,
+                "names": names,
+                "tied": len(names) > 1,
+                "empty": not names,
+            }
+        )
+    return rows
+
+
+def _engaged_snapshot_card(
+    school: Any,
+    *,
+    course: str,
+    class_id: int,
+    period: dict[str, Any],
+    winner_rows: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Ids-only Most Engaged card for snapshot storage (names resolved live)."""
+    refs: list[dict[str, Any]] = []
+    for win in winner_rows:
+        cid = int(win.get("class_id") or class_id)
+        sid = int(win.get("student_id") or 0)
+        if sid <= 0:
+            continue
+        row = _roster_row(school, cid, sid)
+        if row is None:
+            continue
+        fp = str(win.get("fp") or "") or _student_fp(
+            school, cid, sid, _roster_token(row)
+        )
+        refs.append({"class_id": cid, "student_id": sid, "fp": fp})
+    if not refs:
+        return None
+    start = award_periods.school_date(period.get("starts_at"))
+    end = award_periods.school_date(period.get("window_end") or period.get("closed_at"))
+    label = award_periods.period_label(start, end, WONDER_COPY)
+    return {
+        "key": "engaged",
+        "title": WONDER_COPY["engaged_title"],
+        "kicker": "",
+        "course": str(course or "").strip(),
+        "class_id": int(class_id),
+        "students": refs,
+        "period_id": int(period.get("id") or 0),
+        "period_start": start.isoformat() if start else str(period.get("starts_at") or ""),
+        "through": end.isoformat() if end else "",
+        "window_label": label,
+        "period_label": label,
+    }
+
+
+def _card_from_announced_period(
+    school: Any, course: str, period: dict[str, Any], winners: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Snapshot-shaped Most Engaged card from stored winner rows."""
+    if not winners:
+        return None
+    class_id = int(winners[0].get("class_id") or period.get("class_id") or 0)
+    return _engaged_snapshot_card(
+        school,
+        course=course,
+        class_id=class_id,
+        period=period,
+        winner_rows=winners,
+    )
+
+
+def _write_announced_snapshot_cards(school: Any, previews: Any) -> None:
+    """Replace announced courses' public snapshot cards after a successful click.
+
+    Args:
+        school: ``SchoolDB`` instance.
+        previews: Iterable of ``ClassPreview`` rows from ``celebration_mck579``.
+    """
+    semester_id = _active_semester_id(school)
+    if semester_id is None:
+        return
+    epoch = _freeze_epoch(school)
+    cards_by_course: dict[str, dict[str, Any]] = {}
+    for preview in previews:
+        if getattr(preview, "empty", False) or not getattr(preview, "period_id", 0):
+            continue
+        period, winners = _winners_for_course(school, preview.course)
+        if period is None or not winners:
+            continue
+        card = _card_from_announced_period(school, preview.course, period, winners)
+        if card is not None:
+            cards_by_course[preview.course] = card
+    if not cards_by_course:
+        return
+    raw, saved = _usable_snapshot(school)
+    if saved is None:
+        saved = {
+            "version": SNAPSHOT_VERSION,
+            "semester_id": semester_id,
+            "epoch": epoch,
+            "kid": _key_id(school),
+            "taken_at": award_periods.school_now().date().isoformat(),
+            "cards": [],
+        }
+    kept = [c for c in saved.get("cards") or [] if c.get("course") not in cards_by_course]
+    merged = sorted(
+        kept + list(cards_by_course.values()),
+        key=_course_order,
+    )
+    text = json.dumps({**saved, "cards": merged})
+    if raw is None:
+        school.add_school_setting_if_missing(SETTING_PUBLIC_SNAPSHOT, text)
+    else:
+        school.compare_and_set_school_setting(SETTING_PUBLIC_SNAPSHOT, raw, text)
 
 
 def _parse_snapshot(raw: str | None) -> dict[str, Any] | None:
@@ -1081,6 +1456,10 @@ class AwardTallyBusy(RuntimeError):
     """Start fresh refused: a class in scope is running right now."""
 
 
+class AwardTallyStale(RuntimeError):
+    """Open award period changed while announce was in flight."""
+
+
 class AwardTallyShared(RuntimeError):
     """Start fresh refused: the course card also covers another teacher's class."""
 
@@ -1166,10 +1545,23 @@ def _engaged_display(school: Any) -> list[dict[str, Any]]:
     (ids + fingerprints, resolved now) or "live" (board form);
     ``through`` is the stored date the card's tally ends, or None.
 
-    Frozen: the stored snapshot (or the unstored ranking while nothing can
-    be stored). Unfrozen: the live ranking. Either way, a course with no
-    card of its own shows its held card (Start fresh, HIGH-1).
+    MCK-579: announced winners stay on the board until the next announce;
+    mid-month live leaders never replace them. Before the first announce in
+    a semester, the first-period snapshot or live ranking still applies.
     """
+    announced_by_course: dict[str, dict[str, Any]] = {}
+    for course in ENGAGED_COURSES:
+        period, winners = _winners_for_course(school, course)
+        if period is None:
+            continue
+        card = _card_from_announced_period(school, course, period, winners)
+        if card is not None:
+            through = card.get("through") or period.get("window_end")
+            announced_by_course[course] = {
+                "card": card,
+                "form": "snapshot",
+                "through": through,
+            }
     out: list[dict[str, Any]] = []
     if celebrations_frozen():
         snapshot = frozen_celebration_snapshot(school)
@@ -1190,6 +1582,13 @@ def _engaged_display(school: Any) -> list[dict[str, Any]]:
         shown = {str(e["card"].get("course") or "") for e in out}
     for card in _held_cards(school, shown):
         out.append({"card": card, "form": "snapshot", "through": card.get("through")})
+    if announced_by_course:
+        out = [
+            entry
+            for entry in out
+            if str(entry.get("card", {}).get("course") or "") not in announced_by_course
+        ]
+        out.extend(announced_by_course.values())
     return sorted(out, key=lambda e: _course_order(e["card"]))
 
 
@@ -1283,8 +1682,18 @@ def staff_award_periods(school: Any, teacher_user_id: int) -> list[dict[str, Any
         start = award_periods.school_date(period.get("starts_at")) or first_day
         end = None if period else first_end
         label = award_periods.period_label(start, end, WONDER_COPY)
-        # The period a Start fresh now would close (named in the confirm).
-        closing_end = today if end is None else min(end, today)
+        # MCK-579: confirm names the window that would close on announce.
+        last_closed = award_periods.last_closed_period(school, semester_id or 0, class_id)
+        if period:
+            close_start = award_periods.school_date(period.get("starts_at")) or first_day
+        elif last_closed and last_closed.get("window_end"):
+            last_day = award_periods.school_date(last_closed["window_end"])
+            close_start = (last_day + timedelta(days=1)) if last_day else date(2026, 10, 2)
+        elif closed:
+            close_start = date(2026, 10, 2)
+        else:
+            close_start = first_day
+        closing_end = today
         card = board.get(course)
         board_label = card.get("period_label") if card else None
         card_start = award_periods.school_date(card.get("period_start")) if card else None
@@ -1449,86 +1858,29 @@ def start_fresh_award_tally(
     teacher_user_id: int,
     class_id: int | None = None,
 ) -> dict[str, Any]:
-    """Restart the Celebrations award tally from now (MCK-133).
+    """Announce Most Engaged winners and start a new award period (MCK-579).
 
-    Opens a new award period starting now for one class, or for every class
-    this teacher has in the active semester. Saved attendance and points
-    are not touched; only sessions from now on (scheduled or begun) count
-    toward the board. The Shoutout is not affected.
-
-    The reset courses' cards as the board showed them just before the click
-    stay on show (retired, with their old timeframe) until the new period
-    has a winner: in the stored snapshot when it has them, else as held
-    cards (HIGH-1). A class whose current period opened within
-    ``REPEAT_WINDOW_SECONDS`` keeps it (LOW-5).
-
-    Args:
-        school: ``SchoolDB`` instance.
-        teacher_user_id: Acting staff user.
-        class_id: One class, or None for all of this teacher's classes.
-
-    Returns:
-        ``{periods: [...], skipped: [{class_id, course}], classes: ...}``.
-        With ``class_id`` None, classes whose course is shared with another
-        teacher are skipped (listed in ``skipped``) rather than refusing all.
+    Delegates to ``celebration_mck579.announce_award_winners`` (replaces the
+    MCK-133 Start fresh tally-only flow). The POST route keeps the same path
+    for backward-compatible staff JS.
 
     Raises:
-        ValueError: No active semester or no classes in scope.
-        PermissionError: ``class_id`` is not one of this teacher's classes.
-        AwardTallyBusy: A class in scope has a live or unsaved session.
-        AwardTallyShared: The one class's course card (or every course in
-            scope) also covers another teacher's class (MED-4); nothing is
-            written.
+        ValueError, PermissionError, AwardTallyBusy, AwardTallyShared — same
+        as ``announce_award_winners``.
     """
-    semester_id = _active_semester_id(school)
-    if semester_id is None:
-        raise ValueError("There is no active semester.")
-    mine = {int(cls["id"]): cls for cls in _classes_on_dashboard(school, int(teacher_user_id))}
-    if class_id is not None:
-        if int(class_id) not in mine:
-            raise PermissionError("That class is not yours.")
-        targets = [int(class_id)]
-    else:
-        targets = sorted(mine)
-    if not targets:
-        raise ValueError("You have no classes this semester.")
-    course_of = {int(row["class_id"]): str(row["course"]) for row in _active_class_rows(school)}
-    shared = _shared_courses(school, int(teacher_user_id), targets)
-    skipped: list[dict[str, Any]] = []
-    if shared:
-        shared_upper = {c.upper() for c in shared}
-        keep = [c for c in targets if str(course_of.get(c) or "").upper() not in shared_upper]
-        if class_id is not None or not keep:
-            raise AwardTallyShared(
-                shared_refusal(list(shared))
-            )
-        skipped = [
-            {"class_id": c, "course": course_of.get(c) or ""} for c in targets if c not in keep
-        ]
-        targets = keep
-    busy = [cid for cid in targets if _class_running(school, cid)]
-    if busy:
-        raise AwardTallyBusy("A class is running. Save or end it, then try again.")
-    repeat = award_periods.recent_periods(school, semester_id, targets)
-    new_courses = {course_of[c] for c in targets if c not in repeat and course_of.get(c)}
-    # The reset courses' cards as the board shows them now, before the
-    # new periods change the ranking.
-    pre = _engaged_snapshot_cards(school, sorted(new_courses)) if new_courses else []
-    opened = award_periods.open_periods(
-        school,
-        semester_id=semester_id,
-        class_ids=targets,
-        user_id=int(teacher_user_id),
-        starts_at=award_periods.school_now(),
+    try:
+        from celebration_mck579 import announce_award_winners
+    except ImportError:
+        from lms.celebration_mck579 import announce_award_winners
+
+    out = announce_award_winners(
+        school, teacher_user_id=int(teacher_user_id), class_id=class_id
     )
-    reset = {course_of[r["class_id"]] for r in opened if not r.get("reused") and course_of.get(r["class_id"])}
-    covered = _retire_snapshot_courses(school, reset)
-    _hold_cards(school, pre, reset - covered)
-    clear_public_celebration_memo()
     return {
-        "periods": opened,
-        "skipped": skipped,
-        "classes": staff_award_periods(school, int(teacher_user_id)),
+        "periods": out.get("periods") or [],
+        "skipped": out.get("skipped") or [],
+        "previews": out.get("previews") or [],
+        "classes": out.get("classes") or staff_award_periods(school, int(teacher_user_id)),
     }
 
 
@@ -1909,6 +2261,28 @@ def forget_featured_students(school: Any, class_id: int, student_ids: Any) -> bo
     return hit
 
 
+
+
+def _engaged_grant_exists(
+    school: Any, class_id: int, student_id: int, source_ref: str
+) -> bool:
+    """True when this student already has an engaged grant under ``source_ref``."""
+    try:
+        with school._lock:
+            row = school.conn.execute(
+                """
+                SELECT 1 FROM avatar_reward_grants
+                WHERE class_id = ? AND student_id = ? AND source = 'engaged'
+                  AND source_ref = ?
+                LIMIT 1
+                """,
+                (int(class_id), int(student_id), str(source_ref)),
+            ).fetchone()
+        return row is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def reward_appearances(school: Any) -> list[dict[str, Any]]:
     """Featured appearances that earn a Celebrations avatar reward (MCK-116 S1).
 
@@ -1977,10 +2351,24 @@ def reward_appearances(school: Any) -> list[dict[str, Any]]:
                 continue
             # MCK-133: a new award period is a new appearance.
             period = int(row.get("period") or 0)
+            bare_ref = f"engaged:{semester_id}:{epoch}:{course}"
+            if (
+                period
+                and _engaged_grant_exists(
+                    school, ids["class_id"], ids["student_id"], bare_ref
+                )
+                and not _engaged_grant_exists(
+                    school,
+                    ids["class_id"],
+                    ids["student_id"],
+                    f"{bare_ref}:p{period}",
+                )
+            ):
+                period = 0
             suffix = f":p{period}" if period else ""
             out.append(
                 {**ids, "source": "engaged",
-                 "source_ref": f"engaged:{semester_id}:{epoch}:{course}{suffix}",
+                 "source_ref": f"{bare_ref}{suffix}",
                  "award_title": WONDER_COPY["engaged_title"]}
             )
     return out

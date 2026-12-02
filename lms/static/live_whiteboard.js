@@ -1716,6 +1716,25 @@ export function bindWhiteboard(canvas, opts = {}) {
     applyTransform(ctx);
   };
 
+  const replayCommitted = () => {
+    clearLayer(ctx, canvas);
+    paintBoardImageLayer();
+    for (const stroke of strokes) {
+      strokeSegment(ctx, stroke.points, stroke.color, 0);
+    }
+    drawTexts();
+    afterReplay();
+  };
+
+  /**
+   * Refresh the committed canvas when a poll lands. Skip mid-stroke so the live layer stays visible.
+   */
+  const scheduleCommittedReplay = () => {
+    if (drawing || lining || current.length) return;
+    replayCommitted();
+    paintLive();
+  };
+
   /**
    * Load the question art that sits under ink and the student photo.
    *
@@ -1727,7 +1746,7 @@ export function bindWhiteboard(canvas, opts = {}) {
       if (!questionBackgroundUrl && !questionBackgroundBitmap) return;
       questionBackgroundUrl = "";
       questionBackgroundBitmap = null;
-      replayCommitted();
+      scheduleCommittedReplay();
       return;
     }
     if (url === questionBackgroundUrl) return;
@@ -1736,7 +1755,7 @@ export function bindWhiteboard(canvas, opts = {}) {
     void loadBoardBackgroundImage(url).then((img) => {
       if (!img || questionBackgroundUrl !== url) return;
       questionBackgroundBitmap = img;
-      replayCommitted();
+      scheduleCommittedReplay();
     });
   };
 
@@ -1745,7 +1764,7 @@ export function bindWhiteboard(canvas, opts = {}) {
     if (!url) {
       boardImage = null;
       boardImageBitmap = null;
-      replayCommitted();
+      scheduleCommittedReplay();
       return;
     }
     const sameUrl = boardImage && boardImage.url === url;
@@ -1758,22 +1777,12 @@ export function bindWhiteboard(canvas, opts = {}) {
       mine: Boolean(mine) || Boolean(raw?.mine),
     };
     if (!sameUrl) boardImageBitmap = null;
-    replayCommitted();
+    if (boardImageBitmap) scheduleCommittedReplay();
     void loadBoardBackgroundImage(url).then((img) => {
       if (!img || !boardImage || boardImage.url !== url) return;
       boardImageBitmap = img;
-      replayCommitted();
+      scheduleCommittedReplay();
     });
-  };
-
-  const replayCommitted = () => {
-    clearLayer(ctx, canvas);
-    paintBoardImageLayer();
-    for (const stroke of strokes) {
-      strokeSegment(ctx, stroke.points, stroke.color, 0);
-    }
-    drawTexts();
-    afterReplay();
   };
 
   /**
@@ -2934,7 +2943,7 @@ commitEditor();
       }
     }
     if (cursors.length) paintCursors(cursors);
-    if (structural) replayCommitted();
+    if (structural) scheduleCommittedReplay();
     syncButtons();
   };
 
@@ -3045,6 +3054,12 @@ commitEditor();
       }
       applyTexts({ texts: incoming.texts });
       applyEquations({ equations: incoming.equations });
+      if (incoming.board_image && typeof incoming.board_image === "object") {
+        setBoardImage(incoming.board_image, String(incoming.board_image.owner || "") === ownerNow());
+      } else if ("board_image" in incoming) {
+        boardImage = null;
+        boardImageBitmap = null;
+      }
       undoStack = [];
       redoStack = [];
       for (const stroke of strokes) {
@@ -3084,25 +3099,24 @@ commitEditor();
      */
     importRemote: (view, options = {}) => {
       if (options.collab != null) collab = Boolean(options.collab);
-      let structural = false;
-      if (view && typeof view === "object" && "board_image" in view) {
-        const raw = view.board_image;
-        if (raw && typeof raw === "object") setBoardImage(raw, String(raw.owner || "") === ownerNow());
-        else {
-          boardImage = null;
-          boardImageBitmap = null;
-          replayCommitted();
-        }
-        structural = true;
-      }
       const textChanged = applyTexts(view);
       const eqChanged = applyEquations(view);
-      paintCursors(view?.cursors);
-      structural = structural || textChanged || eqChanged;
+      let structural = textChanged || eqChanged;
       if (collab && Array.isArray(view?.strokes)) {
         structural = mergeRemoteStrokes(view.strokes) || structural;
       }
-      if (structural) replayCommitted();
+      if (view && typeof view === "object" && "board_image" in view) {
+        const raw = view.board_image;
+        if (raw && typeof raw === "object") {
+          setBoardImage(raw, String(raw.owner || "") === ownerNow());
+        } else {
+          boardImage = null;
+          boardImageBitmap = null;
+          structural = true;
+        }
+      }
+      paintCursors(view?.cursors);
+      if (structural) scheduleCommittedReplay();
       syncButtons();
     },
     /**

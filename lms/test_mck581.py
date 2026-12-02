@@ -48,6 +48,19 @@ class BoardPaintSourceTests(unittest.TestCase):
         proc = subprocess.run(["node", str(script)], cwd=LMS_DIR / "static", check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
 
+    def test_live_ink_layer_and_deferred_replay(self) -> None:
+        """Live ink stacks above the board and polls skip mid-stroke repaints."""
+        script = LMS_DIR / "static" / "board_live_ink_layer.test.mjs"
+        proc = subprocess.run(["node", str(script)], cwd=LMS_DIR / "static", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
+        bg = (LMS_DIR / "static" / "board_background.js").read_text(encoding="utf-8")
+        self.assertIn("safeBoardImageUrl(imageUrl) || safeStudentBoardImageUrl(imageUrl)", bg)
+        ui = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
+        self.assertIn("sync(tile)", ui)
+        review = (LMS_DIR / "static" / "lesson_review_panel.js").read_text(encoding="utf-8")
+        self.assertIn("slot.contains", review)
+        self.assertIn("feedbackField", review)
+
 
 class EquationCssTests(unittest.TestCase):
     """Equation layer rules live in ``whiteboard_formative.css`` for staff and student."""

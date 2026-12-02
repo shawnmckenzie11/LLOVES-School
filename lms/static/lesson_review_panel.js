@@ -450,14 +450,52 @@ export function openReviewPanel(options) {
     const slot = document.createElement("div");
     slot.className = "ls-feedback";
     right.appendChild(slot);
+    /** @type {HTMLTextAreaElement | null} */
+    let feedbackField = null;
+    /**
+     * @returns {HTMLTextAreaElement | null}
+     */
+    function feedbackTextarea() {
+      if (feedbackField) return feedbackField;
+      if (typeof slot.querySelector === "function") {
+        const node = slot.querySelector("textarea");
+        return node instanceof HTMLTextAreaElement ? node : null;
+      }
+      if (typeof slot.all === "function") {
+        const node = slot.all((el) => el.tagName === "TEXTAREA")[0];
+        return node instanceof HTMLTextAreaElement ? node : null;
+      }
+      return null;
+    }
     function paintFeedback(board) {
+      const serverText = String(board?.feedback || "");
+      const active = document.activeElement;
+      const existing = feedbackTextarea();
+      const focusInSlot =
+        active &&
+        existing &&
+        (active === existing ||
+          (typeof slot.contains === "function" &&
+            slot.contains(active) &&
+            active.tagName === "TEXTAREA"));
+      if (focusInSlot) {
+        return;
+      }
+      if (
+        existing instanceof HTMLTextAreaElement &&
+        existing.value !== serverText &&
+        existing.value.trim()
+      ) {
+        return;
+      }
       slot.replaceChildren();
       const label = document.createElement("label");
       label.textContent = "Feedback";
       const field = document.createElement("textarea");
       field.rows = 4;
       field.maxLength = 1000;
-      field.value = String(board?.feedback || "");
+      field.value = serverText;
+      feedbackField = field;
       label.appendChild(field);
       const send = document.createElement("button");
       send.type = "button";
