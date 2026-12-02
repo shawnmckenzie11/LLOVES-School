@@ -4255,6 +4255,33 @@ class LovesDB:
                     raise
                 note_presence_blip("presence delete failed")
 
+    _PRESENCE_OVERLAY_KEYS = (
+        "last_heartbeat_at",
+        "left_at",
+        "visit_token",
+        "codename",
+        "unmatched",
+        "participant_uuid",
+    )
+
+    def _merge_presence_overlay(
+        self, row: dict[str, Any], fresh: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Copy heartbeat fields from a presence row onto sqlite attendee data.
+
+        Args:
+            row: Sqlite attendee mapping.
+            fresh: Postgres overlay, or ``None`` when presence has no row.
+
+        Returns:
+            ``row`` with overlay fields replaced when ``fresh`` is set.
+        """
+        if fresh is None:
+            return row
+        for key in self._PRESENCE_OVERLAY_KEYS:
+            row[key] = fresh.get(key)
+        return row
+
     def _apply_presence(self, row: dict[str, Any]) -> dict[str, Any]:
         """Overlay Postgres heartbeat fields onto a sqlite attendee row.
 
@@ -4276,18 +4303,43 @@ class LovesDB:
                 raise
             note_presence_blip(f"overlay skipped attendee={row.get('id')}")
             return row
-        if fresh is None:
-            return row
-        for key in (
-            "last_heartbeat_at",
-            "left_at",
-            "visit_token",
-            "codename",
-            "unmatched",
-            "participant_uuid",
-        ):
-            row[key] = fresh.get(key)
-        return row
+        return self._merge_presence_overlay(row, fresh)
+
+    def _apply_presence_many(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Overlay Postgres fields onto many sqlite attendee rows at once.
+
+        Args:
+            rows: Sqlite attendee mappings in roster order.
+
+        Returns:
+            The same list, each row overlaid when Postgres has it.
+        """
+        if self.presence is None or not rows:
+            return rows
+        ids = [
+            int(row["id"])
+            for row in rows
+            if row and row.get("id") not in (None, "")
+        ]
+        if not ids:
+            return rows
+        try:
+            fresh_map = self.presence.get_by_ids(ids)
+        except Exception as exc:
+            from live_presence import LivePresenceUnavailable, note_presence_blip
+
+            if not isinstance(exc, LivePresenceUnavailable):
+                raise
+            note_presence_blip("overlay skipped roster batch")
+            return rows
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not row or row.get("id") in (None, ""):
+                out.append(row)
+                continue
+            aid = int(row["id"])
+            out.append(self._merge_presence_overlay(row, fresh_map.get(aid)))
+        return out
 
     def _ensure_tenant_and_audit_schema(self) -> None:
         """Add tenant + audit tables/columns on DBs created before this schema.
@@ -22168,7 +22220,7 @@ class SchoolDB(LovesDB):
         sql += " ORDER BY joined_at ASC, id ASC"
         with self._lock:
             rows = self.conn.execute(sql, (int(session_id),)).fetchall()
-        people = [self._apply_presence(dict(row)) for row in rows]
+        people = self._apply_presence_many([dict(row) for row in rows])
         if present_only and self.presence is not None:
             people = [row for row in people if not row.get("left_at")]
         return people
