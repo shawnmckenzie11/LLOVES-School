@@ -1601,7 +1601,10 @@ def register_live(app, school, shared):
                     raise
                 note_presence_blip("student live heartbeat skipped")
                 if as_json:
-                    from live_presence import presence_retry_after_seconds
+                    from live_presence import (
+                        LivePresenceDialInFlight,
+                        presence_unavailable_retry_after_seconds,
+                    )
 
                     response = jsonify(
                         {
@@ -1611,7 +1614,7 @@ def register_live(app, school, shared):
                             "retry": True,
                         }
                     )
-                    response.headers["Retry-After"] = str(presence_retry_after_seconds())
+                    response.headers["Retry-After"] = str(presence_unavailable_retry_after_seconds(exc))
                     return response
                 # HTML reload keeps the session page. Ending the class here
                 # would log the student out because Postgres blinked.
@@ -6032,10 +6035,13 @@ def register_live(app, school, shared):
             body["stale_run"] = True
         if status == 503:
             body["retry"] = True
-            from live_presence import presence_retry_after_seconds
+            from live_presence import (
+                        LivePresenceDialInFlight,
+                        presence_unavailable_retry_after_seconds,
+                    )
 
             response = jsonify(body)
-            response.headers["Retry-After"] = str(presence_retry_after_seconds())
+            response.headers["Retry-After"] = str(presence_unavailable_retry_after_seconds(exc))
             return response, status
         return jsonify(body), status
 

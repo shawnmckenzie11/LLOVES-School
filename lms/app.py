@@ -594,9 +594,10 @@ def _json_error(exc: BaseException):
         return jsonify({"ok": False, "error": str(exc)}), 400
     from live_presence import (
         LivePresenceCircuitOpen,
+        LivePresenceDialInFlight,
         LivePresenceUnavailable,
         note_presence_blip,
-        presence_retry_after_seconds,
+        presence_unavailable_retry_after_seconds,
     )
 
     if isinstance(exc, (LivePresenceUnavailable, LivePresenceCircuitOpen)):
@@ -608,7 +609,9 @@ def _json_error(exc: BaseException):
                 "retry": True,
             }
         )
-        response.headers["Retry-After"] = str(presence_retry_after_seconds())
+        response.headers["Retry-After"] = str(
+            presence_unavailable_retry_after_seconds(exc)
+        )
         return response, 503
     # KeyError, FileNotFoundError, and ValueError are the API contract.
     # Anything else is a fault the handler was hiding behind a JSON 500.
@@ -634,13 +637,13 @@ def live_presence_board_retry(exc: BaseException):
         LivePresenceUnavailable,
         note_presence_blip,
         presence_retry_after_seconds,
+        presence_unavailable_retry_after_seconds,
     )
 
     if not isinstance(exc, (LivePresenceUnavailable, LivePresenceCircuitOpen)):
         return None
     if isinstance(exc, LivePresenceDialInFlight):
-        # Logged at raise site in ``LivePresenceStore._conn``.
-        retry_after = str(presence_retry_after_seconds())
+        retry_after = str(presence_unavailable_retry_after_seconds(exc))
     elif isinstance(exc, LivePresenceCircuitOpen):
         note_presence_blip("board presence circuit open")
         retry_after = str(presence_retry_after_seconds())

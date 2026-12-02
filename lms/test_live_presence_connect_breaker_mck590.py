@@ -57,6 +57,7 @@ def _store(pool_size: int = 2) -> LivePresenceStore:
     store._consecutive_connect_fails = 0
     store._recent_connect_fail_at = []
     store._dial_lock = __import__('threading').Lock()
+    store._last_connect_fail_at = 0.0
     return store
 
 
@@ -80,6 +81,54 @@ class PresenceConnectBreakerTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._env.stop()
+
+
+    def test_connect_failure_cooldown_blocks_redial(self) -> None:
+        """No new dials within connect_timeout after the last failure."""
+        with self.store._idle_lock:
+            self.store._idle.clear()
+        self.store._last_connect_fail_at = time.monotonic()
+        with mock.patch("psycopg.connect") as connect:
+            with self.assertRaises(LivePresenceDialInFlight):
+                with self.store._conn():
+                    pass
+            connect.assert_not_called()
+
+    def test_half_open_probe_may_dial_within_connect_cooldown(self) -> None:
+        """The half-open probe is not blocked by the post-failure cooldown."""
+        now = time.monotonic()
+        with self.store._breaker_lock:
+            self.store._breaker_open = True
+            self.store._breaker_open_until = now - 1.0
+            self.store._last_connect_fail_at = now
+        with mock.patch(
+            "psycopg.connect", return_value=_Conn("live")
+        ) as connect:
+            with self.store._conn():
+                pass
+        connect.assert_called()
+
+    def test_dial_in_flight_retry_after_is_short(self) -> None:
+        """Dial-in-flight responses use a 1–2 s Retry-After, not breaker cooldown."""
+        from live_presence import (
+            presence_dial_in_flight_retry_after_seconds,
+            presence_unavailable_retry_after_seconds,
+        )
+
+        for _ in range(20):
+            value = presence_dial_in_flight_retry_after_seconds()
+            self.assertIn(value, (1, 2))
+        short = presence_unavailable_retry_after_seconds(
+            LivePresenceDialInFlight("dial in flight")
+        )
+        self.assertIn(short, (1, 2))
+        with mock.patch(
+            "live_presence.presence_retry_after_seconds", return_value=20
+        ):
+            from live_presence import presence_unavailable_retry_after_seconds as retry
+
+            long = retry(LivePresenceCircuitOpen("circuit open"))
+        self.assertEqual(long, 20)
 
     def test_connect_timeout_minimum_two(self) -> None:
         """``LIVE_PG_CONNECT_TIMEOUT`` defaults to 2; values below 2 floor at 2."""
@@ -233,10 +282,12 @@ class PresenceConnectBreakerTests(unittest.TestCase):
             "psycopg.connect",
             side_effect=psycopg.OperationalError("down"),
         ):
-            for _ in range(2):
+            for attempt in range(2):
                 with self.assertRaises(LivePresenceUnavailable):
                     with self.store._conn():
                         pass
+                if attempt == 0:
+                    time.sleep(presence_connect_timeout_seconds() + 0.05)
         self.assertTrue(connect_breaker_is_open(self.store))
         with self.assertRaises(LivePresenceCircuitOpen):
             with self.store._conn():
@@ -248,12 +299,14 @@ class PresenceConnectBreakerTests(unittest.TestCase):
             "psycopg.connect",
             side_effect=psycopg.OperationalError("down"),
         ):
-            for _ in range(3):
+            for attempt in range(3):
                 with self.assertRaises(
                     (LivePresenceUnavailable, LivePresenceCircuitOpen)
                 ):
                     with self.store._conn():
                         pass
+                if attempt < 2:
+                    time.sleep(presence_connect_timeout_seconds() + 0.05)
         self.assertTrue(connect_breaker_is_open(self.store))
 
     def test_query_error_does_not_trip(self) -> None:
