@@ -630,6 +630,7 @@ def live_presence_board_retry(exc: BaseException):
     """
     from live_presence import (
         LivePresenceCircuitOpen,
+        LivePresenceDialInFlight,
         LivePresenceUnavailable,
         note_presence_blip,
         presence_retry_after_seconds,
@@ -637,7 +638,10 @@ def live_presence_board_retry(exc: BaseException):
 
     if not isinstance(exc, (LivePresenceUnavailable, LivePresenceCircuitOpen)):
         return None
-    if isinstance(exc, LivePresenceCircuitOpen):
+    if isinstance(exc, LivePresenceDialInFlight):
+        # Logged at raise site in ``LivePresenceStore._conn``.
+        retry_after = str(presence_retry_after_seconds())
+    elif isinstance(exc, LivePresenceCircuitOpen):
         note_presence_blip("board presence circuit open")
         retry_after = str(presence_retry_after_seconds())
     elif "pool busy" in str(exc):

@@ -21,6 +21,7 @@ import psycopg  # noqa: E402
 
 from live_presence import (  # noqa: E402
     LivePresenceCircuitOpen,
+    LivePresenceDialInFlight,
     LivePresenceStore,
     LivePresenceUnavailable,
     connect_breaker_is_open,
@@ -154,7 +155,7 @@ class PresenceConnectBreakerTests(unittest.TestCase):
             try:
                 with self.store._conn():
                     pass
-            except (LivePresenceCircuitOpen, LivePresenceUnavailable):
+            except (LivePresenceDialInFlight, LivePresenceCircuitOpen, LivePresenceUnavailable):
                 fast.append(time.monotonic() - start)
 
         with mock.patch("psycopg.connect", slow_connect):
@@ -169,6 +170,62 @@ class PresenceConnectBreakerTests(unittest.TestCase):
                 thread.join(timeout=10)
         self.assertGreaterEqual(len(fast), 5)
         self.assertLess(max(fast), 0.5, f"slow peers waited: {fast}")
+
+
+    def test_dial_in_flight_does_not_flip_health_label_or_circuit_log(self) -> None:
+        """Single-flight losers must not look like a Postgres outage."""
+        with self.store._idle_lock:
+            self.store._idle.clear()
+        self.store._pool_size = 8
+        self.store._sem = threading.BoundedSemaphore(8)
+        with self.store._breaker_lock:
+            self.store._consecutive_connect_fails = 1
+            self.store._recent_connect_fail_at.append(time.monotonic())
+        self.store._ping_ok = True
+        self.store._ping_at = time.monotonic()
+        self.assertEqual(self.store.cached_label(), "postgres")
+        dialing = threading.Event()
+        release = threading.Event()
+        held: dict[str, Any] = {"loser": None}
+
+        def slow_connect(*_a: Any, **_k: Any) -> _Conn:
+            dialing.set()
+            release.wait(timeout=5)
+            return _Conn("live")
+
+        def winner() -> None:
+            with self.store._conn() as conn:
+                conn.execute("SELECT 1")
+
+        def loser() -> None:
+            try:
+                with self.store._conn():
+                    pass
+            except LivePresenceDialInFlight as exc:
+                held["loser"] = exc
+
+        with mock.patch("psycopg.connect", slow_connect):
+            t_winner = threading.Thread(target=winner)
+            t_winner.start()
+            self.assertTrue(dialing.wait(timeout=2))
+            t_loser = threading.Thread(target=loser)
+            t_loser.start()
+            t_loser.join(timeout=2)
+            release.set()
+            t_winner.join(timeout=5)
+        self.assertIsInstance(held["loser"], LivePresenceDialInFlight)
+        self.assertEqual(self.store.cached_label(), "postgres")
+        with mock.patch("live_presence.note_presence_blip") as blip:
+            with mock.patch("app.jsonify") as jsonify:
+                response = mock.Mock()
+                response.headers = {}
+                jsonify.return_value = response
+                from app import live_presence_board_retry
+
+                live_presence_board_retry(
+                    LivePresenceDialInFlight("dial in flight")
+                )
+            blip.assert_not_called()
 
     def test_trips_after_two_failures_within_ten_seconds(self) -> None:
         """Two dial failures inside the window open the circuit."""
@@ -233,7 +290,7 @@ class PresenceConnectBreakerTests(unittest.TestCase):
             try:
                 with self.store._conn():
                     results.append(True)
-            except LivePresenceCircuitOpen:
+            except (LivePresenceCircuitOpen, LivePresenceDialInFlight):
                 results.append(False)
 
         with mock.patch("psycopg.connect", fake_connect):

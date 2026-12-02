@@ -158,7 +158,18 @@ class LivePresenceUnavailable(Exception):
 
 
 class LivePresenceCircuitOpen(LivePresenceUnavailable):
-    """The per-store connect breaker is open; dial was skipped."""
+    """The per-store connect breaker is open; ``psycopg.connect`` was skipped.
+
+    Another thread may still be dialing; see :class:`LivePresenceDialInFlight`.
+    """
+
+
+class LivePresenceDialInFlight(LivePresenceUnavailable):
+    """Outage-onset single-flight: another thread already holds the dial slot.
+
+    Postgres may still be healthy. Callers use the same retry JSON as other
+    blips, but this must not mark ``cached_label`` down or log the breaker as open.
+    """
 
 
 def _env_float(name: str, default: float) -> float:
@@ -1478,7 +1489,8 @@ class LivePresenceStore:
                 ):
                     own_dial = self._dial_lock.acquire(blocking=False)
                     if not own_dial:
-                        raise LivePresenceCircuitOpen("dial in flight")
+                        note_presence_blip("dial in flight")
+                        raise LivePresenceDialInFlight("dial in flight")
                 try:
                     raw = self._connect(bypass_breaker=bypass_breaker)
                 finally:
@@ -1498,7 +1510,11 @@ class LivePresenceStore:
         except LivePresenceUnavailable as exc:
             # Pool wait is a full semaphore, not a dead server. Constraint
             # failures are converted below and are not marked down either.
-            if "pool busy" not in str(exc):
+            # Dial-in-flight is a peer backing off while another thread dials.
+            if (
+                "pool busy" not in str(exc)
+                and not isinstance(exc, LivePresenceDialInFlight)
+            ):
                 self._note_checkout(ok=False)
             raise
         except Exception as exc:
