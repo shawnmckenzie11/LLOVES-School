@@ -1122,6 +1122,22 @@ body.staff-shell .live-reconnect {
 body.staff-shell .live-reconnect[hidden] {
   display: none !important;
 }
+body.staff-shell .live-data-delay {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 0 0.45rem;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #64748b;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+body.staff-shell .live-data-delay[hidden] {
+  display: none !important;
+}
 body.staff-shell .live-reconnect-retry {
   flex: 0 0 auto;
   padding: 0.2rem 0.65rem;

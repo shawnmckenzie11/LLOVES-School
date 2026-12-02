@@ -254,6 +254,19 @@ body.student-home .student-chrome-top {
   display: none !important;
 }
 
+.student-home .live-reconnect.is-stale-pill {
+  justify-content: center;
+  white-space: normal;
+  text-align: center;
+  max-width: calc(100% - 2rem);
+  line-height: 1.25;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #f8fafc;
+  color: #475569;
+  font-weight: 600;
+}
+
 .student-home .live-reconnect-retry {
   flex: 0 0 auto;
   padding: 0.15rem 0.55rem;
