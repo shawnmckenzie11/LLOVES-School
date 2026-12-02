@@ -35,7 +35,8 @@ class Mck596PollBackoffTests(unittest.TestCase):
         self.assertIn("retryAfterMsFromResponse", student)
         self.assertIn("noteStudentPollRtt", student)
         self.assertIn("STUDENT_STALENESS_PILL_MS", student)
-        self.assertIn("STUDENT_RECONNECT_PILL_COPY", student)
+        self.assertIn("markStudentLiveFrameFresh", student)
+        self.assertIn("studentStalePillCopy", student)
 
     def test_staff_honours_retry_after_and_delay_note(self) -> None:
         """Staff polls read headers and arm the muted delay note."""
@@ -49,6 +50,8 @@ class Mck596PollBackoffTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn('id="live-data-delay"', course)
+        self.assertNotIn('live-data-delay" class="live-data-delay" hidden role="status"', course)
+        self.assertIn("teacherDelayNoteCopy", staff)
 
     def test_shed_response_sets_retry_after(self) -> None:
         """Poll shed JSON carries Retry-After for clients."""

@@ -81,12 +81,16 @@ import {
   applyPollRtt,
   artifactMountAction,
   isLiveStateBusy,
+  markLiveDataStale,
   notePollBusyBackoff,
   reconnectCopy,
   reconnectMode,
   retryAfterMsFromResponse,
+  staleIndicatorHidePlan,
+  staleIndicatorShouldShow,
   scheduledPollDelayMs,
   shouldApplyLiveSnapshot,
+  teacherDelayNoteCopy,
 } from "/static/live_poll_feel.js";
 import {
   classifyStaffReconnectCause,
@@ -244,6 +248,10 @@ let pollBackoffMs = 0;
 let staffPollFastStreak = 0;
 /** Epoch ms when counts may be stale while the calm frame remains. */
 let staffStaleSince = 0;
+let staffDelayNoteShownAt = 0;
+let staffStaleHideTimer = 0;
+let staffDelayNoteRefreshTimer = 0;
+let staffLastFreshFrameAt = 0;
 let staffDelayNoteTimer = 0;
 /** News-driven /state. Pending copy says Catching up…, not a reload. */
 let staffNewsFetch = false;
@@ -8756,7 +8764,6 @@ function clearStaffOutage(opts = {}) {
   if (opts.resetBackoff) {
     pollBackoffMs = 0;
     staffPollFastStreak = 0;
-    staffStaleSince = 0;
   }
   if (staffDelayNoteTimer) window.clearTimeout(staffDelayNoteTimer);
   staffDelayNoteTimer = 0;
@@ -8770,11 +8777,20 @@ function clearStaffOutage(opts = {}) {
  * Muted delay note for the teacher shell (not the projector overlay).
  * @param {boolean} visible
  */
-function paintStaffDataDelayNote(visible) {
+/**
+ * Paint the muted teacher delay note (not on the projector overlay).
+ * @param {boolean} visible
+ * @param {number} [now]
+ */
+function paintStaffDataDelayNote(visible, now = Date.now()) {
   const el = $("live-data-delay");
   if (!(el instanceof HTMLElement)) return;
   if (!visible) {
     el.hidden = true;
+    if (staffDelayNoteRefreshTimer) {
+      window.clearInterval(staffDelayNoteRefreshTimer);
+      staffDelayNoteRefreshTimer = 0;
+    }
     return;
   }
   const busy = $("live-reconnect");
@@ -8784,7 +8800,45 @@ function paintStaffDataDelayNote(visible) {
   }
   el.hidden = false;
   const copy = el.querySelector(".live-data-delay-copy");
-  if (copy) copy.textContent = TEACHER_DELAY_NOTE_COPY;
+  if (copy) copy.textContent = teacherDelayNoteCopy(staffStaleSince, now);
+  if (!staffDelayNoteRefreshTimer) {
+    staffDelayNoteRefreshTimer = window.setInterval(() => {
+      if (!staffStaleSince) return;
+      paintStaffDataDelayNote(true, Date.now());
+    }, 1000);
+  }
+}
+
+/**
+ * Mark staff counts as stale (busy / error / missed frame).
+ * @param {number} [now]
+ */
+function markStaffLiveDataStale(now = Date.now()) {
+  staffStaleSince = markLiveDataStale(staffStaleSince, now);
+  syncStaffDataDelayNote(now);
+}
+
+/**
+ * Fresh staff ``/state`` applied — hide delay note (respect ~2s min visible).
+ * @param {number} [now]
+ */
+function markStaffLiveFrameFresh(now = Date.now()) {
+  staffLastFreshFrameAt = now;
+  if (!staffStaleSince) return;
+  const plan = staleIndicatorHidePlan(staffDelayNoteShownAt, now);
+  const clearStale = () => {
+    if (staffStaleHideTimer) window.clearTimeout(staffStaleHideTimer);
+    staffStaleHideTimer = 0;
+    staffStaleSince = 0;
+    staffDelayNoteShownAt = 0;
+    if (staffDelayNoteRefreshTimer) {
+      window.clearInterval(staffDelayNoteRefreshTimer);
+      staffDelayNoteRefreshTimer = 0;
+    }
+    syncStaffDataDelayNote(now);
+  };
+  if (plan.hideNow) clearStale();
+  else staffStaleHideTimer = window.setTimeout(clearStale, plan.deferMs);
 }
 
 /**
@@ -8793,20 +8847,21 @@ function paintStaffDataDelayNote(visible) {
 function syncStaffDataDelayNote(now = Date.now()) {
   if (staffDelayNoteTimer) window.clearTimeout(staffDelayNoteTimer);
   staffDelayNoteTimer = 0;
-  if (!staffStaleSince || staffOutageStartedAt) {
-    paintStaffDataDelayNote(false);
+  if (!staffStaleSince) {
+    paintStaffDataDelayNote(false, now);
     return;
   }
-  const wait = Math.max(0, TEACHER_DELAY_NOTE_MS - (now - staffStaleSince));
-  if (wait <= 0) {
-    paintStaffDataDelayNote(true);
+  const show = staleIndicatorShouldShow(
+    staffStaleSince,
+    now,
+    TEACHER_DELAY_NOTE_MS,
+  );
+  if (!show) {
+    paintStaffDataDelayNote(false, now);
     return;
   }
-  staffDelayNoteTimer = window.setTimeout(() => {
-    staffDelayNoteTimer = 0;
-    if (!staffStaleSince || staffOutageStartedAt) return;
-    paintStaffDataDelayNote(true);
-  }, wait);
+  if (!staffDelayNoteShownAt) staffDelayNoteShownAt = now;
+  paintStaffDataDelayNote(true, now);
 }
 
 /**
@@ -8817,10 +8872,7 @@ function noteStaffPollRtt(rttMs) {
   const health = applyPollRtt(pollBackoffMs, staffPollFastStreak, rttMs);
   pollBackoffMs = health.backoffMs;
   staffPollFastStreak = health.fastStreak;
-  if (health.slowStep && !staffStaleSince) staffStaleSince = Date.now();
-  if (health.resetBackoff) staffStaleSince = 0;
   clearStaffOutage({ resetBackoff: health.resetBackoff });
-  syncStaffDataDelayNote();
   if (health.slowStep || pollBackoffMs > 0) scheduleLiveSessionPoll();
 }
 
@@ -8871,7 +8923,7 @@ function setLiveReconnectBanner(visible, message) {
  */
 function noteStaffPollBusy(retryAfterMs = 0) {
   pollBackoffMs = notePollBusyBackoff(pollBackoffMs, retryAfterMs);
-  if (!staffStaleSince) staffStaleSince = Date.now();
+  markStaffLiveDataStale();
   staffPollFastStreak = 0;
   paintStaffDataDelayNote(false);
   setLiveReconnectBanner(true);
@@ -9158,6 +9210,7 @@ async function pollLiveSessionAttendees(opts = {}) {
     }
     if (!shouldApplyLiveSnapshot(payload, lastGoodStateSeq)) {
       noteStaffPollRtt(pollRttMs);
+      markStaffLiveFrameFresh();
       clearStaffOutage();
       return;
     }
@@ -9266,6 +9319,7 @@ async function pollLiveSessionAttendees(opts = {}) {
     clearGroupPollFeelTimers();
     paintGroupPollFeel("ok");
     noteStaffPollRtt(pollRttMs);
+    markStaffLiveFrameFresh();
     setLiveReconnectBanner(false);
     if (!wantFull && Number.isFinite(nextSeq) && nextSeq !== prevSeq) {
       sessionPollQueued = {

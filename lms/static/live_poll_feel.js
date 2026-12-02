@@ -27,10 +27,17 @@ export const TEACHER_DELAY_NOTE_MS = 5000;
 /** ``Retry-After`` is honoured but never above this (MCK-596). */
 export const RETRY_AFTER_MAX_MS = POLL_BACKOFF_MAX_MS;
 
-// TODO(wonder): Wonder owns final student reconnect pill copy.
-export const STUDENT_RECONNECT_PILL_COPY =
-  "Reconnecting… Saved answers stay saved.";
 export const TEACHER_DELAY_NOTE_COPY = "Live data delayed";
+/** Keep staleness pill / delay note visible at least this long (MCK-596). */
+export const STALE_INDICATOR_MIN_VISIBLE_MS = 2000;
+export const STUDENT_RECONNECT_BASE_COPY = "Reconnecting…";
+export const STUDENT_RECONNECT_SAVED_COPY =
+  "Reconnecting… Saved answers stay saved.";
+export const STUDENT_RECONNECT_QUEUED_COPY =
+  "Reconnecting… We'll send your answer when you're back.";
+// TODO(wonder): Wonder owns final student reconnect pill copy.
+/** @deprecated Prefer {@link studentStalePillCopy} with submit/queue context. */
+export const STUDENT_RECONNECT_PILL_COPY = STUDENT_RECONNECT_SAVED_COPY;
 
 /**
  * True when a /state body is a shed, lock, or 503-class retry.
@@ -230,6 +237,77 @@ export function reconnectCopy(mode) {
  * @param {number} now
  * @returns {"ok"|"pending"}
  */
+
+/**
+ * Student stale pill copy from confirmed submit vs queued unsent answer.
+ *
+ * @param {{submittedConfirmed?: boolean, queuedUnsent?: boolean}} ctx
+ * @returns {string}
+ */
+export function studentStalePillCopy(ctx = {}) {
+  if (ctx.queuedUnsent) return STUDENT_RECONNECT_QUEUED_COPY;
+  if (ctx.submittedConfirmed) return STUDENT_RECONNECT_SAVED_COPY;
+  return STUDENT_RECONNECT_BASE_COPY;
+}
+
+/**
+ * Start (or keep) the staleness clock when live data stopped advancing.
+ *
+ * @param {number} staleSince
+ * @param {number} now
+ * @returns {number}
+ */
+export function markLiveDataStale(staleSince, now) {
+  const t = Number(now) || Date.now();
+  return staleSince > 0 ? staleSince : t;
+}
+
+/**
+ * True when the neutral pill / delay note may show (threshold elapsed).
+ *
+ * @param {number} staleSince
+ * @param {number} now
+ * @param {number} thresholdMs
+ * @returns {boolean}
+ */
+export function staleIndicatorShouldShow(staleSince, now, thresholdMs) {
+  if (!staleSince) return false;
+  return Math.max(0, Number(now) - Number(staleSince)) >= thresholdMs;
+}
+
+/**
+ * Whether a fresh frame can hide the staleness indicator now.
+ *
+ * @param {number} pillShownAt Epoch ms when the indicator was painted, or 0.
+ * @param {number} now
+ * @param {number} [minVisibleMs]
+ * @returns {{hideNow: boolean, deferMs: number}}
+ */
+export function staleIndicatorHidePlan(
+  pillShownAt,
+  now,
+  minVisibleMs = STALE_INDICATOR_MIN_VISIBLE_MS,
+) {
+  if (!pillShownAt) return { hideNow: true, deferMs: 0 };
+  const elapsed = Math.max(0, Number(now) - Number(pillShownAt));
+  if (elapsed >= minVisibleMs) return { hideNow: true, deferMs: 0 };
+  return { hideNow: false, deferMs: minVisibleMs - elapsed };
+}
+
+/**
+ * Teacher delay note with optional age suffix.
+ *
+ * @param {number} staleSince
+ * @param {number} now
+ * @returns {string}
+ */
+export function teacherDelayNoteCopy(staleSince, now) {
+  if (!staleSince) return TEACHER_DELAY_NOTE_COPY;
+  const ageSec = Math.max(0, Math.floor((Number(now) - Number(staleSince)) / 1000));
+  if (ageSec <= 0) return TEACHER_DELAY_NOTE_COPY;
+  return `${TEACHER_DELAY_NOTE_COPY} · ${ageSec}s`;
+}
+
 export function studentStaleReconnectMode(startedAt, now) {
   if (!startedAt) return "ok";
   const elapsed = Math.max(0, Number(now) - Number(startedAt));

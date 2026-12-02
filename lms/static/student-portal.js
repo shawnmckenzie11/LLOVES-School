@@ -39,16 +39,18 @@ import {
   POLL_BACKOFF_BASE_MS,
   RECONNECT_PENDING_MS,
   RECONNECT_STUCK_MS,
-  STUDENT_RECONNECT_PILL_COPY,
   STUDENT_STALENESS_PILL_MS,
   applyPollRtt,
   artifactMountAction,
   isLiveStateBusy,
+  markLiveDataStale,
   notePollBusyBackoff,
   reconnectCopy,
   reconnectMode,
   retryAfterMsFromResponse,
-  studentStaleReconnectMode,
+  staleIndicatorHidePlan,
+  staleIndicatorShouldShow,
+  studentStalePillCopy,
   scheduledPollDelayMs,
   shouldApplyLiveSnapshot,
 } from "/static/live_poll_feel.js";
@@ -622,6 +624,11 @@ let studentBackoffMs = 0;
 let studentFastStreak = 0;
 /** Epoch ms when live data went stale (backoff/slow/busy). ``0`` when fresh. */
 let studentStaleSince = 0;
+/** Epoch ms when the 8s pill became visible (MCK-596 min visible). */
+let studentStalePillShownAt = 0;
+let studentStaleHideTimer = 0;
+/** Last applied ``/state`` frame (new seq or OK unchanged). */
+let studentLastFreshFrameAt = 0;
 /** News-driven /state. Pending copy says Catching up… and does not reload. */
 let studentNewsFetch = false;
 /** Quiet retries after a pushed-question ``/state`` was shed. Not the 20s net. */
@@ -6966,7 +6973,7 @@ function paintStudentReconnect(mode) {
       mode === "pending" && studentNewsFetch
         ? CATCHING_UP_COPY
         : mode === "pending"
-          ? STUDENT_RECONNECT_PILL_COPY
+          ? studentStalePillCopy(studentStalePillContext())
           : reconnectCopy(mode);
   }
   setStudentRetryVisible(mode === "stuck");
@@ -7010,31 +7017,110 @@ function clearStudentOutage(opts = {}) {
   if (opts.resetBackoff) {
     studentBackoffMs = 0;
     studentFastStreak = 0;
-    studentStaleSince = 0;
   }
   studentNewsFetch = false;
   clearStudentFeelTimers();
   syncStudentStalePill();
+  if (!studentStaleSince) studentStalePillShownAt = 0;
   void flushUnsentAnswers();
+}
+
+/**
+ * Whether the student already has a server-confirmed answer on the open question.
+ * @returns {boolean}
+ */
+function studentSubmittedCurrentQuestion() {
+  const payload = lastStudentPayload;
+  if (!payload || typeof payload !== "object") return false;
+  if (payload.my_response) return true;
+  const cards = Array.isArray(payload.active_questions) ? payload.active_questions : [];
+  for (const card of cards) {
+    if (card?.my_response) return true;
+    const gs = card?.group_submit;
+    if (gs && (gs.submitted || gs.submitted_choice || gs.submitted_order)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when an unsent draft is queued for the current question.
+ * @returns {boolean}
+ */
+function studentHasQueuedUnsentAnswer() {
+  const payload = lastStudentPayload;
+  const identity = currentUnsentIdentity();
+  const rows = listUnsentAnswers(unsentStore(), identity, { includeHeld: true });
+  for (const row of rows) {
+    if (unsentResendDecision(payload, row) === "send") return true;
+  }
+  return false;
+}
+
+/** @returns {{submittedConfirmed: boolean, queuedUnsent: boolean}} */
+function studentStalePillContext() {
+  return {
+    submittedConfirmed: studentSubmittedCurrentQuestion(),
+    queuedUnsent: studentHasQueuedUnsentAnswer(),
+  };
+}
+
+/**
+ * Begin staleness UI clock when live data stops advancing (busy/error/missed).
+ * @param {number} [now]
+ */
+function markStudentLiveDataStale(now = Date.now()) {
+  studentStaleSince = markLiveDataStale(studentStaleSince, now);
+  syncStudentStalePill(now);
+}
+
+/**
+ * Fresh ``/state`` applied — hide staleness (respect ~2s min visible).
+ * @param {number} [now]
+ */
+function markStudentLiveFrameFresh(now = Date.now()) {
+  studentLastFreshFrameAt = now;
+  if (!studentStaleSince) return;
+  const plan = staleIndicatorHidePlan(studentStalePillShownAt, now);
+  const clearStale = () => {
+    if (studentStaleHideTimer) window.clearTimeout(studentStaleHideTimer);
+    studentStaleHideTimer = 0;
+    studentStaleSince = 0;
+    studentStalePillShownAt = 0;
+    syncStudentStalePill(now);
+  };
+  if (plan.hideNow) clearStale();
+  else {
+    studentStaleHideTimer = window.setTimeout(clearStale, plan.deferMs);
+  }
 }
 
 /**
  * Paint the neutral pill after ``STUDENT_STALENESS_PILL_MS`` without blocking input.
  */
 function syncStudentStalePill(now = Date.now()) {
-  if (!studentStaleSince || studentOutageStartedAt) {
+  const show = staleIndicatorShouldShow(
+    studentStaleSince,
+    now,
+    STUDENT_STALENESS_PILL_MS,
+  );
+  if (!show) {
     if (!studentOutageStartedAt) paintStudentReconnect("ok");
+    else {
+      const mode = reconnectMode(studentOutageStartedAt, now, "busy");
+      paintStudentReconnect(mode === "stuck" ? "stuck" : "busy");
+    }
     return;
   }
-  const mode = studentStaleReconnectMode(studentStaleSince, now);
-  if (mode === "ok") {
-    paintStudentReconnect("ok");
-    return;
-  }
+  if (!studentStalePillShownAt) studentStalePillShownAt = now;
   const el = document.getElementById("student-reconnect");
-  if (el instanceof HTMLElement) el.hidden = false;
-  paintStudentReconnect(mode);
-  armStudentStuckTimer();
+  const copy = el?.querySelector(".live-reconnect-copy");
+  if (el instanceof HTMLElement) {
+    el.hidden = false;
+    el.classList.add("is-stale-pill");
+  }
+  if (copy) copy.textContent = studentStalePillCopy(studentStalePillContext());
+  setStudentRetryVisible(false);
+  if (studentOutageStartedAt) armStudentStuckTimer();
 }
 
 /**
@@ -7045,10 +7131,7 @@ function noteStudentPollRtt(rttMs) {
   const health = applyPollRtt(studentBackoffMs, studentFastStreak, rttMs);
   studentBackoffMs = health.backoffMs;
   studentFastStreak = health.fastStreak;
-  if (health.slowStep && !studentStaleSince) studentStaleSince = Date.now();
-  if (health.resetBackoff) studentStaleSince = 0;
   clearStudentOutage({ resetBackoff: health.resetBackoff });
-  syncStudentStalePill();
   if (health.slowStep || studentBackoffMs > 0) scheduleStudentPoll();
 }
 
@@ -7421,18 +7504,9 @@ function studentStreamIsDown() {
 
 function armStudentPendingFeel() {
   if (studentPendingTimer) window.clearTimeout(studentPendingTimer);
-  if (studentOutageStartedAt) {
-    armStudentStuckTimer();
-    return;
-  }
-  studentPendingTimer = window.setTimeout(() => {
-    studentPendingTimer = 0;
-    if (!studentPollInFlight || studentOutageStartedAt) return;
-    if (!studentStreamIsDown()) return;
-    studentOutageStartedAt = Date.now() - RECONNECT_PENDING_MS;
-    paintStudentReconnect("pending");
-    armStudentStuckTimer();
-  }, RECONNECT_PENDING_MS);
+  studentPendingTimer = 0;
+  if (studentOutageStartedAt) armStudentStuckTimer();
+  // MCK-596: in-flight slow polls do not paint the strip before 8s staleness.
 }
 
 /**
@@ -7444,7 +7518,7 @@ function armStudentPendingFeel() {
  */
 function noteStudentPollBusy(retryAfterMs = 0) {
   studentBackoffMs = notePollBusyBackoff(studentBackoffMs, retryAfterMs);
-  if (!studentStaleSince) studentStaleSince = Date.now();
+  markStudentLiveDataStale();
   studentFastStreak = 0;
   setStudentReconnectBanner(true);
   scheduleStudentPoll();
@@ -7578,6 +7652,7 @@ async function tick() {
     }
     if (!shouldApplyLiveSnapshot(data, lastStateSeq < 0 ? 0 : lastStateSeq)) {
       noteStudentPollRtt(pollRttMs);
+      markStudentLiveFrameFresh();
       setStudentReconnectBanner(false);
       return;
     }
@@ -7612,6 +7687,7 @@ async function tick() {
       }
       studentNewsWire?.noteSeq(lastStateSeq);
       noteStudentPollRtt(pollRttMs);
+      markStudentLiveFrameFresh();
       setStudentReconnectBanner(false);
       return;
     }
@@ -7703,7 +7779,8 @@ async function tick() {
     }
     maybeNoteLivePortalProbe();
     noteStudentPollRtt(pollRttMs);
-    setStudentReconnectBanner(false);
+      markStudentLiveFrameFresh();
+      setStudentReconnectBanner(false);
   } catch (_err) {
     if (statePainting) window.llovesSentryReport?.(_err, "student-state-paint");
     setStudentReconnectBanner(true);

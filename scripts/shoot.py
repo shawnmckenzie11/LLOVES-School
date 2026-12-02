@@ -8772,8 +8772,8 @@ def shoot_mck596_poll_chrome(
     staff_url = f"{base}/staff/class/1?tab=live"
     path = sqlite or db_path()
     student_url = mck208_live_home_url(base, path)
-    pill_copy = "Reconnecting… Saved answers stay saved."
-    teacher_copy = "Live data delayed"
+    pill_copy = "Reconnecting… We'll send your answer when you're back."
+    teacher_copy = "Live data delayed · 12s"
     written: list[Path] = []
     with sync_playwright() as playwright:
         browser = _launch(playwright)

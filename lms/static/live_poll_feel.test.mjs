@@ -24,7 +24,12 @@ import {
   reconnectMode,
   scheduledPollDelayMs,
   shouldApplyLiveSnapshot,
+  markLiveDataStale,
+  staleIndicatorHidePlan,
+  staleIndicatorShouldShow,
+  studentStalePillCopy,
   studentStaleReconnectMode,
+  teacherDelayNoteCopy,
 } from "./live_poll_feel.js";
 
 const shed = {
@@ -216,5 +221,68 @@ if (artifactMountAction(mounted, other) !== "mount") {
   console.error("ref change is a remount");
   process.exit(1);
 }
+
+
+// MCK-596: medium-slow fresh polls must not imply staleness from RTT alone.
+{
+  let backoff = 0;
+  let streak = 0;
+  let stale = 0;
+  for (let i = 0; i < 12; i += 1) {
+    const health = applyPollRtt(backoff, streak, 1100);
+    backoff = health.backoffMs;
+    streak = health.fastStreak;
+  }
+  if (staleIndicatorShouldShow(stale, 120_000, STUDENT_STALENESS_PILL_MS)) {
+    console.error("medium-slow fresh polls must not show pill");
+    process.exit(1);
+  }
+}
+
+// Busy >8s shows pill threshold.
+{
+  const stale = markLiveDataStale(0, 1_000);
+  if (staleIndicatorShouldShow(stale, 7_000, STUDENT_STALENESS_PILL_MS)) {
+    console.error("pill before 8s");
+    process.exit(1);
+  }
+  if (!staleIndicatorShouldShow(stale, 9_000, STUDENT_STALENESS_PILL_MS)) {
+    console.error("pill after 8s busy");
+    process.exit(1);
+  }
+}
+
+// First fresh frame hides after 2s minimum once pill was shown.
+{
+  const pillAt = 9_000;
+  const plan = staleIndicatorHidePlan(pillAt, 9_500);
+  if (plan.hideNow || plan.deferMs !== 1_500) {
+    console.error("stale hide plan", plan);
+    process.exit(1);
+  }
+  const done = staleIndicatorHidePlan(pillAt, 11_500);
+  if (!done.hideNow) {
+    console.error("stale should hide after min visible");
+    process.exit(1);
+  }
+}
+
+if (studentStalePillCopy({}) !== "Reconnecting…") {
+  console.error("base pill copy");
+  process.exit(1);
+}
+if (!studentStalePillCopy({ submittedConfirmed: true }).includes("Saved answers")) {
+  console.error("saved pill copy");
+  process.exit(1);
+}
+if (!studentStalePillCopy({ queuedUnsent: true }).includes("when you're back")) {
+  console.error("queued pill copy");
+  process.exit(1);
+}
+if (!teacherDelayNoteCopy(1_000, 13_000).includes("· 12s")) {
+  console.error("teacher delay age");
+  process.exit(1);
+}
+
 
 console.log("ok");
