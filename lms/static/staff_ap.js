@@ -509,14 +509,17 @@ async function markClassSetComplete() {
   teacherState.live_slot = String(slot).toUpperCase();
   const sessionId = liveSessionId || readLiveSessionId();
   if (!sessionId) return;
-  await patchTeacherState(
-    {
-      class_set: true,
-      live_module: teacherState.live_module,
-      live_slot: teacherState.live_slot,
-    },
-    { silent: true }
-  );
+  /** @type {Record<string, unknown>} */
+  const classSetBody = {
+    class_set: true,
+    live_module: teacherState.live_module,
+    live_slot: teacherState.live_slot,
+  };
+  if (pendingReplaceSaved) {
+    classSetBody.replace_saved = true;
+    pendingReplaceSaved = false;
+  }
+  await patchTeacherState(classSetBody, { silent: true });
 }
 
 /** @type {"previous"|"course"|"current"} */
@@ -532,6 +535,41 @@ let deckSeedCatalog = null;
 let savedSlotsMeta = {};
 /** POST ``replace_saved: true`` on the next live-session start after Start confirm. */
 let pendingReplaceSaved = false;
+
+/**
+ * Attach ``replace_saved: true`` when the teacher already confirmed Replace.
+ * @param {Record<string, unknown>} body
+ * @returns {boolean} Whether the flag was attached.
+ */
+function attachPendingReplaceSaved(body) {
+  if (!pendingReplaceSaved) return false;
+  body.replace_saved = true;
+  return true;
+}
+
+/**
+ * Persist a confirmed replace onto teacher state when a session already exists.
+ * @returns {Promise<void>}
+ */
+async function flushPendingReplaceSavedToSession() {
+  if (!pendingReplaceSaved) return;
+  const sessionId = liveSessionId || readLiveSessionId();
+  if (!sessionId) return;
+  const module = String(
+    $("live-module-select")?.value || teacherState.live_module || "M1"
+  ).toUpperCase();
+  const slot = String($("live-class-select")?.value || teacherState.live_slot || "C1").toUpperCase();
+  try {
+    await patchTeacherState(
+      { live_module: module, live_slot: slot, replace_saved: true },
+      { silent: true }
+    );
+    pendingReplaceSaved = false;
+  } catch (err) {
+    showError("#ap-overlay-error", err);
+    throw err;
+  }
+}
 /** Allow one Previous/blank deck-seed POST with ``replace: true`` after dialog confirm. */
 let pendingDeckReplaceSeed = false;
 /** True while any MCK-586 replace confirm dialog is open (blocks start/validate POSTs). */
@@ -4571,20 +4609,17 @@ function readSavedSlotsMeta() {
  * @returns {Promise<void>}
  */
 async function refreshSavedSlotsFromServer() {
-  if (!classId) return;
-  try {
-    const data = await api(`/api/classes/${classId}/set-class/saved-slots`);
-    const host = $("live-pack-strip");
-    if (data?.saved && typeof data.saved === "object" && host) {
-      host.setAttribute("data-saved-slots", JSON.stringify(data.saved));
-    }
-    if (data?.saved_meta && typeof data.saved_meta === "object") {
-      savedSlotsMeta = data.saved_meta;
-      host?.setAttribute("data-saved-meta", JSON.stringify(data.saved_meta));
-    }
-  } catch (_) {
-    savedSlotsMeta = readSavedSlotsMeta();
+  if (!classId) throw new Error("Missing class id.");
+  const data = await api(`/api/classes/${classId}/set-class/saved-slots`);
+  const host = $("live-pack-strip");
+  if (data?.saved && typeof data.saved === "object" && host) {
+    host.setAttribute("data-saved-slots", JSON.stringify(data.saved));
   }
+  if (data?.saved_meta && typeof data.saved_meta === "object") {
+    savedSlotsMeta = data.saved_meta;
+    host?.setAttribute("data-saved-meta", JSON.stringify(data.saved_meta));
+  }
+  return data;
 }
 
 /**
@@ -4619,7 +4654,6 @@ async function confirmReplaceSaved(pick = {}) {
   const run = async () => {
     replaceConfirmDialogOpen = true;
     try {
-      await refreshSavedSlotsFromServer();
       const module = String(
         pick.module || $("live-module-select")?.value || teacherState.live_module || "M1"
       ).toUpperCase();
@@ -4627,11 +4661,24 @@ async function confirmReplaceSaved(pick = {}) {
         pick.slot || $("live-class-select")?.value || teacherState.live_slot || "C1"
       ).toUpperCase();
       const mode = pick.mode || (setClassKind === "office" ? "office" : "live");
-      const conflict = savedSlotConflict(savedSlotsMap(), readSavedSlotsMeta(), {
-        mode,
-        module,
-        slot,
-      });
+      const staleSaved = { ...savedSlotsMap() };
+      const staleMeta = { ...readSavedSlotsMeta() };
+      let refreshOk = true;
+      try {
+        await refreshSavedSlotsFromServer();
+      } catch {
+        refreshOk = false;
+      }
+      const conflict = refreshOk
+        ? savedSlotConflict(savedSlotsMap(), savedSlotsMeta, { mode, module, slot })
+        : savedSlotConflict(staleSaved, staleMeta, { mode, module, slot });
+      if (!refreshOk && !conflict) {
+        showError(
+          "#ap-overlay-error",
+          new Error("Could not verify saved classes. Check your connection and try again.")
+        );
+        return false;
+      }
       const dialog = $("set-class-saved-dialog");
       if (!conflict || !(dialog instanceof HTMLDialogElement)) return true;
       const copy = savedSlotPrompt(conflict);
@@ -10648,14 +10695,12 @@ async function ensureLiveSessionMinted(opts = {}) {
       live_module: $("live-module-select")?.value || teacherState.live_module || "M1",
       live_slot: $("live-class-select")?.value || teacherState.live_slot || "C1",
     };
-    if (pendingReplaceSaved) {
-      startBody.replace_saved = true;
-      pendingReplaceSaved = false;
-    }
+    const sentReplace = attachPendingReplaceSaved(startBody);
     const res = await api(`/api/classes/${classId}/live-session/start`, {
       method: "POST",
       body: JSON.stringify(startBody),
     });
+    if (sentReplace) pendingReplaceSaved = false;
     liveSessionId = Number(res.live_session_id || res.live_session?.id || 0);
     noteLiveRunKey(res.live_session?.run_key);
     if (root && liveSessionId) {
@@ -10669,6 +10714,8 @@ async function ensureLiveSessionMinted(opts = {}) {
       url.searchParams.set("live_session_id", String(liveSessionId));
       window.history.replaceState({}, "", url.toString());
     }
+  } else {
+    await flushPendingReplaceSavedToSession();
   }
   if (liveSessionId) {
     ensureLiveSessionOverlay(reservedWin);
@@ -10829,16 +10876,20 @@ async function maybeBeginNewModule() {
   if (!prompt || !prompt.title) return "skip";
   const choice = await openBeginLiveModuleDialog(prompt);
   if (choice !== "begin") return choice;
+  /** @type {Record<string, unknown>} */
+  const beginBody = {
+    live_module: module,
+    live_slot: slot,
+    begin_module: true,
+    is_test: false,
+    is_office: false,
+  };
+  const sentReplace = attachPendingReplaceSaved(beginBody);
   const res = await api(`/api/classes/${classId}/live-session/start`, {
     method: "POST",
-    body: JSON.stringify({
-      live_module: module,
-      live_slot: slot,
-      begin_module: true,
-      is_test: false,
-      is_office: false,
-    }),
+    body: JSON.stringify(beginBody),
   });
+  if (sentReplace) pendingReplaceSaved = false;
   liveSessionId = Number(res.live_session_id || res.live_session?.id || 0);
   noteLiveRunKey(res.live_session?.run_key);
   if (root && liveSessionId) root.dataset.liveSessionId = String(liveSessionId);
@@ -14569,20 +14620,45 @@ async function applyLivePackChoice(moduleId, slot) {
   const priorModule = String(teacherState.live_module || "M1").toUpperCase();
   const priorSlot = String(teacherState.live_slot || "C1").toUpperCase();
   const classSelect = $("live-class-select");
-  if (teacherLiveControlsActive() && liveSlot.startsWith("C") && liveSlot !== priorSlot) {
-    const key = `${module}${liveSlot}`;
-    const conflict = savedSlotConflict(savedSlotsMap(), readSavedSlotsMeta(), {
+  const moduleSelect = $("live-module-select");
+  const packChanged = module !== priorModule || liveSlot !== priorSlot;
+  if (!liveSlot.startsWith("C")) {
+    await applyLivePackChoiceNow(module, liveSlot, { replaceSaved: false });
+    return;
+  }
+  if (setupPhase || (teacherLiveControlsActive() && packChanged)) {
+    try {
+      await refreshSavedSlotsFromServer();
+    } catch (err) {
+      showError("#ap-overlay-error", err);
+      if (classSelect && setupPhase) classSelect.value = priorSlot;
+      if (moduleSelect && setupPhase) moduleSelect.value = priorModule;
+      return;
+    }
+    const conflict = savedSlotConflict(savedSlotsMap(), savedSlotsMeta, {
       mode: "live",
       module,
       slot: liveSlot,
     });
-    if (conflict && !liveSlotSwitchConfirmed.has(key)) {
+    const key = `${module}${liveSlot}`;
+    if (setupPhase && conflict) {
+      const ok = await confirmReplaceSaved({ mode: "live", module, slot: liveSlot });
+      if (!ok) {
+        if (classSelect) classSelect.value = priorSlot;
+        if (moduleSelect) moduleSelect.value = priorModule;
+        return;
+      }
+      await applyLivePackChoiceNow(module, liveSlot, { replaceSaved: true });
+      return;
+    }
+    if (teacherLiveControlsActive() && conflict && !liveSlotSwitchConfirmed.has(key)) {
       const ok = await confirmLiveSlotSwitchPopover({
         conflict,
         prior: { module: priorModule, slot: priorSlot },
       });
       if (!ok) {
         if (classSelect) classSelect.value = priorSlot;
+        if (moduleSelect) moduleSelect.value = priorModule;
         return;
       }
       liveSlotSwitchConfirmed.add(key);

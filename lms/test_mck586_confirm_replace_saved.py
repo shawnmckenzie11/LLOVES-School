@@ -216,6 +216,8 @@ class StaffApWiringTests(unittest.TestCase):
         js = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
         pack = js[js.index("async function applyLivePackChoice") : js.index("async function applyLivePackChoiceNow")]
         self.assertIn("confirmLiveSlotSwitchPopover", pack)
+        self.assertIn("module !== priorModule", pack)
+        self.assertIn("refreshSavedSlotsFromServer", pack)
         self.assertIn("replaceSaved", js[js.index("async function applyLivePackChoiceNow") : js.index("async function loadSavedLiveLesson")])
 
     def test_mobile_dialog_css(self) -> None:
@@ -266,3 +268,58 @@ if (failed.length) { console.error(failed.join("\n")); process.exit(1); }
 
 if __name__ == "__main__":
     unittest.main()
+
+class RunLiveReplaceEndClassTests(_Mck586Fixture):
+    """QA: replace confirm must persist when the session mints before class_set."""
+
+    def test_early_session_start_replace_saved_via_class_set(self) -> None:
+        """Begin-module start, then class_set with replace_saved, updates the saved row on End."""
+        from school_db import client_json_true
+
+        self._save_real_class("M1", "C1", "2026-11-04T20:00:00", "run-m1c1-old")
+        start = self.client.post(
+            f"/api/classes/{self.class_id}/live-session/start",
+            json={
+                "live_module": "M1",
+                "live_slot": "C3",
+                "begin_module": True,
+                "is_test": False,
+            },
+        )
+        self.assertEqual(start.status_code, 200, start.get_data(as_text=True))
+        sid = int(start.get_json()["live_session_id"])
+        patch = self.client.post(
+            f"/api/live-sessions/{sid}/teacher-state",
+            json={
+                "class_set": True,
+                "live_module": "M1",
+                "live_slot": "C1",
+                "replace_saved": True,
+            },
+        )
+        self.assertEqual(patch.status_code, 200, patch.get_data(as_text=True))
+        row = self.school.conn.execute(
+            "SELECT run_key FROM lesson_slides_latest WHERE class_id=? AND live_module=? AND live_slot=?",
+            (self.class_id, "M1", "C1"),
+        ).fetchone()
+        self.assertEqual(row["run_key"], "run-m1c1-old")
+        session = self.school.get_live_session(sid)
+        run_key = str(session.get("run_key") or "")
+        self.school.finish_live_class(self.class_id, celebrate=True, live_run=True)
+        after = dict(
+            self.school.conn.execute(
+                "SELECT run_key FROM lesson_slides_latest WHERE class_id=? AND live_module=? AND live_slot=?",
+                (self.class_id, "M1", "C1"),
+            ).fetchone()
+        )
+        self.assertEqual(after["run_key"], run_key)
+        self.assertNotEqual(after["run_key"], "run-m1c1-old")
+
+    def test_client_json_true_rejects_yes(self) -> None:
+        """Strict replace_saved parsing rejects yes strings."""
+        from school_db import client_json_true
+
+        self.assertFalse(client_json_true("yes"))
+        self.assertTrue(client_json_true(True))
+        self.assertTrue(client_json_true("true"))
+

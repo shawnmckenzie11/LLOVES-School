@@ -2360,6 +2360,19 @@ class SavedClassReplaceNotConfirmed(ValueError):
     """
 
 
+def client_json_true(value: object) -> bool:
+    """Return True only for JSON boolean true or the string ``"true"``.
+
+    MCK-586: rejects ``"yes"`` and other truthy strings so start and
+    teacher-state parsing stay aligned.
+    """
+    if value is True:
+        return True
+    if isinstance(value, str) and value.strip().lower() == "true":
+        return True
+    return False
+
+
 class SlideCountMismatch(ValueError):
     """A re-pulled slide deck does not match the page count fixed at class start.
 
@@ -43304,11 +43317,9 @@ class SchoolDB(LovesDB):
             raise ValueError("Session is not active.")
         posted_slot = kwargs.get("live_slot")
         posted_module = kwargs.get("live_module")
-        replace_saved = kwargs.pop(
-            "replace_saved",
-            kwargs.pop("replaceSaved", False),
+        replace_saved = client_json_true(
+            kwargs.pop("replace_saved", kwargs.pop("replaceSaved", False))
         )
-        replace_saved = bool(replace_saved)
         assign = kwargs.pop("assign", None)
         meet_action = kwargs.pop("meet_action", None)
         current = self.live_session_teacher_state_payload(session_id)
@@ -46750,7 +46761,7 @@ class SchoolDB(LovesDB):
         cid = int(class_id)
         mod = str(module or "").upper()
         sl = str(slot or "").upper()
-        if not is_test and not replace_saved:
+        if not is_test and not replace_saved and not sid:
             prior = self._saved_real_class_row(cid, mod, sl)
             if prior is not None and str(prior.get("run_key") or "").strip() != str(
                 run_key or ""
@@ -51699,6 +51710,7 @@ class SchoolDB(LovesDB):
                         # rows: deleting them would lose the only copy of who answered.
                         self.conn.execute("SAVEPOINT participation_capture")
                         captured = True
+                        capture_error: BaseException | None = None
                         try:
                             self._capture_participation_unlocked(
                                 int(session_id), live_run=bool(live_run)
@@ -51706,14 +51718,18 @@ class SchoolDB(LovesDB):
                             self._capture_group_engagement_unlocked(
                                 int(session_id), live_run=bool(live_run)
                             )
-                        except Exception:  # noqa: BLE001
+                        except Exception as exc:  # noqa: BLE001
                             captured = False
+                            capture_error = exc
                             self.conn.execute("ROLLBACK TO participation_capture")
                             logger.exception(
                                 "participation capture failed session=%s; keeping response rows",
                                 session_id,
                             )
                         self.conn.execute("RELEASE participation_capture")
+                        if record_participation and not captured:
+                            if isinstance(capture_error, SavedClassReplaceNotConfirmed):
+                                raise capture_error
                         if captured:
                             self._delete_live_session_response_rows_unlocked(int(session_id))
             except BaseException:

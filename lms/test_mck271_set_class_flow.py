@@ -331,7 +331,12 @@ if (failed.length) { console.error(failed.join("\n")); process.exit(1); }
         self.assertIn("pendingReplaceSaved = true", confirm)
         self.assertIn('$("live-class-select")?.focus();', confirm)
         self.assertIn("refreshSavedSlotsFromServer", js)
-        self.assertIn("replace_saved", js[js.index("async function ensureLiveSessionMinted") : js.index("async function applyValidateDateChoice")])
+        minted = js[js.index("async function ensureLiveSessionMinted") : js.index("async function applyValidateDateChoice")]
+        self.assertIn("attachPendingReplaceSaved", minted)
+        self.assertIn("flushPendingReplaceSavedToSession", minted)
+        mark = js[js.index("async function markClassSetComplete") : js.index("let deckSeedMode")]
+        self.assertIn("replace_saved", mark)
+        self.assertIn("pendingReplaceSaved", mark)
 
 
 if __name__ == "__main__":

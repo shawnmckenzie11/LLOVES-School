@@ -131,6 +131,8 @@ def register_live(app, school, shared):
         school: Open school database for this process.
         shared: Helpers used by more than one lane.
     """
+    from school_db import client_json_true
+
     bp = LaneBlueprint('live', __name__)
     try:
         from live_fix import (
@@ -7328,6 +7330,9 @@ def register_live(app, school, shared):
                 from begin_module import BeginModuleRejected
                 from live_begin_prompt import confirm_begin_then_start
 
+                replace_flag = client_json_true(body.get("replace_saved")) or client_json_true(
+                    body.get("replaceSaved")
+                )
                 try:
                     session_row = confirm_begin_then_start(
                         school,
@@ -7337,6 +7342,7 @@ def register_live(app, school, shared):
                         live_slot=body.get("live_slot"),
                         is_test=bool(body.get("is_test")),
                         is_office=bool(body.get("is_office")),
+                        replace_saved=replace_flag,
                         start=_start_live_and_wake,
                     )
                 except BeginModuleRejected as exc:
@@ -7348,8 +7354,8 @@ def register_live(app, school, shared):
                     int(user["id"]),
                     live_module=body.get("live_module"),
                     live_slot=body.get("live_slot"),
-                    replace_saved=body.get("replace_saved") is True
-                    or body.get("replaceSaved") is True,
+                    replace_saved=client_json_true(body.get("replace_saved"))
+                    or client_json_true(body.get("replaceSaved")),
                 )
             return jsonify(
                 {
