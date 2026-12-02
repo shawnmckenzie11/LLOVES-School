@@ -1123,6 +1123,10 @@ body.staff-shell .live-reconnect[hidden] {
   display: none !important;
 }
 body.staff-shell .live-data-delay {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
   margin: 0 0 0.45rem;
   padding: 0.25rem 0.65rem;
   border-radius: 999px;
