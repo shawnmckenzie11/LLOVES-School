@@ -213,5 +213,124 @@ class Mck599StudentStateMemoTests(unittest.TestCase):
             self.assertEqual(count, 1)
 
 
+
+    def _go_live_for_end_game(self) -> None:
+        """Move the setup game into live scoring so End Game is allowed."""
+        state = self.school.game.game_state(self.class_id)
+        names = [
+            {"id": int(team["id"]), "name": str(team["name"])}
+            for team in state.get("teams") or []
+            if str(team.get("name") or "") != "Class"
+        ]
+        self.school.game.rename_teams(self.class_id, names, go_live=True)
+
+    def _payload_groups_len(self, student_id: int | None, *, unmatched: bool = False) -> int:
+        """Return len(groups) for one assemble_student_live_payload call."""
+        payload = self.school.assemble_student_live_payload(
+            self.session_id,
+            self.class_id,
+            student_id,
+            unmatched=unmatched,
+        )
+        return len(payload.get("groups") or [])
+
+    def test_groups_empty_after_end_game_pinned_scoreboard(self) -> None:
+        """Ended pinned scoreboard must not leak named teams into groups."""
+        self._go_live_for_end_game()
+        self.school.game.end_game(self.class_id)
+        rostered = self._payload_groups_len(self.student_id)
+        guest = self._payload_groups_len(None, unmatched=True)
+        self.assertEqual(rostered, 0)
+        self.assertEqual(guest, 0)
+
+    def test_groups_empty_after_end_live_session(self) -> None:
+        """Ended live session keeps groups empty for rostered and guest."""
+        self._go_live_for_end_game()
+        self.school.game.end_game(self.class_id)
+        self.school.end_live_class_session(self.session_id)
+        rostered = self._payload_groups_len(self.student_id)
+        guest = self._payload_groups_len(None, unmatched=True)
+        self.assertEqual(rostered, 0)
+        self.assertEqual(guest, 0)
+
+    def test_set_teacher_state_does_not_revert_eyes_up_during_build(self) -> None:
+        """Timer-close style patches must read fresh teacher state, not memo."""
+        begin_student_live_build(self.session_id, self.class_id)
+        try:
+            self.school.live_session_teacher_state_payload(self.session_id)
+            fresh = dict(
+                self.school._build_live_session_teacher_state_payload(self.session_id)
+            )
+            fresh["eyes_up"] = True
+            self.school._write_teacher_state(self.session_id, fresh)
+            self.school.set_live_session_teacher_state(
+                self.session_id, student_view={"canvas": "none"}
+            )
+            stored = self.school._build_live_session_teacher_state_payload(
+                self.session_id
+            )
+            self.assertTrue(stored.get("eyes_up"))
+        finally:
+            end_student_live_build()
+
+    def test_game_award_refreshes_memo_after_write(self) -> None:
+        """Game mutations invalidate memo so the next read sees new points."""
+        maple = self.school.game.find_student_by_codename(self.class_id, "Maple")
+        assert maple is not None
+        begin_student_live_build(self.session_id, self.class_id)
+        try:
+            before = self.school.game.game_state(self.class_id)
+            base = int(
+                next(
+                    m["session_points"]
+                    for t in before["teams"]
+                    for m in t["members"]
+                    if int(m["id"]) == int(maple["id"])
+                )
+            )
+            self.school.game.award_points(
+                self.class_id,
+                kind="student",
+                target_id=int(maple["id"]),
+                amount=3,
+            )
+            after = self.school.game.game_state(self.class_id)
+            points = int(
+                next(
+                    m["session_points"]
+                    for t in after["teams"]
+                    for m in t["members"]
+                    if int(m["id"]) == int(maple["id"])
+                )
+            )
+            self.assertEqual(points, base + 3)
+        finally:
+            end_student_live_build()
+
+
+    def test_round_flags_mutation_does_not_leak_across_reads(self) -> None:
+        """Nested teacher fields are isolated across memo hits in one build."""
+        begin_student_live_build(self.session_id, self.class_id)
+        try:
+            first = self.school.live_session_teacher_state_payload(self.session_id)
+            flags = first.setdefault("round_flags", {})
+            if isinstance(flags, dict):
+                flags["action"] = not bool(flags.get("action"))
+            second = self.school.live_session_teacher_state_payload(self.session_id)
+            cached_flags = (
+                self.school._build_live_session_teacher_state_payload(self.session_id).get(
+                    "round_flags"
+                )
+                or {}
+            )
+            second_flags = second.get("round_flags") or {}
+            if isinstance(cached_flags, dict) and isinstance(second_flags, dict):
+                self.assertEqual(
+                    bool(second_flags.get("action")),
+                    bool(cached_flags.get("action")),
+                )
+        finally:
+            end_student_live_build()
+
 if __name__ == "__main__":
     unittest.main()

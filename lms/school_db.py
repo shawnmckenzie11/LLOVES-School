@@ -85,12 +85,14 @@ try:
     from student_live_build_cache import (
         begin_student_live_build,
         end_student_live_build,
+        invalidate_teacher_state,
         memoized_teacher_state,
     )
 except ImportError:
     from lms.student_live_build_cache import (
         begin_student_live_build,
         end_student_live_build,
+        invalidate_teacher_state,
         memoized_teacher_state,
     )
 
@@ -11731,7 +11733,7 @@ class LovesDB:
         if int(count) < 1:
             return
         try:
-            state = self.live_session_teacher_state_payload(int(session_id))
+            state = self.live_session_teacher_state_for_write(int(session_id))
         except KeyError:
             return
         if int(state.get("fixed_page_count") or 0) == int(count):
@@ -11782,7 +11784,7 @@ class LovesDB:
         """
         try:
             stored = self._stored_teacher_state_dict(int(session_id))
-            state = self.live_session_teacher_state_payload(int(session_id))
+            state = self.live_session_teacher_state_for_write(int(session_id))
         except KeyError:
             return
         if state.get("fixed_page_count"):
@@ -34150,7 +34152,7 @@ class SchoolDB(LovesDB):
             return None
         session_id = int(live["id"])
         try:
-            current = self.live_session_teacher_state_payload(session_id)
+            current = self.live_session_teacher_state_for_write(session_id)
         except KeyError:
             current = None
         if (
@@ -34276,7 +34278,7 @@ class SchoolDB(LovesDB):
         """
         self.clear_waiting_room_minds_on(session_id)
         try:
-            current = self.live_session_teacher_state_payload(session_id)
+            current = self.live_session_teacher_state_for_write(session_id)
         except KeyError:
             self.clear_meet_team_warmup(session_id)
             return
@@ -35933,7 +35935,7 @@ class SchoolDB(LovesDB):
                     activate=True,
                 )
                 prompt_id = prompt.get("id")
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         views = {
             str(row.get("id")): "none"
             for row in cards
@@ -37509,7 +37511,7 @@ class SchoolDB(LovesDB):
         )
         if team_id is None:
             return None
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         drafts = dict(current.get("group_drafts") or {})
         drafts[f"{int(prompt_id)}:{int(team_id)}"] = {
             "choice": str(choice or "").strip(),
@@ -38419,7 +38421,7 @@ class SchoolDB(LovesDB):
             session_id: ``live_class_sessions.id``.
             live_slot: ``C1`` / ``C2`` / ``C3``.
         """
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         slot = normalize_live_slot(live_slot)
         if current.get("live_slot") == slot:
             return current
@@ -38451,7 +38453,7 @@ class SchoolDB(LovesDB):
         slot = self.session_live_slot(session_id)
         if slot not in {"C2", "C3"}:
             raise ValueError("Text-only consolidation is only for C2 and C3.")
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         ride = public_text_ride(current.get("text_ride"))
         prev_frozen = bool(ride.get("frozen"))
         prev_cons = str(ride.get("cons_item") or "")
@@ -38851,6 +38853,13 @@ class SchoolDB(LovesDB):
             int(session_id), lambda: self._build_live_session_teacher_state_payload(int(session_id))
         )
 
+    def live_session_teacher_state_for_write(
+        self, session_id: int
+    ) -> dict[str, Any]:
+        """Load teacher state from sqlite, bypassing the student-build memo (MCK-599)."""
+        invalidate_teacher_state(int(session_id))
+        return dict(self._build_live_session_teacher_state_payload(int(session_id)))
+
     def _build_live_session_teacher_state_payload(
         self, session_id: int
     ) -> dict[str, Any]:
@@ -39155,6 +39164,7 @@ class SchoolDB(LovesDB):
                     (encoded, int(session_id)),
                 )
                 self.conn.commit()
+        invalidate_teacher_state(int(session_id))
         return public_teacher_state(payload)
 
     def live_session_canvas_sync(self, session_id: int) -> dict[str, Any]:
@@ -43795,7 +43805,7 @@ class SchoolDB(LovesDB):
                 omitted, first-time group setup still defaults the board on.
         """
         session_row = self._require_active_live_session(session_id)
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         class_id = int(session_row["class_id"])
         if self._named_teams_for_live_session(session_id):
             raise ValueError(
@@ -43951,7 +43961,7 @@ class SchoolDB(LovesDB):
                 with group responses would be changed.
         """
         session_row = self._require_active_live_session(session_id)
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         if not current.get("groups_configured"):
             raise ValueError("Set up groups before using Redo groups.")
         if self._live_session_groups_redo_blocked(session_id):
@@ -43996,7 +44006,7 @@ class SchoolDB(LovesDB):
         Returns:
             Updated MeetChainState, or ``None`` when Meet is not mounted.
         """
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         if str(current.get("stage") or "") != "meet":
             return None
         key = meet_participant_key(
@@ -44162,7 +44172,7 @@ class SchoolDB(LovesDB):
         Args:
             session_id: ``live_class_sessions.id``.
         """
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         view = dict(current.get("student_view") or default_student_view("play"))
         view["media"] = "student"
         view["questions"] = "student"
@@ -53970,7 +53980,7 @@ class SchoolDB(LovesDB):
         session_id = int(live["id"])
         self.open_exit_feedback_for_class(int(class_id))
         try:
-            payload = self.live_session_teacher_state_payload(session_id)
+            payload = self.live_session_teacher_state_for_write(session_id)
         except KeyError:
             payload = {"stage": "play"}
         payload["celebrate"] = True
@@ -54530,7 +54540,7 @@ class SchoolDB(LovesDB):
         Args:
             session_id: Active ``live_class_sessions.id``.
         """
-        current = self.live_session_teacher_state_payload(int(session_id))
+        current = self.live_session_teacher_state_for_write(int(session_id))
         if current.get("groups_configured") and current.get("run_as_group"):
             return
         self.set_live_session_teacher_state(
@@ -58322,8 +58332,8 @@ class SchoolDB(LovesDB):
             PollBudgetExceeded: The poll budget was spent before a later slice.
         """
         token = begin_poll_budget()
-        begin_student_live_build(int(live_session_id), int(class_id))
         try:
+            begin_student_live_build(int(live_session_id), int(class_id))
             return self._fill_student_live_payload(
                 live_session_id,
                 class_id,
@@ -58374,8 +58384,8 @@ class SchoolDB(LovesDB):
             PollBudgetExceeded: The poll budget was spent before a later slice.
         """
         token = begin_poll_budget()
-        begin_student_live_build(int(live_session_id), int(class_id))
         try:
+            begin_student_live_build(int(live_session_id), int(class_id))
             return self._fill_student_live_payload(
                 live_session_id,
                 class_id,
