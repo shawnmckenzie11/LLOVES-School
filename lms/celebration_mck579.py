@@ -98,6 +98,97 @@ class ClassPreview:
     period_id: int = 0
 
 
+@dataclass
+class _CommitClassWork:
+    """Precomputed announce writes for one class (gather runs before the txn)."""
+
+    preview: ClassPreview
+    reuse: dict[str, Any] | None = None
+    backfill: bool = False
+    leaders0: list[dict[str, Any]] | None = None
+    leaders_close: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _leaders_from_winners(winners: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert preview winner payloads to ranking rows for inserts."""
+    return [
+        {
+            "class_id": int(w["class_id"]),
+            "student_id": int(w["student_id"]),
+            "name": str(w.get("name") or ""),
+            "rank": int(w.get("rank") or 1),
+        }
+        for w in winners
+    ]
+
+
+def _class_has_award_periods(school: Any, semester_id: int, class_id: int) -> bool:
+    """True when this class already has at least one award period row."""
+    with school._lock:
+        row = school.conn.execute(
+            """
+            SELECT 1 FROM celebration_award_periods
+            WHERE semester_id = ? AND class_id = ?
+            LIMIT 1
+            """,
+            (int(semester_id), int(class_id)),
+        ).fetchone()
+    return row is not None
+
+
+def _prepare_commit_work(
+    school: Any,
+    *,
+    semester_id: int,
+    previews: list[ClassPreview],
+    course_of: dict[int, str],
+    first_day: date | None,
+    now: datetime,
+    skip_student_ids: set[int],
+    skip_row_uids: set[str],
+) -> list[_CommitClassWork]:
+    """Rank and backfill outside ``BEGIN IMMEDIATE`` so game-show reads stay fast."""
+    work: list[_CommitClassWork] = []
+    for preview in previews:
+        if preview.blocked:
+            continue
+        reuse = _recent_announce_reuse(school, semester_id, preview.class_id, now)
+        if reuse:
+            work.append(_CommitClassWork(preview=preview, reuse=reuse))
+            continue
+        backfill = not _class_has_award_periods(school, semester_id, preview.class_id)
+        leaders_close = _leaders_from_winners(preview.winners)
+        leaders0: list[dict[str, Any]] | None = None
+        if backfill:
+            first_end = _first_period_window_end(school, first_day)
+            first_start = (
+                datetime.combine(first_day, datetime.min.time())
+                if first_day
+                else datetime(2026, 9, 8)
+            )
+            stats0 = gather_class_stats_for_window(
+                school,
+                preview.class_id,
+                course_of.get(preview.class_id, preview.course),
+                window_start=first_start,
+                window_end=datetime.combine(
+                    first_end or date(2026, 10, 1), datetime.max.time()
+                ),
+                period_id=0,
+            )
+            leaders0, _ = rank_with_skip(school, stats0, skip_student_ids, skip_row_uids)
+        work.append(
+            _CommitClassWork(
+                preview=preview,
+                backfill=backfill,
+                leaders0=leaders0,
+                leaders_close=leaders_close,
+            )
+        )
+    return work
+
+
+
 def mck542_correction_applied(school: Any) -> bool:
     """True when a non-reverted MCK-542 apply row exists."""
     try:
@@ -205,11 +296,16 @@ def gather_class_stats_for_window(
         test_ids = set()
     catchup_ids = _catchup_session_ids(school, class_id)
     skip_sessions = test_ids | catchup_ids
-    try:
-        dash = game.dashboard(int(class_id), sort="az", include_test_students=False)
-        dash_cells = dict(dash.get("cells") or {})
-    except Exception:  # noqa: BLE001
-        dash_cells = {}
+    dash_cells: dict[str, dict[str, Any]] = {}
+    for row in score_rows:
+        if str(row.get("session_status") or "") not in COUNTED_SESSION_STATUSES:
+            continue
+        sid = int(row["session_id"])
+        stid = int(row["student_id"])
+        dash_cells[f"{sid}:{stid}"] = {
+            "present": bool(int(row.get("present") or 0)),
+            "points": float(row.get("points") or 0),
+        }
     try:
         session_meta = school.participation_session_meta(int(class_id))
     except Exception:  # noqa: BLE001
@@ -666,31 +762,32 @@ def _commit_announce(
     stamp = now.replace(microsecond=0).isoformat()
     utc_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     opened: list[dict[str, Any]] = []
+    commit_work = _prepare_commit_work(
+        school,
+        semester_id=semester_id,
+        previews=previews,
+        course_of=course_of,
+        first_day=first_day,
+        now=now,
+        skip_student_ids=skip_student_ids,
+        skip_row_uids=skip_row_uids,
+    )
     with school._lock:
         conn = school.conn
         began = not conn.in_transaction
         if began:
             conn.execute("BEGIN IMMEDIATE")
         try:
-            for preview in previews:
-                if preview.blocked:
-                    continue
-                reuse = _recent_announce_reuse(school, semester_id, preview.class_id, now)
+            for item in commit_work:
+                preview = item.preview
+                reuse = item.reuse
                 if reuse:
                     opened.append({**reuse["open"], "reused": True})
                     preview.period_id = int(reuse["closed"]["id"])
                     continue
-                periods_before = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
-                        SELECT id FROM celebration_award_periods
-                        WHERE semester_id = ? AND class_id = ?
-                        """,
-                        (semester_id, preview.class_id),
-                    )
-                ]
-                backfill = not periods_before
+                backfill = item.backfill
+                leaders0 = item.leaders0 or []
+                leaders_close = item.leaders_close
                 closed_period_ids: list[int] = []
 
                 if backfill:
@@ -700,17 +797,6 @@ def _commit_announce(
                         if first_day
                         else datetime(2026, 9, 8)
                     )
-                    stats0 = gather_class_stats_for_window(
-                        school,
-                        preview.class_id,
-                        course_of.get(preview.class_id, preview.course),
-                        window_start=first_start,
-                        window_end=datetime.combine(
-                            first_end or date(2026, 10, 1), datetime.max.time()
-                        ),
-                        period_id=0,
-                    )
-                    leaders0, _ = rank_with_skip(school, stats0, skip_student_ids, skip_row_uids)
                     cur = conn.execute(
                         """
                         INSERT INTO celebration_award_periods
@@ -780,15 +866,7 @@ def _commit_announce(
                     )
                     close_id = int(cur.lastrowid)
 
-                stats = gather_class_stats_for_window(
-                    school,
-                    preview.class_id,
-                    course_of.get(preview.class_id, preview.course),
-                    window_start=award_periods._wall(preview.window_start) or GAP_PERIOD_START,
-                    window_end=now,
-                    period_id=close_id or 0,
-                )
-                leaders, _ = rank_with_skip(school, stats, skip_student_ids, skip_row_uids)
+                leaders = leaders_close
                 conn.execute(
                     """
                     UPDATE celebration_award_periods

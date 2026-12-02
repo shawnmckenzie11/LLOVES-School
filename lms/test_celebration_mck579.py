@@ -233,39 +233,34 @@ class Mck579AnnounceTests(unittest.TestCase):
 
     _three_sections = periods_tests.StartFreshTests._three_sections
 
+    def _enroll_student_in_class(self, student_id: int, class_id: int) -> None:
+        """Move one roster row onto a second section (same ``students`` id and ``row_uid``)."""
+        game = self.school.game
+        with game._lock:
+            game.conn.execute(
+                "UPDATE students SET class_id = ? WHERE id = ?",
+                (int(class_id), int(student_id)),
+            )
+            game.conn.commit()
+
     def test_school_wide_skip_prior_winners_across_classes(self) -> None:
         """A prior Most Engaged winner in another course is skipped school-wide."""
         offerings = self._three_sections()
         mcf_id = self._populate(["Leader", "Runner"], offerings["MCF3M"])
-        mcr_id = self._populate(["Leader", "Runner"], offerings["MCR3U"])
+        mcr_id = self._populate(["Runner"], offerings["MCR3U"])
         mcf = self._ids(mcf_id)
         mcr = self._ids(mcr_id)
         self._at("2026-10-10T12:00:00")
         self._seed_mck542()
         self._log_day(mcf_id, "2026-10-09", [mcf["Leader"]], {mcf["Leader"]: 6})
         self.assertEqual(self._announce(scope="class", class_id=mcf_id).status_code, 200)
-        semester_id = int(self.school.get_active_semester()["id"])
-        period_id = int(
-            self.school.conn.execute(
-                "SELECT id FROM celebration_award_periods WHERE class_id = ? ORDER BY id DESC LIMIT 1",
-                (mcf_id,),
-            ).fetchone()[0]
-        )
-        with self.school._lock:
-            self.school.conn.execute(
-                """
-                INSERT INTO celebration_period_winners
-                    (period_id, class_id, semester_id, student_id, award_key, rank, fp, created_at)
-                VALUES (?, ?, ?, ?, 'engaged', 1, 'test-cross', '2026-10-10T12:00:00')
-                """,
-                (period_id, mcf_id, semester_id, int(mcr["Leader"])),
-            )
-            self.school.conn.commit()
+        leader_id = int(mcf["Leader"])
+        self._enroll_student_in_class(leader_id, mcr_id)
         self._log_day(
             mcr_id,
             "2026-10-13",
-            [mcr["Leader"], mcr["Runner"]],
-            {mcr["Leader"]: 9, mcr["Runner"]: 1},
+            [leader_id, mcr["Runner"]],
+            {leader_id: 9, mcr["Runner"]: 1},
         )
         self._at("2026-10-20T12:00:00")
         preview = preview_announce_classes(
