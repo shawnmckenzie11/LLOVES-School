@@ -12,6 +12,7 @@ from __future__ import annotations
 from routes_common import LaneBlueprint
 from app import (
     AwardTallyBusy,
+    AwardTallyStale,
     AwardTallyShared,
     CELEBRATION_STAFF_COPY,
     DEV_SECRET_KEY,
@@ -21,6 +22,7 @@ from app import (
     Response,
     SCHOOL_NAME,
     STAFF_2FA_MODE_LABELS,
+    ANNOUNCE_FAILED,
     START_FRESH_FAILED,
     TIME_OPTIONS,
     WONDER_COPY,
@@ -113,6 +115,7 @@ from app import (
     staff_invites,
     staff_or_student_scoreboard,
     staff_required,
+    staff_announced_panel_rows,
     start_fresh_award_tally,
     status_payload,
     student_required,
@@ -2294,6 +2297,7 @@ def register_teacher(app, school, shared):
             ),
             celebration_award=build_celebration_board(school)["cards"][0],
             celebration_periods=staff_award_periods(school, int(user["id"])),
+            celebration_announced_rows=staff_announced_panel_rows(school, int(user["id"])),
             celebration_staff_copy=CELEBRATION_STAFF_COPY,
         )
         resp = make_response(html)
@@ -2402,14 +2406,47 @@ def register_teacher(app, school, shared):
             return jsonify({"ok": False, "error": START_FRESH_FAILED}), 500
         return jsonify({"ok": True, "classes": classes})
 
+    @bp.route("/api/staff/celebrations/announce-preview")
+    @staff_required
+    def staff_celebration_announce_preview():
+        """MCK-579: dry-run for the announce dialog (no writes)."""
+        user = current_user()
+        assert user is not None
+        scope = str(request.args.get("scope") or "all").strip().lower()
+        class_id = None
+        if scope == "class":
+            try:
+                class_id = int(request.args.get("class_id") or 0)
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "Pick a class."}), 400
+        elif scope != "all":
+            return jsonify({"ok": False, "error": "Pick all classes or one class."}), 400
+        try:
+            from celebration_mck579 import preview_announce_classes
+        except ImportError:
+            from lms.celebration_mck579 import preview_announce_classes
+
+        try:
+            body = preview_announce_classes(
+                school, teacher_user_id=int(user["id"]), class_id=class_id
+            )
+        except (PermissionError, AwardTallyBusy, AwardTallyShared, ValueError) as exc:
+            status = 409 if isinstance(exc, (AwardTallyBusy, AwardTallyShared)) else 400
+            if isinstance(exc, PermissionError):
+                status = 403
+            return jsonify({"ok": False, "error": str(exc)}), status
+        except Exception:  # noqa: BLE001
+            logger.exception("MCK-579 announce preview failed (user %s)", user.get("id"))
+            return jsonify({"ok": False, "error": ANNOUNCE_FAILED}), 500
+        return jsonify({"ok": True, **body})
+
     @bp.route("/api/staff/celebrations/start-fresh", methods=["POST"])
     @staff_required
     def staff_celebration_start_fresh():
-        """MCK-133: restart the Celebrations award tally from now.
+        """MCK-579: announce winners and open the next award period.
 
         Body ``{"scope": "all"}`` (every class this teacher has this
-        semester) or ``{"scope": "class", "class_id": N}``. Saved
-        attendance and points are kept; only the award tally restarts.
+        semester) or ``{"scope": "class", "class_id": N}``.
         """
         user = current_user()
         assert user is not None
@@ -2431,7 +2468,7 @@ def register_teacher(app, school, shared):
             )
         except PermissionError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 403
-        except (AwardTallyBusy, AwardTallyShared) as exc:
+        except (AwardTallyBusy, AwardTallyShared, AwardTallyStale) as exc:
             return jsonify({"ok": False, "error": str(exc)}), 409
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
@@ -2586,6 +2623,7 @@ def register_teacher(app, school, shared):
         )
         # Reward rows follow the roster row; SQLite can reuse its id (MCK-116).
         school.delete_avatar_reward_grants(class_id, [sid for sid, _ in removed])
+        school.delete_celebration_period_winners(class_id, [sid for sid, _ in removed])
         forget_featured_students(school, class_id, [sid for sid, _ in removed])
         dash["class"] = school.enrich_class(dash["class"])
         return jsonify({"ok": True, "class": dash["class"], "students": dash.get("students")})
@@ -5982,6 +6020,7 @@ def register_teacher(app, school, shared):
             # Saved End-of-class answers carry the name; drop them too.
             school.delete_student_live_result_snapshots(class_id, [student_id])
             school.delete_avatar_reward_grants(class_id, [student_id])
+            school.delete_celebration_period_winners(class_id, [student_id])
             # MCK-116 MED-2: a reused id must not inherit the Shoutout.
             forget_featured_students(school, class_id, [student_id])
             dash["class"] = school.enrich_class(dash["class"])
