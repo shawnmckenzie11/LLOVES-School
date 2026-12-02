@@ -665,7 +665,7 @@ class PostgresEngagementEvents(_Store):
     def ensure_schema(self) -> None:
         from live_presence import ddl_race
 
-        with self.presence._conn() as wrapped:
+        with self.presence._conn(bypass_breaker=True) as wrapped:
             raw = wrapped.connection
             with raw.transaction():
                 raw.execute("SELECT pg_advisory_xact_lock(%s)", (_DDL_LOCK,))

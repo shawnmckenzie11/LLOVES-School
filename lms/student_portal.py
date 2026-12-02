@@ -212,7 +212,11 @@ def resolve_student_live_context(
     """
     token = visit_token_from_request(req)
     if token:
-        resolved = school.resolve_student_visit_token(token, allow_left=True)
+        from auth import resolve_student_visit_token_for_request
+
+        resolved = resolve_student_visit_token_for_request(
+            school, token, allow_left=True
+        )
         if resolved is not None:
             attendee = resolved["attendee"]
             session_row = resolved["session"]

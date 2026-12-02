@@ -2800,18 +2800,26 @@ class PostgresBoardOps(_BoardStore):
         """
         from live_presence import ddl_race
 
+        try:
+            from sentry_db_trace import traced_pg_execute
+        except ImportError:
+            from lms.sentry_db_trace import traced_pg_execute
+
+        board_exec = traced_pg_execute
         statements = [part.strip() for part in _POSTGRES_DDL.split(";") if part.strip()]
-        with self.presence._conn() as wrapped:
+        with self.presence._conn(bypass_breaker=True) as wrapped:
             raw = wrapped.connection
             with raw.transaction():
-                raw.execute("SELECT pg_advisory_xact_lock(%s)", (_BOARD_DDL_LOCK,))
-                found = raw.execute(
+                board_exec("db.pg.board", raw, "SELECT pg_advisory_xact_lock(%s)", (_BOARD_DDL_LOCK,))
+                found = board_exec(
+                    "db.pg.board",
+                    raw,
                     """
                     SELECT column_name
                     FROM information_schema.columns
                     WHERE table_schema = current_schema()
                       AND table_name = 'board_ops'
-                    """
+                    """,
                 ).fetchall()
                 names = set()
                 for row in found:
@@ -2826,20 +2834,20 @@ class PostgresBoardOps(_BoardStore):
                         "board_batches",
                         "board_sessions",
                     ):
-                        raw.execute(f"DROP TABLE IF EXISTS {table}")
+                        board_exec("db.pg.board", raw, f"DROP TABLE IF EXISTS {table}")
                 for statement in statements:
                     sql = statement.strip().rstrip(";")
                     if not sql:
                         continue
-                    raw.execute("SAVEPOINT ddl_step")
+                    board_exec("db.pg.board", raw, "SAVEPOINT ddl_step")
                     try:
-                        raw.execute(sql)
+                        board_exec("db.pg.board", raw, sql)
                     except Exception as exc:
-                        raw.execute("ROLLBACK TO SAVEPOINT ddl_step")
+                        board_exec("db.pg.board", raw, "ROLLBACK TO SAVEPOINT ddl_step")
                         if not ddl_race(exc):
                             raise
                     else:
-                        raw.execute("RELEASE SAVEPOINT ddl_step")
+                        board_exec("db.pg.board", raw, "RELEASE SAVEPOINT ddl_step")
 
     def _refuse_submitted_student(
         self,
@@ -2942,6 +2950,11 @@ def _pg_exec(raw: Any) -> Exec:
         raw: psycopg connection.
     """
 
+    try:
+        from sentry_db_trace import trace_pg_call
+    except ImportError:
+        from lms.sentry_db_trace import trace_pg_call
+
     def exec_(sql: str, params: tuple[Any, ...] = ()) -> Any:
         """Run one statement, translating sqlite placeholders.
 
@@ -2949,6 +2962,12 @@ def _pg_exec(raw: Any) -> Exec:
             sql: SQL with ``?`` placeholders.
             params: Bind values.
         """
-        return raw.execute(sql.replace("?", "%s"), params)
+        statement = sql.replace("?", "%s")
+
+        def run() -> Any:
+            """Execute on the board Postgres connection."""
+            return raw.execute(statement, params)
+
+        return trace_pg_call("db.pg.board", "execute", run)
 
     return exec_

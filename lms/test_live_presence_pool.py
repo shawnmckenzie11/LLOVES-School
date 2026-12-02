@@ -102,7 +102,20 @@ def _bare_store(connect: Any) -> LivePresenceStore:
     store._ping_at = 0.0
     store._ping_ok = False
     store._closed = False
-    store._connect = connect  # type: ignore[method-assign]
+    store._breaker_lock = threading.Lock()
+    store._breaker_open = False
+    store._breaker_open_until = 0.0
+    store._probe_in_flight = False
+    store._probe_owner = None
+    store._probe_lease_until = 0.0
+    store._consecutive_connect_fails = 0
+    store._recent_connect_fail_at = []
+
+    def _connect_wrapper(*_args: Any, **_kwargs: Any) -> Any:
+        """Ignore breaker kwargs used by ``_conn``."""
+        return connect()
+
+    store._connect = _connect_wrapper  # type: ignore[method-assign]
     return store
 
 
@@ -217,6 +230,17 @@ class _DownPresence:
             attendee_id: Ignored primary key.
         """
         del attendee_id
+        raise LivePresenceUnavailable("live presence store unavailable")
+
+    def get_by_ids(
+        self, attendee_ids: list[int] | tuple[int, ...]
+    ) -> dict[str, Any]:
+        """Fail the roster overlay batch.
+
+        Args:
+            attendee_ids: Ignored primary keys.
+        """
+        del attendee_ids
         raise LivePresenceUnavailable("live presence store unavailable")
 
     def get_by_token(self, token: str) -> dict[str, Any]:

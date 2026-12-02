@@ -1601,7 +1601,9 @@ def register_live(app, school, shared):
                     raise
                 note_presence_blip("student live heartbeat skipped")
                 if as_json:
-                    return jsonify(
+                    from live_presence import presence_retry_after_seconds
+
+                    response = jsonify(
                         {
                             "ok": True,
                             "error": "state unavailable",
@@ -1609,6 +1611,8 @@ def register_live(app, school, shared):
                             "retry": True,
                         }
                     )
+                    response.headers["Retry-After"] = str(presence_retry_after_seconds())
+                    return response
                 # HTML reload keeps the session page. Ending the class here
                 # would log the student out because Postgres blinked.
                 return None
@@ -1733,7 +1737,11 @@ def register_live(app, school, shared):
         of truth after this redirect.
         """
         try:
-            resolved = school.resolve_student_visit_token(token, allow_left=True)
+            from auth import resolve_student_visit_token_for_request
+
+            resolved = resolve_student_visit_token_for_request(
+                school, token, allow_left=True
+            )
             attendee = (
                 school.touch_live_session_heartbeat(token)
                 if resolved is not None
@@ -1923,7 +1931,11 @@ def register_live(app, school, shared):
         """
         presented = explicit_visit_token_from_request() or rejoin_token_from_cookie()
         if presented:
-            resolved = school.resolve_student_visit_token(presented, allow_left=True)
+            from auth import resolve_student_visit_token_for_request
+
+            resolved = resolve_student_visit_token_for_request(
+                school, presented, allow_left=True
+            )
             if resolved is None:
                 return _code_box_refusal()
             if row is not None and not _exit_feedback_visit_matches(row, resolved):
@@ -5885,6 +5897,13 @@ def register_live(app, school, shared):
             return jsonify({"ok": False, "error": str(exc)}), 403
         except (KeyError, ValueError, FileNotFoundError) as exc:
             return _json_error(exc)
+        except Exception as exc:
+            from app import live_presence_board_retry
+
+            busy = live_presence_board_retry(exc)
+            if busy is not None:
+                return busy
+            raise
         return jsonify(reply)
 
     def _teacher_formative_session(session_id: int):
@@ -6011,6 +6030,13 @@ def register_live(app, school, shared):
         body = {"ok": False, "error": str(exc)}
         if getattr(exc, "stale_run", False):
             body["stale_run"] = True
+        if status == 503:
+            body["retry"] = True
+            from live_presence import presence_retry_after_seconds
+
+            response = jsonify(body)
+            response.headers["Retry-After"] = str(presence_retry_after_seconds())
+            return response, status
         return jsonify(body), status
 
     @bp.route(
@@ -6102,6 +6128,13 @@ def register_live(app, school, shared):
             return board_write_closed(exc)
         except QuestionBoardError as exc:
             return _question_board_error(exc)
+        except Exception as exc:
+            from app import live_presence_board_retry
+
+            busy = live_presence_board_retry(exc)
+            if busy is not None:
+                return busy
+            raise
         return jsonify({"ok": True})
 
     @bp.route(
@@ -6322,6 +6355,13 @@ def register_live(app, school, shared):
             return board_write_closed(exc)
         except QuestionBoardError as exc:
             return _question_board_error(exc)
+        except Exception as exc:
+            from app import live_presence_board_retry
+
+            busy = live_presence_board_retry(exc)
+            if busy is not None:
+                return busy
+            raise
         return jsonify(reply)
 
     @bp.route(
@@ -6884,6 +6924,13 @@ def register_live(app, school, shared):
                 return jsonify({"ok": False, "error": str(exc)}), 403
             except (KeyError, ValueError, FileNotFoundError) as exc:
                 return _json_error(exc)
+            except Exception as exc:
+                from app import live_presence_board_retry
+
+                busy = live_presence_board_retry(exc)
+                if busy is not None:
+                    return busy
+                raise
             return jsonify(reply)
         student_id, rejected = _student_for_board(session_id)
         if rejected is not None:
@@ -6922,6 +6969,13 @@ def register_live(app, school, shared):
             return jsonify({"ok": False, "error": str(exc)}), 403
         except (KeyError, ValueError, FileNotFoundError) as exc:
             return _json_error(exc)
+        except Exception as exc:
+            from app import live_presence_board_retry
+
+            busy = live_presence_board_retry(exc)
+            if busy is not None:
+                return busy
+            raise
         return jsonify(reply)
 
     @bp.route("/api/classes/<int:class_id>/participation/modules/begin", methods=["POST"])

@@ -24,7 +24,24 @@ Student `/api/student/state` and `/api/student/heartbeat` both call `touch_live_
 
 Connections use autocommit and `prepare_threshold=None` so Fly's PgBouncer transaction pool (the URL `fly mpg attach` injects) does not break on prepared statements.
 
-The app pool is LIFO inside each gunicorn worker. Production is 4 workers × 8 threads on one 1 GB machine (`lms/serve_capacity.py`). The pool matches 8 connections per worker so board reads and heartbeats are not capped at four seats. When the pool is still saturated, board delta GETs return HTTP 503 with ``Retry-After``; live ``/state`` polls return retry JSON. A connection that has not run a query for 15 seconds is closed and replaced. That is shorter than PgBouncer `client_idle_timeout`, which otherwise answers the next poll with `ProtocolViolation: client_idle_timeout` and `LivePresenceUnavailable`. If a dead socket still gets checked out, that one statement is retried on a new connection. `tcp_user_timeout` is 8 seconds so a silent socket cannot hold a thread until the 120s worker timeout.
+### Connect breaker (MCK-590)
+
+Each `LivePresenceStore` keeps a breaker on **fresh** `psycopg.connect` calls (reused idle pool connections do not reset it). After enough dial failures the circuit opens so polls fail fast instead of queuing on serial TCP timeouts. Boot DDL, schema ensure, and active-session backfill bypass the breaker.
+
+| Variable | Default | Meaning |
+|--|--|--|
+| `LIVE_PG_BREAKER_ENABLED` | `1` | Set `0` / `false` / `off` to disable the breaker (old dial behaviour). Requires a Fly machine restart. |
+| `LIVE_PG_FORCE_OPEN` | unset | Set `1` to force the breaker open for testing or emergency drain (hot paths refuse pooled checkouts too). Requires a Fly restart. Boot DDL still dials Postgres with ``bypass_breaker=True``; a machine restart does not come up while Postgres is unreachable, even with this flag set. |
+| `LIVE_PG_CONNECT_TIMEOUT` | `2` | Whole seconds for `connect_timeout`. libpq truncates to whole seconds and floors below 2 (for example `1.5` becomes `2`); the app logs a one-time warning when the env value is not already an integer ≥ 2. |
+| `LIVE_PG_BREAKER_COOLDOWN_S` | `20` | Open-circuit seconds (clamped 15–30) before one half-open probe. |
+
+The breaker trips after **three consecutive** dial failures or **two within ten seconds**. Only connect-phase errors count (timeout, refused, operational dial failures). Query errors such as `UniqueViolation` and pool-busy waits do not trip it. While open, callers get the same retry or degrade paths as today (`LivePresenceCircuitOpen` is a `LivePresenceUnavailable` subclass). Board reads and writes return HTTP 503 with `{retry: true}` and `Retry-After`. End Class propagates presence failures so a teacher can retry instead of seeing success while Postgres still shows the session active.
+
+Stale sweeps, roster overlay, and explicit Leave treat a Postgres blip as **not** absence. End-class attendance ids come from sqlite `live_session_attendees`, not Postgres `left_at`.
+
+The presence pool is shared with live boards (`PostgresBoardOps`) and visit-token heartbeats. Login, class PIN, and catch-up link validation use sqlite and do not use this pool.
+
+The app pool is LIFO inside each gunicorn worker. Production is 4 workers × 8 threads on one 1 GB machine (`lms/serve_capacity.py`). The pool matches 8 connections per worker so board reads and heartbeats are not capped at four seats. When the pool is still saturated, board delta GETs return HTTP 503 with ``Retry-After``; live ``/state`` polls return retry JSON. A connection that has not run a query for 15 seconds is closed and replaced. That is shorter than PgBouncer `client_idle_timeout`, which otherwise answers the next poll with `ProtocolViolation: client_idle_timeout` and `LivePresenceUnavailable`. If a dead socket still gets checked out, that one statement is retried on a new connection unless the connect breaker is open. `tcp_user_timeout` is 8 seconds so a silent socket cannot hold a thread until the 120s worker timeout.
 
 Student `/api/student/state` checks the visit token before the view. That gate, landing auto-resume, and staff `/state` turn a presence blip into a JSON retry or the last sqlite roster. They do not render Flask's HTML 500. `/health` reads the cached presence label and does not ping. The idle-timeout recycle stays. A later hang was accepted sockets filling a 1×2 worker (`worker_connections` default 1000). The image command is 4 workers × 8 threads, timeout 120, keepalive 0, 32 connections per worker, and listen backlog 64. For 8 seconds after a gunicorn worker loads, `/state` is retry JSON so a restart backlog cannot pin the threads. `/health` is not part of that shed. A soft `fly machines restart` under live polls still re-attaches before workers serve; recovery is a fresh launch (`fly machines update`) or an image deploy. See `lms/DEPLOY.md`.
 
@@ -49,6 +66,8 @@ curl -s https://alc.mckenzian.com/health
 Expect `"live_presence": "postgres"`. Until that curl says so, alc is still the sqlite hot path (WAL, autocommit, shared process lock).
 
 ## Local / CI
+
+Shard 3 runs `test_live_presence_load` against the job Postgres service on `LIVE_PRESENCE_TEST_URL`.
 
 ```bash
 python3 -m unittest lms.test_live_presence_load -v

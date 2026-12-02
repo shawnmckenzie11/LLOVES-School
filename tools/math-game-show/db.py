@@ -787,11 +787,26 @@ class GameShowDB:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        factory: type[sqlite3.Connection] = sqlite3.Connection
+        _gameshow_sqlite_factory = None
+        try:
+            from sentry_db_trace import gameshow_sqlite_connection_factory as _gameshow_sqlite_factory
+        except ImportError:
+            try:
+                from lms.sentry_db_trace import (
+                    gameshow_sqlite_connection_factory as _gameshow_sqlite_factory,
+                )
+            except ImportError:
+                _gameshow_sqlite_factory = None
+        if _gameshow_sqlite_factory is not None:
+            factory = _gameshow_sqlite_factory()
+
         self.conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
             timeout=30,
             isolation_level=None,
+            factory=factory,
         )
         self._configure_sqlite(self.conn)
         self.conn.executescript(SCHEMA)
@@ -1986,7 +2001,7 @@ class GameShowDB:
                 return None
             self.conn.commit()
             self._forget_team_index(class_id=int(class_id))
-        return self.game_state(int(class_id))
+        return self._return_game_state(int(class_id))
 
     def _late_join_teams_unlocked(
         self, game_id: int, *, named_only: bool
@@ -2214,7 +2229,7 @@ class GameShowDB:
             if student is None:
                 raise KeyError(f"student {student_id}")
             if self._student_is_test_locked(int(student_id)):
-                return self.game_state(class_id, game_id=int(game["id"]))
+                return self._return_game_state(class_id, game_id=int(game["id"]))
             game_id = int(game["id"])
             session_id = int(game["session_id"])
             already = self.conn.execute(
@@ -2234,7 +2249,7 @@ class GameShowDB:
             ).fetchone()
             if already is not None:
                 # Already on a team (on-time or previously admitted) — no-op.
-                return self.game_state(class_id, game_id=game_id)
+                return self._return_game_state(class_id, game_id=game_id)
 
             teams = self._late_join_teams_unlocked(game_id, named_only=False)
             if not teams:
@@ -2283,7 +2298,7 @@ class GameShowDB:
             self._snapshot_team_lock_unlocked(int(class_id))
             self.conn.commit()
             self._forget_team_index(class_id=int(class_id))
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def get_mood(
         self,
@@ -3865,7 +3880,7 @@ class GameShowDB:
                     if set_current:
                         self._set_current_class(class_id)
                     self.conn.commit()
-                    return self.game_state(class_id, game_id=int(existing["id"]))
+                    return self._return_game_state(class_id, game_id=int(existing["id"]))
                 self._discard_setup_unlocked(existing)
             self._set_scoreboard_game(None)
             if set_current:
@@ -3914,7 +3929,7 @@ class GameShowDB:
             )
             game_id = int(cur.lastrowid)
             self.conn.commit()
-        return self.game_state(class_id, game_id=game_id)
+        return self._return_game_state(class_id, game_id=game_id)
 
     def set_meeting_date(
         self,
@@ -3980,7 +3995,7 @@ class GameShowDB:
                 (meeting.isoformat(), header, game["session_id"]),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def cancel_setup(self, class_id: int) -> dict[str, Any]:
         """Abort setup or Quit a live game without keeping scores.
@@ -4127,7 +4142,7 @@ class GameShowDB:
             self._write_attendance_unlocked(game, present_set)
             if self._named_teams_exist_locked(int(game["id"])):
                 self.conn.commit()
-                return self.game_state(class_id)
+                return self._return_game_state(class_id)
             # No fixed setup exists yet, so stale partial buckets may be reset.
             self.conn.execute(
                 "DELETE FROM game_memberships WHERE game_id = ?", (game["id"],)
@@ -4142,7 +4157,7 @@ class GameShowDB:
                 "UPDATE games SET status = 'teams' WHERE id = ?", (game["id"],)
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def _write_attendance_unlocked(
         self, game: sqlite3.Row, present_set: set[int]
@@ -4689,7 +4704,7 @@ class GameShowDB:
                     continue
                 self._add_live_credit_unlocked(session_id, sid, key, n)
             self.conn.commit()
-        return self.game_state(int(class_id))
+        return self._return_game_state(int(class_id))
 
     def attendance_score_rows(self, class_id: int) -> dict[str, list[dict[str, Any]]]:
         """Session meeting rows and present flags for the week grid.
@@ -4762,7 +4777,7 @@ class GameShowDB:
                 "UPDATE games SET status = ? WHERE id = ?", (status, game["id"])
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def assign_teams(
         self,
@@ -4878,7 +4893,7 @@ class GameShowDB:
 
             run_key = active_live_run_key(self.conn, int(class_id))
             if run_key:
-                state = self.game_state(int(class_id))
+                state = self._build_game_state_uncached(int(class_id))
                 record_assignments_from_state(
                     self.conn,
                     class_id=int(class_id),
@@ -4888,7 +4903,7 @@ class GameShowDB:
                 )
             self.conn.commit()
         self._forget_team_index(class_id=int(class_id))
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def rename_teams(
         self,
@@ -4942,7 +4957,7 @@ class GameShowDB:
                     (game_id,),
                 )
                 self.conn.commit()
-                return self.game_state(class_id)
+                return self._return_game_state(class_id)
             assert plan is not None
             going_live = game["status"] != "live"
             if going_live:
@@ -4980,7 +4995,7 @@ class GameShowDB:
                 )
             self._set_scoreboard_game(game_id)
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def _clear_team_name_poll_unlocked(self, game_id: int) -> None:
         """Drop proposals and votes for one game. Caller holds the lock."""
@@ -5350,7 +5365,7 @@ class GameShowDB:
                 (started_at, duration_sec, int(game["id"])),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def mark_meet_teams_phase(self, class_id: int) -> None:
         """Show the Meet the Teams prompt without writing the countdown.
@@ -5450,7 +5465,7 @@ class GameShowDB:
                 (self._now(), minutes_i * 60, int(game["id"])),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def stop_session_timer(self, class_id: int) -> dict[str, Any]:
         """Clear the session countdown to idle and release teacher hold.
@@ -5481,7 +5496,7 @@ class GameShowDB:
                 (int(game["id"]),),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def pause_round_timer(self, class_id: int) -> dict[str, Any]:
         """Freeze the active Meet / round countdown at its remaining time.
@@ -5516,7 +5531,7 @@ class GameShowDB:
                 (max(0, remaining), int(game["id"])),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def resume_round_timer(self, class_id: int) -> dict[str, Any]:
         """Resume a paused Meet / round countdown from frozen remaining.
@@ -5548,7 +5563,7 @@ class GameShowDB:
                 (self._now(), int(game["id"])),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def set_paused_timer_minutes(self, class_id: int, minutes: int) -> dict[str, Any]:
         """Set remaining session/Meet countdown to N integer minutes while paused.
@@ -5585,7 +5600,7 @@ class GameShowDB:
                 (minutes_i * 60, int(game["id"])),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def start_anticipation(self, class_id: int) -> dict[str, Any]:
         """Signal the live overlay to run the pre-rounds anticipation sequence.
@@ -5623,7 +5638,7 @@ class GameShowDB:
                 (started_at, duration_sec, int(game["id"])),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def _game_is_individual_tracking(self, game_id: int) -> bool:
         """True when the game has a single Class team (individual tracking).
@@ -5690,7 +5705,7 @@ class GameShowDB:
         with self._lock:
             game = self._game_row(class_id)
             if str(game["status"] or "") == "live":
-                return self.game_state(class_id)
+                return self._return_game_state(class_id)
             if game["status"] not in {"names", "rounds"}:
                 raise ValueError("Set up rounds after teams are created")
             n_teams = self.conn.execute(
@@ -5726,7 +5741,7 @@ class GameShowDB:
             # Team game scoreboard only — individual Class tracking stays off ESPN.
             self._set_scoreboard_game(None if individual else int(game["id"]))
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def start_ungamified_live(
         self, class_id: int, *, go_live: bool = True
@@ -5749,11 +5764,11 @@ class GameShowDB:
         with self._lock:
             game = self._game_row(class_id)
             if go_live and game["status"] == "live":
-                return self.game_state(class_id, game_id=int(game["id"]))
+                return self._return_game_state(class_id, game_id=int(game["id"]))
             if not go_live and game["status"] == "rounds" and self._game_is_individual_tracking(
                 int(game["id"])
             ):
-                return self.game_state(class_id, game_id=int(game["id"]))
+                return self._return_game_state(class_id, game_id=int(game["id"]))
             if game["status"] not in {"attendance", "teams", "names", "rounds"}:
                 raise ValueError("Start scoring after attendance is marked")
             session_id = int(game["session_id"])
@@ -5849,7 +5864,7 @@ class GameShowDB:
                 )
             self._set_scoreboard_game(None)
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def add_late_student(
         self,
@@ -5935,7 +5950,7 @@ class GameShowDB:
             )
             self._snapshot_team_lock_unlocked(int(class_id))
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def start_round(self, class_id: int, round_number: int) -> dict[str, Any]:
         """Advance the live game to the next configured round.
@@ -5977,7 +5992,7 @@ class GameShowDB:
                 (target, started_at, duration_sec, int(game["id"])),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def append_and_start_round(
         self, class_id: int, round_spec: dict[str, Any]
@@ -6033,7 +6048,7 @@ class GameShowDB:
                 ),
             )
             self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def _append_log(self, session_id: int, record: dict[str, Any]) -> Path:
         """Append one JSONL scoring action under ``data/logs/``.
@@ -6394,7 +6409,7 @@ class GameShowDB:
             )
             if commit:
                 self.conn.commit()
-        return self.game_state(class_id)
+        return self._return_game_state(class_id)
 
     def end_game(
         self, class_id: int, meeting_date: date | None = None
@@ -6458,6 +6473,7 @@ class GameShowDB:
                 "SELECT starts_at FROM sessions WHERE id = ?", (session_id,)
             ).fetchone()
             ended_day = str(sess["starts_at"])[:10] if sess else None
+        self._invalidate_student_game_memo(int(class_id), int(game_id))
         return {
             "ok": True,
             "class_id": class_id,
@@ -6473,10 +6489,46 @@ class GameShowDB:
         ``points_r1`` / ``points_r2`` / ``points_r3`` for the teacher Now
         triple. Team-only ESPN buckets are not in those fields.
 
+        During a student ``/state`` build, memo hits return a cached
+        payload by reference. Treat it as read-only (no in-place mutation).
+
         Args:
             class_id: Classes primary key.
             game_id: Optional specific game (including just-ended).
         """
+        try:
+            from student_live_build_cache import memoized_game_state
+        except ImportError:
+            from lms.student_live_build_cache import memoized_game_state
+
+        return memoized_game_state(
+            int(class_id),
+            game_id,
+            lambda: self._build_game_state_uncached(class_id, game_id),
+        )
+
+
+    def _invalidate_student_game_memo(
+        self, class_id: int, game_id: int | None = None
+    ) -> None:
+        """Drop in-flight student ``game_state`` memo entries after a write."""
+        try:
+            from student_live_build_cache import invalidate_game_state
+        except ImportError:
+            from lms.student_live_build_cache import invalidate_game_state
+        invalidate_game_state(int(class_id), game_id)
+
+    def _return_game_state(
+        self, class_id: int, game_id: int | None = None
+    ) -> dict[str, Any]:
+        """Return fresh ``game_state`` after a mutation."""
+        self._invalidate_student_game_memo(int(class_id), game_id)
+        return self.game_state(class_id, game_id)
+
+    def _build_game_state_uncached(
+        self, class_id: int, game_id: int | None = None
+    ) -> dict[str, Any]:
+        """Build ``game_state`` without the per-student-poll memo (MCK-599)."""
         cls = self.get_class(class_id)
         with self._lock:
             game = dict(self._game_row(class_id, game_id=game_id))

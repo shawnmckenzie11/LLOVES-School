@@ -36,6 +36,12 @@ _MAX_IDLE_SECONDS = 15.0
 _TCP_USER_TIMEOUT_MS = 8000
 _POOL_WAIT_SECONDS = 2.0
 _PRESENCE_LOG_INTERVAL_S = 10.0
+_DEFAULT_CONNECT_TIMEOUT_S = 2
+_MIN_CONNECT_TIMEOUT_S = 2
+_DEFAULT_BREAKER_COOLDOWN_S = 20.0
+_MIN_BREAKER_COOLDOWN_S = 15.0
+_MAX_BREAKER_COOLDOWN_S = 30.0
+_BREAKER_FAIL_WINDOW_S = 10.0
 _RECONNECTABLE_ERRORS = frozenset(
     {
         "ProtocolViolation",
@@ -100,7 +106,13 @@ def ddl_race(exc: BaseException) -> bool:
     return str(code or "") in {"23505", "42P07", "42710"}
 
 
-def apply_locked_ddl(raw: Any, statements: list[str], lock_id: int) -> None:
+def apply_locked_ddl(
+    raw: Any,
+    statements: list[str],
+    lock_id: int,
+    *,
+    trace_base: str = "db.pg.presence",
+) -> None:
     """Run DDL under ``pg_advisory_xact_lock``.
 
     Statements are ``CREATE ... IF NOT EXISTS``, so a second call changes
@@ -111,22 +123,29 @@ def apply_locked_ddl(raw: Any, statements: list[str], lock_id: int) -> None:
         raw: psycopg connection that supports ``transaction()``.
         statements: SQL statements, one each.
         lock_id: Advisory lock key, distinct per schema.
+        trace_base: Static Sentry span label for executes in this DDL pass.
     """
+    try:
+        from sentry_db_trace import traced_pg_execute
+    except ImportError:
+        from lms.sentry_db_trace import traced_pg_execute
+
+    execute = traced_pg_execute
     with raw.transaction():
-        raw.execute("SELECT pg_advisory_xact_lock(%s)", (int(lock_id),))
+        execute(trace_base, raw, "SELECT pg_advisory_xact_lock(%s)", (int(lock_id),))
         for statement in statements:
             sql = statement.strip().rstrip(";")
             if not sql:
                 continue
-            raw.execute("SAVEPOINT ddl_step")
+            execute(trace_base, raw, "SAVEPOINT ddl_step")
             try:
-                raw.execute(sql)
+                execute(trace_base, raw, sql)
             except Exception as exc:
-                raw.execute("ROLLBACK TO SAVEPOINT ddl_step")
+                execute(trace_base, raw, "ROLLBACK TO SAVEPOINT ddl_step")
                 if not ddl_race(exc):
                     raise
             else:
-                raw.execute("RELEASE SAVEPOINT ddl_step")
+                execute(trace_base, raw, "RELEASE SAVEPOINT ddl_step")
 
 
 class LivePresenceUnavailable(Exception):
@@ -136,6 +155,201 @@ class LivePresenceUnavailable(Exception):
     JSON retry the sqlite lock path already uses, so the browser keeps
     the last Artifact frame.
     """
+
+
+class LivePresenceCircuitOpen(LivePresenceUnavailable):
+    """The per-store connect breaker is open; dial was skipped."""
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a positive float from the environment.
+
+    Args:
+        name: Variable name.
+        default: Value when unset or invalid.
+
+    Returns:
+        Parsed seconds or count.
+    """
+    import os
+
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read a positive integer from the environment.
+
+    Args:
+        name: Variable name.
+        default: Value when unset or invalid.
+
+    Returns:
+        Parsed whole number.
+    """
+    import os
+
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def presence_breaker_enabled() -> bool:
+    """Return whether the per-store Postgres connect breaker is active.
+
+    Returns:
+        False only when ``LIVE_PG_BREAKER_ENABLED`` is ``0``/``false``/``off``.
+    """
+    import os
+
+    raw = os.getenv("LIVE_PG_BREAKER_ENABLED", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def presence_force_open() -> bool:
+    """When set, every ``_connect`` fails fast through the breaker path.
+
+    Returns:
+        True when ``LIVE_PG_FORCE_OPEN`` is ``1``/``true``/``on``.
+    """
+    import os
+
+    raw = os.getenv("LIVE_PG_FORCE_OPEN", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+_CONNECT_TIMEOUT_WARNED = False
+
+
+def presence_connect_timeout_seconds() -> int:
+    """Whole seconds for ``psycopg.connect(connect_timeout=…)``.
+
+    libpq floors at 2 seconds.
+
+    Returns:
+        ``LIVE_PG_CONNECT_TIMEOUT``, default 2, minimum 2.
+    """
+    global _CONNECT_TIMEOUT_WARNED
+    import os
+
+    raw = os.getenv("LIVE_PG_CONNECT_TIMEOUT", "").strip()
+    used = max(
+        _MIN_CONNECT_TIMEOUT_S,
+        _env_int("LIVE_PG_CONNECT_TIMEOUT", _DEFAULT_CONNECT_TIMEOUT_S),
+    )
+    if raw and not _CONNECT_TIMEOUT_WARNED:
+        warn = False
+        try:
+            parsed = float(raw)
+            if parsed < _MIN_CONNECT_TIMEOUT_S or abs(parsed - used) > 0.001:
+                warn = True
+        except ValueError:
+            warn = True
+        if warn:
+            logger.warning(
+                "LIVE_PG_CONNECT_TIMEOUT=%r uses connect_timeout=%s "
+                "(libpq requires a whole number, minimum %s)",
+                raw,
+                used,
+                _MIN_CONNECT_TIMEOUT_S,
+            )
+        _CONNECT_TIMEOUT_WARNED = True
+    return used
+
+
+def presence_connect_cooldown_seconds() -> float:
+    """Open-circuit cooldown after the breaker trips.
+
+    Returns:
+        ``LIVE_PG_BREAKER_COOLDOWN_S``, clamped to 15–30, default 20.
+    """
+    value = _env_float("LIVE_PG_BREAKER_COOLDOWN_S", _DEFAULT_BREAKER_COOLDOWN_S)
+    return min(_MAX_BREAKER_COOLDOWN_S, max(_MIN_BREAKER_COOLDOWN_S, value))
+
+
+def presence_retry_after_seconds() -> int:
+    """HTTP ``Retry-After`` hint while the connect breaker is open.
+
+    The value jitters within ±25% of the configured open cooldown so
+    clients do not realign on the same second.
+
+    Returns:
+        Whole seconds, at least 1.
+    """
+    import random
+
+    base = max(1, int(round(presence_connect_cooldown_seconds())))
+    low = max(1, int(round(base * 0.75)))
+    high = max(low, int(round(base * 1.25)))
+    return random.randint(low, high)
+
+
+def _note_breaker_transition(state: str, detail: str) -> None:
+    """Log and breadcrumb a breaker state change once.
+
+    Args:
+        state: ``open``, ``half_open``, or ``closed``.
+        detail: Short reason with no secrets.
+    """
+    logger.warning("live presence connect breaker %s: %s", state, detail)
+    try:
+        import sentry_sdk
+
+        sentry_sdk.add_breadcrumb(
+            category="live_presence",
+            message=f"connect breaker {state}",
+            level="warning",
+            data={"detail": detail},
+        )
+    except Exception:
+        return
+
+
+def reset_connect_breaker_for_tests(store: "LivePresenceStore | None" = None) -> None:
+    """Reset a store breaker in tests. Deprecated no-op without a store."""
+    if store is not None:
+        store.reset_connect_breaker_for_tests()
+
+
+def connect_breaker_is_open(store: "LivePresenceStore") -> bool:
+    """Return whether ``store`` would fail fast on a fresh connect.
+
+    Args:
+        store: Live presence pool.
+    """
+    return store.connect_breaker_is_open()
+
+
+def _is_connect_phase_error(exc: BaseException) -> bool:
+    """True for dial failures that may trip the breaker.
+
+    Args:
+        exc: Error raised from ``psycopg.connect`` or its immediate setup.
+    """
+    name = type(exc).__name__
+    if name in {
+        "ConnectionTimeout",
+        "ConnectionDoesNotExist",
+        "ConnectionFailure",
+        "ConnectionException",
+        "OperationalError",
+        "InterfaceError",
+        "SqlclientUnableToEstablishSqlconnection",
+    }:
+        return True
+    text = str(exc).lower()
+    return "connection refused" in text or "could not connect" in text
 
 
 def note_presence_blip(detail: str) -> None:
@@ -192,7 +406,16 @@ class _PresenceConnection:
             or when the error is not a dropped connection.
         """
         try:
+            from sentry_db_trace import trace_pg_call
+        except ImportError:
+            from lms.sentry_db_trace import trace_pg_call
+
+        def run() -> Any:
+            """Execute on the checked-out connection."""
             return self.connection.execute(query, params, **kwargs)
+
+        try:
+            return trace_pg_call("db.pg.presence", "execute", run)
         except Exception as exc:
             if self._retried or not _is_reconnectable(exc):
                 raise
@@ -200,8 +423,15 @@ class _PresenceConnection:
             note_presence_blip(f"recycled dead connection ({type(exc).__name__})")
             self._store._close_quietly(self.connection)
             self.connection = None
+            if self._store.connect_breaker_is_open():
+                raise LivePresenceCircuitOpen("circuit open")
             self.connection = self._store._connect()
-            return self.connection.execute(query, params, **kwargs)
+
+            def retry() -> Any:
+                """Execute on a fresh connection after a pooler drop."""
+                return self.connection.execute(query, params, **kwargs)
+
+            return trace_pg_call("db.pg.presence", "execute", retry)
 
 
 def resolve_live_database_url(explicit: str | None = None) -> str:
@@ -322,7 +552,127 @@ class LivePresenceStore:
         self._ping_at = 0.0
         self._ping_ok = False
         self._closed = False
+        self._breaker_lock = threading.Lock()
+        self._breaker_open = False
+        self._breaker_open_until = 0.0
+        self._probe_in_flight = False
+        self._probe_owner: int | None = None
+        self._probe_lease_until = 0.0
+        self._consecutive_connect_fails = 0
+        self._recent_connect_fail_at: list[float] = []
         self.ensure_schema()
+
+    def connect_breaker_is_open(self) -> bool:
+        """Return whether fresh connects would fail fast."""
+        if presence_force_open():
+            return True
+        if not presence_breaker_enabled():
+            return False
+        if self._breaker_open and time.monotonic() < self._breaker_open_until:
+            return True
+        return self._probe_in_flight
+
+    def reset_connect_breaker_for_tests(self) -> None:
+        """Return the store breaker to closed. Tests only."""
+        with self._breaker_lock:
+            self._breaker_open = False
+            self._breaker_open_until = 0.0
+            self._probe_in_flight = False
+            self._probe_owner = None
+            self._probe_lease_until = 0.0
+            self._consecutive_connect_fails = 0
+            self._recent_connect_fail_at.clear()
+
+    def _breaker_trip_open(self, detail: str) -> None:
+        """Open the circuit after trip thresholds are met."""
+        now = time.monotonic()
+        with self._breaker_lock:
+            was_open = self._breaker_open and now < self._breaker_open_until
+            self._breaker_open = True
+            self._breaker_open_until = now + presence_connect_cooldown_seconds()
+            if not was_open:
+                _note_breaker_transition("open", detail)
+
+    def _breaker_record_connect_failure(self, detail: str) -> None:
+        """Count one dial failure and trip when thresholds are met."""
+        if not presence_breaker_enabled() or presence_force_open():
+            return
+        now = time.monotonic()
+        with self._breaker_lock:
+            self._consecutive_connect_fails += 1
+            self._recent_connect_fail_at.append(now)
+            cutoff = now - _BREAKER_FAIL_WINDOW_S
+            self._recent_connect_fail_at = [
+                stamp for stamp in self._recent_connect_fail_at if stamp >= cutoff
+            ]
+            recent = len(self._recent_connect_fail_at)
+            trip = self._consecutive_connect_fails >= 3 or recent >= 2
+        if trip:
+            self._breaker_trip_open(detail)
+
+    def _breaker_record_connect_success(self) -> None:
+        """Close the circuit after a fresh dial succeeds."""
+        if not presence_breaker_enabled():
+            return
+        with self._breaker_lock:
+            was_open = self._breaker_open
+            self._consecutive_connect_fails = 0
+            self._recent_connect_fail_at.clear()
+            self._breaker_open = False
+            self._breaker_open_until = 0.0
+            if was_open:
+                _note_breaker_transition("closed", "connect ok")
+
+    def _breaker_acquire_probe(self) -> int | None:
+        """Reserve the single half-open probe slot.
+
+        Returns:
+            Owning thread id when this thread must release in ``finally``,
+            else ``None``.
+        """
+        if not presence_breaker_enabled() or presence_force_open():
+            return None
+        now = time.monotonic()
+        owner = threading.get_ident()
+        with self._breaker_lock:
+            if self._probe_in_flight and now > self._probe_lease_until:
+                self._probe_in_flight = False
+                self._probe_owner = None
+            if not self._breaker_open:
+                return None
+            if now < self._breaker_open_until:
+                raise LivePresenceCircuitOpen("circuit open")
+            if self._probe_in_flight:
+                raise LivePresenceCircuitOpen("circuit open")
+            self._probe_in_flight = True
+            self._probe_owner = owner
+            self._probe_lease_until = now + presence_connect_timeout_seconds() + 1
+            _note_breaker_transition("half_open", "probe dial")
+            return owner
+
+    def _breaker_release_probe(self, owner: int | None) -> None:
+        """Clear the half-open probe lease when ``owner`` holds it."""
+        if owner is None:
+            return
+        with self._breaker_lock:
+            if self._probe_owner == owner:
+                self._probe_in_flight = False
+                self._probe_owner = None
+
+    def _breaker_before_connect(self, *, bypass_breaker: bool) -> int | None:
+        """Fail fast or reserve a probe before ``psycopg.connect``.
+
+        Args:
+            bypass_breaker: Boot paths skip the breaker entirely.
+
+        Returns:
+            Probe owner id when this thread must release in ``finally``.
+        """
+        if bypass_breaker or not presence_breaker_enabled():
+            return None
+        if presence_force_open():
+            raise LivePresenceCircuitOpen("circuit open")
+        return self._breaker_acquire_probe()
 
     def close(self) -> None:
         """Close pooled connections."""
@@ -386,7 +736,7 @@ class LivePresenceStore:
         schema.
         """
         statements = [part.strip() for part in _DDL.split(";") if part.strip()]
-        with self._conn() as conn:
+        with self._conn(bypass_breaker=True) as conn:
             apply_locked_ddl(conn.connection, statements, PRESENCE_DDL_LOCK)
 
     def delete_session_tree(self, session_id: int) -> int:
@@ -406,41 +756,59 @@ class LivePresenceStore:
             RuntimeError: A row for this session was still present.
         """
         sid = int(session_id)
+        try:
+            from sentry_db_trace import traced_pg_execute
+        except ImportError:
+            from lms.sentry_db_trace import traced_pg_execute
+
+        traced = traced_pg_execute
         with self._conn() as conn:
             raw = conn.connection
             previous = raw.autocommit
             raw.autocommit = False
             try:
-                found_attendees = raw.execute(
+                found_attendees = traced(
+                    "db.pg.presence",
+                    raw,
                     """
                     SELECT COUNT(*) AS n FROM live_presence_attendees
                     WHERE live_session_id = %s
                     """,
                     (sid,),
                 ).fetchone()
-                found_session = raw.execute(
+                found_session = traced(
+                    "db.pg.presence",
+                    raw,
                     "SELECT COUNT(*) AS n FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 ).fetchone()
                 removed = int(
                     int(found_attendees["n"] or 0) or int(found_session["n"] or 0)
                 )
-                raw.execute(
+                traced(
+                    "db.pg.presence",
+                    raw,
                     "DELETE FROM live_presence_attendees WHERE live_session_id = %s",
                     (sid,),
                 )
-                raw.execute(
+                traced(
+                    "db.pg.presence",
+                    raw,
                     "DELETE FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 )
-                left_attendees = raw.execute(
+                left_attendees = traced(
+                    "db.pg.presence",
+                    raw,
                     """
                     SELECT COUNT(*) AS n FROM live_presence_attendees
                     WHERE live_session_id = %s
                     """,
                     (sid,),
                 ).fetchone()
-                left_session = raw.execute(
+                left_session = traced(
+                    "db.pg.presence",
+                    raw,
                     "SELECT COUNT(*) AS n FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 ).fetchone()
@@ -474,13 +842,21 @@ class LivePresenceStore:
         living = sorted({int(sid) for sid in living_ids})
         if not living:
             return 0
+        try:
+            from sentry_db_trace import traced_pg_execute
+        except ImportError:
+            from lms.sentry_db_trace import traced_pg_execute
+
+        traced = traced_pg_execute
         with self._conn() as conn:
             raw = conn.connection
             previous = raw.autocommit
             raw.autocommit = False
             try:
                 marks = ",".join(["%s"] * len(living))
-                present = raw.execute(
+                present = traced(
+                    "db.pg.presence",
+                    raw,
                     f"""
                     SELECT COUNT(*) AS n FROM live_presence_sessions
                     WHERE id NOT IN ({marks})
@@ -489,14 +865,18 @@ class LivePresenceStore:
                 ).fetchone()
                 removed = int(present["n"] or 0)
                 if removed:
-                    raw.execute(
+                    traced(
+                        "db.pg.presence",
+                        raw,
                         f"""
                         DELETE FROM live_presence_attendees
                         WHERE live_session_id NOT IN ({marks})
                         """,
                         living,
                     )
-                    raw.execute(
+                    traced(
+                        "db.pg.presence",
+                        raw,
                         f"""
                         DELETE FROM live_presence_sessions
                         WHERE id NOT IN ({marks})
@@ -696,6 +1076,37 @@ class LivePresenceStore:
             ).fetchone()
         return _attendee_payload(row) if row else None
 
+    def get_by_ids(
+        self, attendee_ids: list[int] | tuple[int, ...]
+    ) -> dict[int, dict[str, Any]]:
+        """Return attendee overlays keyed by ``live_presence_attendees.id``.
+
+        One checkout serves the whole roster instead of one per row (MCK-592).
+
+        Args:
+            attendee_ids: ``live_session_attendees.id`` values to load.
+
+        Returns:
+            ``{id: attendee_payload}`` for rows Postgres has.
+        """
+        ids = [int(aid) for aid in attendee_ids if aid not in (None, "")]
+        if not ids:
+            return {}
+        marks = ",".join(["%s"] * len(ids))
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM live_presence_attendees
+                WHERE id IN ({marks})
+                """,
+                tuple(ids),
+            ).fetchall()
+        out: dict[int, dict[str, Any]] = {}
+        for row in rows or []:
+            item = _attendee_payload(row)
+            out[int(item["id"])] = item
+        return out
+
     def present_count(self, session_id: int) -> int:
         """Count attendees with no ``left_at`` in this session.
 
@@ -799,12 +1210,16 @@ class LivePresenceStore:
         if fresh:
             return _attendee_payload(attendee)
         session_id = int(attendee["live_session_id"])
-        self.sweep(
-            session_id,
-            except_token=str(attendee.get("visit_token") or ""),
-            stale_s=stale_s,
-            min_interval_s=sweep_interval_s,
-        )
+        try:
+            self.sweep(
+                session_id,
+                except_token=str(attendee.get("visit_token") or ""),
+                stale_s=stale_s,
+                min_interval_s=sweep_interval_s,
+            )
+        except LivePresenceUnavailable:
+            # A Postgres blip is not grounds to mark classmates left.
+            pass
         now = datetime.now().replace(microsecond=0).isoformat()
         token = str(attendee.get("visit_token") or "").strip()
         with self._conn() as conn:
@@ -852,33 +1267,36 @@ class LivePresenceStore:
         stamp = datetime.now().replace(microsecond=0).isoformat()
         now = datetime.now().replace(microsecond=0)
         marked = 0
-        with self._conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, visit_token, last_heartbeat_at, joined_at
-                FROM live_presence_attendees
-                WHERE live_session_id = %s AND left_at IS NULL
-                """,
-                (int(session_id),),
-            ).fetchall()
-            for row in rows:
-                token = str(row.get("visit_token") or "")
-                if skip and token == skip:
-                    continue
-                last = _parse_iso(row.get("last_heartbeat_at") or row.get("joined_at"))
-                if last is None:
-                    continue
-                if (now - last).total_seconds() < stale_s:
-                    continue
-                conn.execute(
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
                     """
-                    UPDATE live_presence_attendees
-                    SET left_at = %s
-                    WHERE id = %s AND left_at IS NULL
+                    SELECT id, visit_token, last_heartbeat_at, joined_at
+                    FROM live_presence_attendees
+                    WHERE live_session_id = %s AND left_at IS NULL
                     """,
-                    (stamp, int(row["id"])),
-                )
-                marked += 1
+                    (int(session_id),),
+                ).fetchall()
+                for row in rows:
+                    token = str(row.get("visit_token") or "")
+                    if skip and token == skip:
+                        continue
+                    last = _parse_iso(row.get("last_heartbeat_at") or row.get("joined_at"))
+                    if last is None:
+                        continue
+                    if (now - last).total_seconds() < stale_s:
+                        continue
+                    conn.execute(
+                        """
+                        UPDATE live_presence_attendees
+                        SET left_at = %s
+                        WHERE id = %s AND left_at IS NULL
+                        """,
+                        (stamp, int(row["id"])),
+                    )
+                    marked += 1
+        except LivePresenceUnavailable:
+            return 0
         return marked
 
     def mark_left(self, attendee_id: int, left_at: str) -> None:
@@ -963,7 +1381,7 @@ class LivePresenceStore:
             )
         if not sessions and not people:
             return 0, 0
-        with self._conn() as conn:
+        with self._conn(bypass_breaker=True) as conn:
             raw = conn.connection
             with raw.transaction():
                 raw.execute(
@@ -1009,12 +1427,15 @@ class LivePresenceStore:
         )
 
     @contextmanager
-    def _conn(self) -> Iterator[_PresenceConnection]:
+    def _conn(self, *, bypass_breaker: bool = False) -> Iterator[_PresenceConnection]:
         """Check out one autocommit connection.
 
         A checkout that has been idle past ``_MAX_IDLE_SECONDS`` is closed
         and replaced. The wrapper retries one statement when the pooler has
         already dropped the socket.
+
+        Args:
+            bypass_breaker: Boot DDL and backfill skip the connect breaker.
 
         Yields:
             A connection wrapper with ``execute``.
@@ -1024,11 +1445,14 @@ class LivePresenceStore:
         """
         if not self._sem.acquire(timeout=_POOL_WAIT_SECONDS):
             raise LivePresenceUnavailable("live presence pool busy")
+        if not bypass_breaker and presence_force_open():
+            self._sem.release()
+            raise LivePresenceCircuitOpen("circuit open")
         wrapped: _PresenceConnection | None = None
         try:
             raw = self._take_idle()
             if raw is None:
-                raw = self._connect()
+                raw = self._connect(bypass_breaker=bypass_breaker)
             wrapped = _PresenceConnection(self, raw)
             try:
                 yield wrapped
@@ -1093,8 +1517,40 @@ class LivePresenceStore:
         with self._idle_lock:
             self._idle.append((conn, time.monotonic()))
 
-    def _connect(self) -> Any:
+    def _connect(self, *, bypass_breaker: bool = False) -> Any:
         """Open one autocommit connection on the presence schema.
+
+        Postgres is dialed only after the pool slot is taken and never while
+        ``_idle_lock`` or ``_breaker_lock`` is held.
+
+        Args:
+            bypass_breaker: Boot paths call ``psycopg.connect`` without the
+                breaker.
+
+        Returns:
+            psycopg connection.
+
+        Raises:
+            LivePresenceCircuitOpen: The connect breaker is open.
+            Exception: Driver errors from ``psycopg.connect``.
+        """
+        probe_owner: int | None = None
+        try:
+            probe_owner = self._breaker_before_connect(bypass_breaker=bypass_breaker)
+            conn = self._dial_postgres()
+            if not bypass_breaker and presence_breaker_enabled():
+                self._breaker_record_connect_success()
+            return conn
+        except Exception as exc:
+            if not bypass_breaker and _is_connect_phase_error(exc):
+                self._breaker_record_connect_failure(type(exc).__name__)
+            raise
+        finally:
+            if probe_owner is not None:
+                self._breaker_release_probe(probe_owner)
+
+    def _dial_postgres(self) -> Any:
+        """Run ``psycopg.connect`` and set the presence schema.
 
         Returns:
             psycopg connection.
@@ -1102,20 +1558,31 @@ class LivePresenceStore:
         import psycopg
         from psycopg.rows import dict_row
 
-        conn = psycopg.connect(
-            self.dsn,
-            autocommit=True,
-            row_factory=dict_row,
-            connect_timeout=5,
-            # Fly's pooled DATABASE_URL goes through PgBouncer (transaction
-            # mode). Prepared statements are not safe on that pool.
-            prepare_threshold=None,
-            keepalives=1,
-            keepalives_idle=30,
-            keepalives_interval=5,
-            keepalives_count=3,
-            tcp_user_timeout=_TCP_USER_TIMEOUT_MS,
-        )
+        try:
+            from sentry_db_trace import trace_pg_call
+        except ImportError:
+            from lms.sentry_db_trace import trace_pg_call
+
+        timeout = presence_connect_timeout_seconds()
+
+        def open_conn() -> Any:
+            """Open one autocommit psycopg connection on the presence DSN."""
+            return psycopg.connect(
+                self.dsn,
+                autocommit=True,
+                row_factory=dict_row,
+                connect_timeout=timeout,
+                # Fly's pooled DATABASE_URL goes through PgBouncer (transaction
+                # mode). Prepared statements are not safe on that pool.
+                prepare_threshold=None,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=5,
+                keepalives_count=3,
+                tcp_user_timeout=_TCP_USER_TIMEOUT_MS,
+            )
+
+        conn = trace_pg_call("db.pg.presence", "connect", open_conn)
         if self.schema:
             conn.execute(f'SET search_path TO "{self.schema}"')
         return conn

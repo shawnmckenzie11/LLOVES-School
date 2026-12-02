@@ -82,6 +82,21 @@ from serve_capacity import (  # noqa: E402
 )
 
 try:
+    from student_live_build_cache import (
+        begin_student_live_build,
+        end_student_live_build,
+        invalidate_teacher_state,
+        memoized_teacher_state,
+    )
+except ImportError:
+    from lms.student_live_build_cache import (
+        begin_student_live_build,
+        end_student_live_build,
+        invalidate_teacher_state,
+        memoized_teacher_state,
+    )
+
+try:
     from bank_lint import lints_library_after as _lints_library_after
     from bank_lint import lints_question_after as _lints_question_after
     from bank_lint import safe_lint_questions as _safe_lint_questions
@@ -2682,16 +2697,23 @@ class LovesDB:
         self.it_email = it_email.lower().strip()
         self._lock = threading.RLock()
         self._sweep_at: dict[int, float] = {}
+        self._live_state_attendee_reuse_local = threading.local()
         self.presence = None
         self.hot_sqlite_writes = 0
         self._live_database_url = live_database_url
         self._live_presence_schema = live_presence_schema
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            from sentry_db_trace import school_sqlite_connection_factory
+        except ImportError:
+            from lms.sentry_db_trace import school_sqlite_connection_factory
+
         self.conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
             timeout=SQLITE_BUSY_TIMEOUT_MS / 1000,
             isolation_level=None,
+            factory=school_sqlite_connection_factory(),
         )
         # One worker at a time runs the DDL + seed (MCK-104, MCK-76). The WAL
         # switch is inside the lock too: on a fresh file the workers raced it
@@ -4285,6 +4307,33 @@ class LovesDB:
                     raise
                 note_presence_blip("presence delete failed")
 
+    _PRESENCE_OVERLAY_KEYS = (
+        "last_heartbeat_at",
+        "left_at",
+        "visit_token",
+        "codename",
+        "unmatched",
+        "participant_uuid",
+    )
+
+    def _merge_presence_overlay(
+        self, row: dict[str, Any], fresh: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Copy heartbeat fields from a presence row onto sqlite attendee data.
+
+        Args:
+            row: Sqlite attendee mapping.
+            fresh: Postgres overlay, or ``None`` when presence has no row.
+
+        Returns:
+            ``row`` with overlay fields replaced when ``fresh`` is set.
+        """
+        if fresh is None:
+            return row
+        for key in self._PRESENCE_OVERLAY_KEYS:
+            row[key] = fresh.get(key)
+        return row
+
     def _apply_presence(self, row: dict[str, Any]) -> dict[str, Any]:
         """Overlay Postgres heartbeat fields onto a sqlite attendee row.
 
@@ -4306,18 +4355,7 @@ class LovesDB:
                 raise
             note_presence_blip(f"overlay skipped attendee={row.get('id')}")
             return row
-        if fresh is None:
-            return row
-        for key in (
-            "last_heartbeat_at",
-            "left_at",
-            "visit_token",
-            "codename",
-            "unmatched",
-            "participant_uuid",
-        ):
-            row[key] = fresh.get(key)
-        return row
+        return self._merge_presence_overlay(row, fresh)
 
     def _ensure_tenant_and_audit_schema(self) -> None:
         """Add tenant + audit tables/columns on DBs created before this schema.
@@ -11701,7 +11739,7 @@ class LovesDB:
         if int(count) < 1:
             return
         try:
-            state = self.live_session_teacher_state_payload(int(session_id))
+            state = self.live_session_teacher_state_for_write(int(session_id))
         except KeyError:
             return
         if int(state.get("fixed_page_count") or 0) == int(count):
@@ -11752,7 +11790,7 @@ class LovesDB:
         """
         try:
             stored = self._stored_teacher_state_dict(int(session_id))
-            state = self.live_session_teacher_state_payload(int(session_id))
+            state = self.live_session_teacher_state_for_write(int(session_id))
         except KeyError:
             return
         if state.get("fixed_page_count"):
@@ -22229,6 +22267,14 @@ class SchoolDB(LovesDB):
             session_id: ``live_class_sessions.id``.
             present_only: When True, omit attendees with ``left_at`` set.
         """
+        reuse = self._live_state_attendee_frame()
+        if reuse is not None and int(reuse[0]) == int(session_id):
+            cached = reuse[1]
+            if present_only:
+                return [
+                    dict(row) for row in cached if not row.get("left_at")
+                ]
+            return [dict(row) for row in cached]
         sql = """
             SELECT * FROM live_session_attendees
             WHERE live_session_id = ?
@@ -22240,10 +22286,73 @@ class SchoolDB(LovesDB):
         sql += " ORDER BY joined_at ASC, id ASC"
         with self._lock:
             rows = self.conn.execute(sql, (int(session_id),)).fetchall()
-        people = [self._apply_presence(dict(row)) for row in rows]
-        if present_only and self.presence is not None:
+        people = [dict(row) for row in rows]
+        presence = self.presence
+        if presence is not None and people:
+            # One Postgres round trip per list (MCK-592). Rows already marked
+            # left in sqlite still overlay: PG may run ahead on heartbeats and
+            # renames, and ``present_only`` filters after overlay when PG is
+            # the source of truth for ``left_at``.
+            overlay_ids = [
+                int(row["id"])
+                for row in people
+                if row.get("id") not in (None, "")
+            ]
+            fresh_map: dict[int, dict[str, Any]] = {}
+            if overlay_ids:
+                try:
+                    fresh_map = presence.get_by_ids(overlay_ids)
+                except Exception as exc:
+                    from live_presence import (
+                        LivePresenceUnavailable,
+                        note_presence_blip,
+                    )
+
+                    if not isinstance(exc, LivePresenceUnavailable):
+                        raise
+                    note_presence_blip("overlay skipped roster batch")
+                else:
+                    merged: list[dict[str, Any]] = []
+                    for row in people:
+                        if row.get("id") in (None, ""):
+                            merged.append(row)
+                            continue
+                        aid = int(row["id"])
+                        merged.append(
+                            self._merge_presence_overlay(row, fresh_map.get(aid))
+                        )
+                    people = merged
+        if present_only and presence is not None:
             people = [row for row in people if not row.get("left_at")]
-        return people
+        return [dict(row) for row in people]
+
+    def _live_state_attendee_frame(
+        self,
+    ) -> tuple[int, list[dict[str, Any]]] | None:
+        """Return the current thread's live-state attendee reuse frame.
+
+        Returns:
+            ``(session_id, attendee_rows)`` when this thread is building
+            staff live state, else ``None``.
+        """
+        return getattr(self._live_state_attendee_reuse_local, "frame", None)
+
+    def _set_live_state_attendee_frame(
+        self, session_id: int, attendees: list[dict[str, Any]]
+    ) -> None:
+        """Pin one attendee snapshot for nested list calls on this thread only.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            attendees: Rows from the first overlay in this state build.
+        """
+        copies = [dict(row) for row in attendees]
+        self._live_state_attendee_reuse_local.frame = (int(session_id), copies)
+
+    def _clear_live_state_attendee_frame(self) -> None:
+        """Drop the reuse frame for the current thread."""
+        if hasattr(self._live_state_attendee_reuse_local, "frame"):
+            delattr(self._live_state_attendee_reuse_local, "frame")
 
     @emits("present.stale", _ev_stale)
     def sweep_stale_live_attendees(
@@ -25345,6 +25454,7 @@ class SchoolDB(LovesDB):
                 (json.dumps(stored), int(session_id)),
             )
             self.conn.commit()
+        invalidate_teacher_state(int(session_id))
 
     def _push_card_session_context(
         self, item: dict[str, Any]
@@ -34049,7 +34159,7 @@ class SchoolDB(LovesDB):
             return None
         session_id = int(live["id"])
         try:
-            current = self.live_session_teacher_state_payload(session_id)
+            current = self.live_session_teacher_state_for_write(session_id)
         except KeyError:
             current = None
         if (
@@ -34175,7 +34285,7 @@ class SchoolDB(LovesDB):
         """
         self.clear_waiting_room_minds_on(session_id)
         try:
-            current = self.live_session_teacher_state_payload(session_id)
+            current = self.live_session_teacher_state_for_write(session_id)
         except KeyError:
             self.clear_meet_team_warmup(session_id)
             return
@@ -35832,7 +35942,7 @@ class SchoolDB(LovesDB):
                     activate=True,
                 )
                 prompt_id = prompt.get("id")
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         views = {
             str(row.get("id")): "none"
             for row in cards
@@ -37408,7 +37518,7 @@ class SchoolDB(LovesDB):
         )
         if team_id is None:
             return None
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         drafts = dict(current.get("group_drafts") or {})
         drafts[f"{int(prompt_id)}:{int(team_id)}"] = {
             "choice": str(choice or "").strip(),
@@ -38318,7 +38428,7 @@ class SchoolDB(LovesDB):
             session_id: ``live_class_sessions.id``.
             live_slot: ``C1`` / ``C2`` / ``C3``.
         """
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         slot = normalize_live_slot(live_slot)
         if current.get("live_slot") == slot:
             return current
@@ -38350,7 +38460,7 @@ class SchoolDB(LovesDB):
         slot = self.session_live_slot(session_id)
         if slot not in {"C2", "C3"}:
             raise ValueError("Text-only consolidation is only for C2 and C3.")
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         ride = public_text_ride(current.get("text_ride"))
         prev_frozen = bool(ride.get("frozen"))
         prev_cons = str(ride.get("cons_item") or "")
@@ -38746,6 +38856,31 @@ class SchoolDB(LovesDB):
         Raises:
             KeyError: If the live session is missing.
         """
+        return memoized_teacher_state(
+            int(session_id), lambda: self._build_live_session_teacher_state_payload(int(session_id))
+        )
+
+    def live_session_teacher_state_for_write(
+        self, session_id: int
+    ) -> dict[str, Any]:
+        """Load teacher state from sqlite, bypassing the student-build memo (MCK-599)."""
+        invalidate_teacher_state(int(session_id))
+        return dict(self._build_live_session_teacher_state_payload(int(session_id)))
+
+    def _build_live_session_teacher_state_payload(
+        self, session_id: int
+    ) -> dict[str, Any]:
+        """Load public teacher state from sqlite (uncached).
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+
+        Returns:
+            Public teacher state. Defaults when the column is empty.
+
+        Raises:
+            KeyError: If the live session is missing.
+        """
         with self._lock:
             row = self.conn.execute(
                 """
@@ -38895,6 +39030,43 @@ class SchoolDB(LovesDB):
         except Exception:  # noqa: BLE001 - setup may not have a live board yet
             return None
 
+    def _student_public_group_member(
+        self, row: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Return one allow-listed teammate row for student ``groups`` payloads.
+
+        The student portal only needs display name and avatar key for
+        classmates on a team. Full ``game_state`` member rows include points
+        and moods and must not reach ``/api/student/state``.
+        """
+        try:
+            member_id = int(row["id"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        label = str(row.get("codename") or row.get("first_name") or "").strip()
+        if not label:
+            return None
+        return {
+            "id": member_id,
+            "codename": label,
+            "character_key": row.get("character_key"),
+        }
+
+    def _student_public_groups(
+        self, teams: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Copy session teams with redacted ``members`` for student clients."""
+        public: list[dict[str, Any]] = []
+        for team in teams:
+            copied = dict(team)
+            copied["members"] = [
+                member
+                for row in team.get("members") or []
+                if (member := self._student_public_group_member(row)) is not None
+            ]
+            public.append(copied)
+        return public
+
     def apply_student_live_group_projection(
         self, payload: dict[str, Any], session_id: int
     ) -> dict[str, Any]:
@@ -38903,7 +39075,8 @@ class SchoolDB(LovesDB):
         teacher = self.live_session_teacher_state_payload(session_id)
         run = bool(teacher.get("run_as_group"))
         board_on = bool(teacher.get("scoreboard_visible"))
-        groups = self._named_teams_for_live_session(session_id) if run else []
+        raw_groups = self._named_teams_for_live_session(session_id) if run else []
+        groups = self._student_public_groups(raw_groups) if run else []
         payload["groups"] = groups
         if not run:
             payload["my_team"] = None
@@ -38998,6 +39171,7 @@ class SchoolDB(LovesDB):
                     (encoded, int(session_id)),
                 )
                 self.conn.commit()
+        invalidate_teacher_state(int(session_id))
         return public_teacher_state(payload)
 
     def live_session_canvas_sync(self, session_id: int) -> dict[str, Any]:
@@ -43638,7 +43812,7 @@ class SchoolDB(LovesDB):
                 omitted, first-time group setup still defaults the board on.
         """
         session_row = self._require_active_live_session(session_id)
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         class_id = int(session_row["class_id"])
         if self._named_teams_for_live_session(session_id):
             raise ValueError(
@@ -43794,7 +43968,7 @@ class SchoolDB(LovesDB):
                 with group responses would be changed.
         """
         session_row = self._require_active_live_session(session_id)
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         if not current.get("groups_configured"):
             raise ValueError("Set up groups before using Redo groups.")
         if self._live_session_groups_redo_blocked(session_id):
@@ -43839,7 +44013,7 @@ class SchoolDB(LovesDB):
         Returns:
             Updated MeetChainState, or ``None`` when Meet is not mounted.
         """
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         if str(current.get("stage") or "") != "meet":
             return None
         key = meet_participant_key(
@@ -44005,7 +44179,7 @@ class SchoolDB(LovesDB):
         Args:
             session_id: ``live_class_sessions.id``.
         """
-        current = self.live_session_teacher_state_payload(session_id)
+        current = self.live_session_teacher_state_for_write(session_id)
         view = dict(current.get("student_view") or default_student_view("play"))
         view["media"] = "student"
         view["questions"] = "student"
@@ -44097,7 +44271,14 @@ class SchoolDB(LovesDB):
                 return None
         stored = dict(row) if row else None
         if stored is not None and self.presence is not None:
-            self.presence.mark_left(int(stored["id"]), now)
+            try:
+                self.presence.mark_left(int(stored["id"]), now)
+            except Exception as exc:
+                from live_presence import LivePresenceUnavailable, note_presence_blip
+
+                if not isinstance(exc, LivePresenceUnavailable):
+                    raise
+                note_presence_blip(f"mark left skipped attendee={stored.get('id')}")
             stored = self._apply_presence(stored)
         return stored
 
@@ -53813,7 +53994,7 @@ class SchoolDB(LovesDB):
         session_id = int(live["id"])
         self.open_exit_feedback_for_class(int(class_id))
         try:
-            payload = self.live_session_teacher_state_payload(session_id)
+            payload = self.live_session_teacher_state_for_write(session_id)
         except KeyError:
             payload = {"stage": "play"}
         payload["celebrate"] = True
@@ -54373,7 +54554,7 @@ class SchoolDB(LovesDB):
         Args:
             session_id: Active ``live_class_sessions.id``.
         """
-        current = self.live_session_teacher_state_payload(int(session_id))
+        current = self.live_session_teacher_state_for_write(int(session_id))
         if current.get("groups_configured") and current.get("run_as_group"):
             return
         self.set_live_session_teacher_state(
@@ -57677,6 +57858,36 @@ class SchoolDB(LovesDB):
                 self._publish_restored_team_lock(session_id)
         self.sweep_stale_live_attendees(session_id)
         attendees = self.list_live_session_attendees(session_id)
+        self._set_live_state_attendee_frame(session_id, attendees)
+        try:
+            return self._finish_live_session_state(
+                session_id,
+                session_row,
+                attendees,
+                light=light,
+            )
+        finally:
+            self._clear_live_state_attendee_frame()
+
+    def _finish_live_session_state(
+        self,
+        session_id: int,
+        session_row: dict[str, Any],
+        attendees: list[dict[str, Any]],
+        *,
+        light: bool,
+    ) -> dict[str, Any]:
+        """Assemble the live snapshot after attendees are loaded once.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            session_row: Session sqlite row.
+            attendees: Overlay attendee rows for this session.
+            light: When True, skip cards, metadata, scoreboard, and points.
+
+        Returns:
+            Staff/student live state payload.
+        """
         moods = self.game.today_moods(int(session_row["class_id"]))
         characters = self.game.character_keys(int(session_row["class_id"]))
         public_rows: list[dict[str, Any]] = []
@@ -58136,6 +58347,7 @@ class SchoolDB(LovesDB):
         """
         token = begin_poll_budget()
         try:
+            begin_student_live_build(int(live_session_id), int(class_id))
             return self._fill_student_live_payload(
                 live_session_id,
                 class_id,
@@ -58146,6 +58358,7 @@ class SchoolDB(LovesDB):
                 client_prefetch_stamp=client_prefetch_stamp,
             )
         finally:
+            end_student_live_build()
             end_poll_budget(token)
 
     def assemble_student_home_shell(
@@ -58186,6 +58399,7 @@ class SchoolDB(LovesDB):
         """
         token = begin_poll_budget()
         try:
+            begin_student_live_build(int(live_session_id), int(class_id))
             return self._fill_student_live_payload(
                 live_session_id,
                 class_id,
@@ -58196,6 +58410,7 @@ class SchoolDB(LovesDB):
                 shell_only=True,
             )
         finally:
+            end_student_live_build()
             end_poll_budget(token)
 
 
@@ -58360,13 +58575,15 @@ class SchoolDB(LovesDB):
                 media.pop("state_events", None)
             payload["active_media"] = media
             ensure_poll_budget()
-            payload["teacher_state"] = self.live_session_teacher_state_payload(
+            teacher_state = self.live_session_teacher_state_payload(
                 int(live_session_id)
             )
             if session_row is None or session_row.get("status") != "active":
                 # MCK-26: an ended (celebrating) or inactive session never
                 # pauses students, even if a stale blob still says eyes_up.
-                payload["teacher_state"]["eyes_up"] = False
+                teacher_state = dict(teacher_state)
+                teacher_state["eyes_up"] = False
+            payload["teacher_state"] = teacher_state
             payload["google_slide"] = self.student_google_slide(int(live_session_id))
         ensure_poll_budget()
         with _live_span("live.state", "live.state.build.groups_meta"):
