@@ -67,6 +67,8 @@ Expect `"live_presence": "postgres"`. Until that curl says so, alc is still the 
 
 ## Local / CI
 
+Shard 3 runs `test_live_presence_load` against the job Postgres service on `LIVE_PRESENCE_TEST_URL`.
+
 ```bash
 python3 -m unittest lms.test_live_presence_load -v
 ```
