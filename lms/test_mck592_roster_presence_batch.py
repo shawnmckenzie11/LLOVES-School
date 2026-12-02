@@ -192,7 +192,7 @@ class RosterPresenceBatchTests(unittest.TestCase):
         self.assertEqual(presence.get_by_id_calls, 0)
 
     def test_batch_overlay_matches_per_attendee_path(self) -> None:
-        """Batch overlay fields match the old one-row ``_apply_presence`` loop."""
+        """``list_live_session_attendees`` matches the old per-row overlay."""
         sqlite_rows = self.school.conn.execute(
             """
             SELECT * FROM live_session_attendees
@@ -207,12 +207,44 @@ class RosterPresenceBatchTests(unittest.TestCase):
         legacy = [
             self.school._apply_presence(dict(row)) for row in sqlite_rows
         ]
-        presence.get_by_id_calls = 0
-        batch = self.school._apply_presence_many(
-            [dict(row) for row in sqlite_rows]
-        )
+        presence.get_by_ids_calls = 0
+        batch = self.school.list_live_session_attendees(self.session_id)
         self.assertEqual(batch, legacy)
         self.assertEqual(presence.get_by_ids_calls, 1)
+
+    def test_left_sqlite_rows_still_overlay_for_identical_output(self) -> None:
+        """Sqlite-left rows still batch-overlay when PG heartbeat fields differ."""
+        rows = self.school.list_live_session_attendees(self.session_id)
+        self.assertGreaterEqual(len(rows), 3)
+        left_row = rows[0]
+        self.school.mark_live_session_attendee_left(
+            self.session_id, attendee_id=int(left_row["id"])
+        )
+        overlays = self._presence_overlays()
+        overlays[int(left_row["id"])]["last_heartbeat_at"] = "2098-06-01T09:00:00"
+        presence = _OverlayPresence(overlays)
+        self.school.presence = presence
+        refreshed = dict(
+            self.school.conn.execute(
+                "SELECT * FROM live_session_attendees WHERE id = ?",
+                (int(left_row["id"]),),
+            ).fetchone()
+        )
+        legacy = self.school._apply_presence(refreshed)
+        presence.get_by_ids_calls = 0
+        listed = self.school.list_live_session_attendees(self.session_id)
+        found = next(row for row in listed if int(row["id"]) == int(left_row["id"]))
+        self.assertEqual(found, legacy)
+        self.assertEqual(found["last_heartbeat_at"], "2098-06-01T09:00:00")
+
+    def test_assemble_live_session_state_one_presence_query(self) -> None:
+        """``/state`` builds a 30-seat roster with one presence batch query."""
+        presence = _OverlayPresence(self._presence_overlays())
+        self.school.presence = presence
+        state = self.school.get_live_session_state(self.session_id)
+        self.assertGreaterEqual(len(state.get("attendees") or []), 30)
+        self.assertEqual(presence.get_by_ids_calls, 1)
+        self.assertEqual(presence.get_by_id_calls, 0)
 
     def test_presence_failure_degrades_without_500(self) -> None:
         """Staff roster state stays JSON 200 when Postgres overlay fails."""
