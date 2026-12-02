@@ -81,6 +81,7 @@ import {
   applyPollRtt,
   artifactMountAction,
   isLiveStateBusy,
+  mediaMountKey,
   markLiveDataStale,
   notePollBusyBackoff,
   reconnectCopy,
@@ -250,7 +251,6 @@ let staffPollFastStreak = 0;
 let staffStaleSince = 0;
 let staffDelayNoteShownAt = 0;
 let staffStaleHideTimer = 0;
-let staffDelayNoteRefreshTimer = 0;
 let staffLastFreshFrameAt = 0;
 let staffDelayNoteTimer = 0;
 /** News-driven /state. Pending copy says Catching up…, not a reload. */
@@ -8787,10 +8787,6 @@ function paintStaffDataDelayNote(visible, now = Date.now()) {
   if (!(el instanceof HTMLElement)) return;
   if (!visible) {
     el.hidden = true;
-    if (staffDelayNoteRefreshTimer) {
-      window.clearInterval(staffDelayNoteRefreshTimer);
-      staffDelayNoteRefreshTimer = 0;
-    }
     return;
   }
   const busy = $("live-reconnect");
@@ -8801,12 +8797,6 @@ function paintStaffDataDelayNote(visible, now = Date.now()) {
   el.hidden = false;
   const copy = el.querySelector(".live-data-delay-copy");
   if (copy) copy.textContent = teacherDelayNoteCopy(staffStaleSince, now);
-  if (!staffDelayNoteRefreshTimer) {
-    staffDelayNoteRefreshTimer = window.setInterval(() => {
-      if (!staffStaleSince) return;
-      paintStaffDataDelayNote(true, Date.now());
-    }, 1000);
-  }
 }
 
 /**
@@ -8831,10 +8821,6 @@ function markStaffLiveFrameFresh(now = Date.now()) {
     staffStaleHideTimer = 0;
     staffStaleSince = 0;
     staffDelayNoteShownAt = 0;
-    if (staffDelayNoteRefreshTimer) {
-      window.clearInterval(staffDelayNoteRefreshTimer);
-      staffDelayNoteRefreshTimer = 0;
-    }
     syncStaffDataDelayNote(now);
   };
   if (plan.hideNow) clearStale();
