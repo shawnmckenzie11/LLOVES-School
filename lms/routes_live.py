@@ -17,6 +17,7 @@ from app import (
     DEFAULT_LIVE_MEDIA_URL,
     DeckCopyLiveConflict,
     DeckReplaceNotConfirmed,
+    SavedClassReplaceNotConfirmed,
     SlideCountMismatch,
     DeleteTestLiveClassConflict,
     EARNED_AVATARS,
@@ -4679,6 +4680,8 @@ def register_live(app, school, shared):
             "mc_ui",
             "live_slot",
             "live_module",
+            "replace_saved",
+            "replaceSaved",
             "text_ride",
             "question_views",
             "page_id",
@@ -4693,6 +4696,11 @@ def register_live(app, school, shared):
             before_state = None
         try:
             state = school.set_live_session_teacher_state(session_id, **kwargs)
+        except SavedClassReplaceNotConfirmed as exc:
+            return (
+                jsonify({"ok": False, "error": str(exc), "needs_confirm": True}),
+                409,
+            )
         except (KeyError, ValueError) as exc:
             return _json_error(exc)
         emit_session_news(
@@ -7282,6 +7290,24 @@ def register_live(app, school, shared):
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @bp.route("/api/classes/<int:class_id>/set-class/saved-slots")
+    @login_required
+    def api_set_class_saved_slots(class_id: int):
+        """Fresh saved-slot map for replace confirms (MCK-586)."""
+        denied = _require_class_staff(class_id)
+        if denied:
+            return denied
+        picker = school.set_class_picker(int(class_id))
+        response = jsonify(
+            {
+                "ok": True,
+                "saved": picker.get("saved") or {},
+                "saved_meta": picker.get("saved_meta") or {},
+            }
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @bp.route("/api/classes/<int:class_id>/live-session/start", methods=["POST"])
     @login_required
     def api_start_live_session(class_id: int):
@@ -7322,6 +7348,8 @@ def register_live(app, school, shared):
                     int(user["id"]),
                     live_module=body.get("live_module"),
                     live_slot=body.get("live_slot"),
+                    replace_saved=body.get("replace_saved") is True
+                    or body.get("replaceSaved") is True,
                 )
             return jsonify(
                 {
@@ -7330,6 +7358,8 @@ def register_live(app, school, shared):
                     "live_session_id": int(session_row["id"]),
                 }
             )
+        except SavedClassReplaceNotConfirmed as exc:
+            return jsonify({"ok": False, "error": str(exc), "needs_confirm": True}), 409
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         except Exception as exc:  # noqa: BLE001

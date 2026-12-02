@@ -2352,6 +2352,14 @@ class DeckReplaceNotConfirmed(ValueError):
     """
 
 
+class SavedClassReplaceNotConfirmed(ValueError):
+    """MCK-586: starting or ending onto a saved real slot without confirm.
+
+    The client must send ``replace_saved: true`` after the teacher confirms.
+    Nothing is written and the saved Lesson Slides row is unchanged.
+    """
+
+
 class SlideCountMismatch(ValueError):
     """A re-pulled slide deck does not match the page count fixed at class start.
 
@@ -17344,6 +17352,15 @@ class SchoolDB(LovesDB):
         # Fast path. The write transaction reads this again, including the
         # join-stage exemption, so a slot that goes live mid-copy is refused.
         self._refuse_deck_copy_into_live_slot(int(class_id), module_key, slot_key)
+        if (
+            require_replace_confirm
+            and not replace
+            and choice in {"previous", "course", "blank"}
+            and self.class_has_current_live_deck(int(class_id), module_key, slot_key)
+        ):
+            raise DeckReplaceNotConfirmed(
+                "Replace the deck or keep current first."
+            )
         source_meta: dict[str, Any] | None = None
         source_m: str | None = None
         source_s: str | None = None
@@ -17410,16 +17427,6 @@ class SchoolDB(LovesDB):
                     int(class_id), source_m, source_s
                 ):
                     raise ValueError(f"No deck saved for {source_m} {source_s}.")
-            if (
-                require_replace_confirm
-                and not replace
-                and self.class_has_current_live_deck(
-                    int(class_id), module_key, slot_key
-                )
-            ):
-                raise DeckReplaceNotConfirmed(
-                    "Replace the deck or keep current first."
-                )
             source_meta = self.live_class_metadata_for_class_lesson(
                 source_class,
                 source_m,
@@ -17485,9 +17492,7 @@ class SchoolDB(LovesDB):
             module_file_refs=module_file_refs,
             image_source_class_id=image_source_class_id,
             # MCK-150: the 409 re-check shares the write transaction.
-            require_replace_confirm=bool(
-                require_replace_confirm and choice == "course"
-            ),
+            require_replace_confirm=bool(require_replace_confirm),
             replace=bool(replace),
         )
         self._sync_playlist_change(int(class_id), module, slot)
@@ -43299,16 +43304,47 @@ class SchoolDB(LovesDB):
             raise ValueError("Session is not active.")
         posted_slot = kwargs.get("live_slot")
         posted_module = kwargs.get("live_module")
+        replace_saved = kwargs.pop(
+            "replace_saved",
+            kwargs.pop("replaceSaved", False),
+        )
+        replace_saved = bool(replace_saved)
         assign = kwargs.pop("assign", None)
         meet_action = kwargs.pop("meet_action", None)
+        current = self.live_session_teacher_state_payload(session_id)
+        class_id = int(session_row["class_id"])
+        session_is_test = bool(int(session_row.get("is_test") or 0))
+        next_module = str(
+            posted_module if posted_module is not None else current.get("live_module") or ""
+        ).strip().upper()
+        next_slot = str(
+            posted_slot if posted_slot is not None else current.get("live_slot") or ""
+        ).strip().upper()
+        if (posted_module is not None or posted_slot is not None) and next_slot.startswith(
+            "C"
+        ):
+            current_mod = str(current.get("live_module") or "").strip().upper()
+            current_slot = str(current.get("live_slot") or "").strip().upper()
+            if (next_module, next_slot) != (current_mod, current_slot):
+                already = self._replace_saved_confirmed_for_slot(
+                    current, next_module, next_slot
+                )
+                self.require_replace_saved_for_live_slot(
+                    class_id,
+                    next_module,
+                    next_slot,
+                    replace_saved=replace_saved or already,
+                    is_test=session_is_test,
+                )
         if meet_action is not None:
             token = str(meet_action).strip().lower()
             if token not in {"next", "skip_c", "clear", "reset_a"}:
                 raise ValueError("meet_action must be next, skip_c, clear, or reset_a")
             meet_action = token
-        current = self.live_session_teacher_state_payload(session_id)
         prev_stage = str(current.get("stage") or "")
         payload = apply_teacher_state_update(current, **kwargs)
+        if replace_saved and next_module and next_slot.startswith("C"):
+            self._note_replace_saved_slot(payload, next_module, next_slot)
         if surface_show_keeps_seq(current, payload, kwargs):
             # Show/hide leaves the sequence where it is. The route emits
             # a surface postcard instead of state_seq, so phones do not
@@ -44942,6 +44978,9 @@ class SchoolDB(LovesDB):
                 session_code=str(session["session_code"] or ""),
                 ended_at_inferred=False,
                 inferred_ended_at="",
+                replace_saved=self._replace_saved_confirmed_for_slot(
+                    teacher, module, slot
+                ),
             )
 
     @staticmethod
@@ -46340,6 +46379,7 @@ class SchoolDB(LovesDB):
         pointer = self._begin_module_pointer(int(class_id))
         office_used: dict[str, list[str]] = {}
         saved: dict[str, str] = {}
+        saved_meta: dict[str, dict[str, Any]] = {}
         last: tuple[str, str] | None = None
         last_at = ""
         in_module: tuple[str, str] | None = None
@@ -46353,8 +46393,17 @@ class SchoolDB(LovesDB):
                 office_used.setdefault(module, []).append(slot)
                 continue
             ended = str(row.get("ended_at") or "").strip()
-            if slot.startswith("C") and str(row.get("run_key") or "").strip():
-                saved[f"{module}{slot}"] = _toronto_saved_label(ended)
+            run_key = str(row.get("run_key") or "").strip()
+            if slot.startswith("C") and run_key:
+                key = f"{module}{slot}"
+                when = _toronto_saved_label(ended)
+                saved[key] = when
+                saved_meta[key] = {
+                    "when": when,
+                    "response_count": self._participation_response_count(
+                        int(class_id), run_key
+                    ),
+                }
             if ended and ended >= last_at:
                 last_at = ended
                 last = (module, slot)
@@ -46421,7 +46470,117 @@ class SchoolDB(LovesDB):
                 for module in modules
             },
             "saved": saved,
+            "saved_meta": saved_meta,
         }
+
+    def _participation_response_count(self, class_id: int, run_key: str) -> int:
+        """Count participation answer rows for one run (MCK-586 dialog metadata).
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            run_key: Participation run key.
+
+        Returns:
+            Number of stored answers for that run, or zero.
+        """
+        key = str(run_key or "").strip()
+        if not key:
+            return 0
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM participation_answers
+                WHERE class_id = ? AND run_key = ?
+                """,
+                (int(class_id), key),
+            ).fetchone()
+        return int(row["n"] or 0) if row is not None else 0
+
+    def _saved_real_class_row(
+        self, class_id: int, module: str, slot: str
+    ) -> dict[str, Any] | None:
+        """Lesson Slides latest row for a real (non-test) class slot, if any.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            module: Module token such as ``M6``.
+            slot: Class token such as ``C1``.
+
+        Returns:
+            Row dict when a saved real class exists with a run key, else ``None``.
+        """
+        mod = str(module or "").strip().upper()
+        sl = str(slot or "").strip().upper()
+        if not mod or not sl.startswith("C"):
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT run_key, ended_at FROM lesson_slides_latest
+                WHERE class_id = ? AND live_module = ? AND live_slot = ?
+                  AND is_test = 0 AND TRIM(COALESCE(run_key, '')) != ''
+                LIMIT 1
+                """,
+                (int(class_id), mod, sl),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def _replace_saved_confirmed_for_slot(
+        self, teacher: dict[str, Any] | None, module: str, slot: str
+    ) -> bool:
+        """Whether teacher state records an explicit replace confirm for this slot."""
+        if not teacher or not isinstance(teacher, dict):
+            return False
+        raw = teacher.get("replace_saved_slots")
+        if not isinstance(raw, list):
+            return False
+        key = f"{str(module or '').strip().upper()}{str(slot or '').strip().upper()}"
+        return any(str(token or "").strip().upper() == key for token in raw)
+
+    def _note_replace_saved_slot(
+        self, payload: dict[str, Any], module: str, slot: str
+    ) -> None:
+        """Append one module/class key to ``replace_saved_slots`` on teacher state."""
+        key = f"{str(module or '').strip().upper()}{str(slot or '').strip().upper()}"
+        raw = payload.get("replace_saved_slots")
+        slots = [str(row) for row in raw] if isinstance(raw, list) else []
+        if key not in slots:
+            slots.append(key)
+        payload["replace_saved_slots"] = slots
+
+    def require_replace_saved_for_live_slot(
+        self,
+        class_id: int,
+        module: str | None,
+        slot: str | None,
+        *,
+        replace_saved: bool = False,
+        is_test: bool = False,
+        is_office: bool = False,
+    ) -> None:
+        """Refuse targeting a saved real class without an explicit replace confirm.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            module: Chosen module.
+            slot: Chosen class slot.
+            replace_saved: Client confirmed replacing a saved class.
+            is_test: Test rehearsals skip the guard.
+            is_office: Open office slots skip the guard.
+
+        Raises:
+            SavedClassReplaceNotConfirmed: The slot is saved and ``replace_saved`` is false.
+        """
+        if is_test or is_office or replace_saved:
+            return
+        mod = str(module or "").strip().upper()
+        sl = str(slot or "").strip().upper()
+        if not mod or not sl.startswith("C"):
+            return
+        if self._saved_real_class_row(int(class_id), mod, sl) is not None:
+            raise SavedClassReplaceNotConfirmed(
+                "Replace the saved class or pick another class number first."
+            )
 
     def _lesson_slides_questions_from_participation_unlocked(
         self, class_id: int, run_key: str
@@ -46578,16 +46737,27 @@ class SchoolDB(LovesDB):
         ended_at_inferred: bool = False,
         inferred_ended_at: str = "",
         is_test: bool = False,
+        replace_saved: bool = False,
     ) -> None:
         """Replace the Lesson Slides row for one slot and run kind.
 
         Args:
             is_test: When true, write the test row and leave the real row.
+            replace_saved: MCK-586. When false, refuse replacing an existing
+                real saved row for this slot.
         """
         sid = int(session_id) if session_id is not None else 0
         cid = int(class_id)
         mod = str(module or "").upper()
         sl = str(slot or "").upper()
+        if not is_test and not replace_saved:
+            prior = self._saved_real_class_row(cid, mod, sl)
+            if prior is not None and str(prior.get("run_key") or "").strip() != str(
+                run_key or ""
+            ).strip():
+                raise SavedClassReplaceNotConfirmed(
+                    "Replace the saved class or pick another class number first."
+                )
         mod_num = int(mod[1:]) if mod.startswith("M") and mod[1:].isdigit() else 0
         slot_num = int(sl[1:]) if sl.startswith("C") and sl[1:].isdigit() else 0
         deck = self.get_lesson_slide_deck(cid, mod_num, slot_num) if mod_num and slot_num else None
@@ -55431,6 +55601,7 @@ class SchoolDB(LovesDB):
         live_slot: Any = None,
         is_test: bool = False,
         defer_wipe: bool = False,
+        replace_saved: bool = False,
     ) -> dict[str, Any]:
         """Mint a new active live session for this teacher.
 
@@ -55476,6 +55647,7 @@ class SchoolDB(LovesDB):
                 live_slot=live_slot,
                 is_test=bool(is_test),
                 defer_wipe=bool(defer_wipe),
+                replace_saved=bool(replace_saved),
             )
 
     def _active_live_session_blocking_start(
@@ -55508,6 +55680,7 @@ class SchoolDB(LovesDB):
         *,
         live_module: Any,
         live_slot: Any,
+        replace_saved: bool = False,
     ) -> dict[str, Any]:
         """Return the running session for a repeat Start, or refuse it.
 
@@ -55532,6 +55705,7 @@ class SchoolDB(LovesDB):
                     int(existing["id"]),
                     live_module=live_module,
                     live_slot=live_slot,
+                    replace_saved=bool(replace_saved),
                 )
                 refreshed = self.get_live_session(int(existing["id"]))
                 return refreshed or existing
@@ -55626,8 +55800,17 @@ class SchoolDB(LovesDB):
         live_slot: Any,
         is_test: bool = False,
         defer_wipe: bool = False,
+        replace_saved: bool = False,
     ) -> dict[str, Any]:
         """Body of :meth:`start_live_class_session` under the Start lock."""
+        if live_module is not None or live_slot is not None:
+            self.require_replace_saved_for_live_slot(
+                int(class_id),
+                str(live_module) if live_module is not None else None,
+                str(live_slot) if live_slot is not None else None,
+                replace_saved=bool(replace_saved),
+                is_test=bool(is_test),
+            )
         existing = self._active_live_session_blocking_start(
             class_id, teacher_user_id
         )
@@ -55638,6 +55821,7 @@ class SchoolDB(LovesDB):
                 teacher_user_id,
                 live_module=live_module,
                 live_slot=live_slot,
+                replace_saved=bool(replace_saved),
             )
         # Close the End Class overlay. The ended row stays (MCK-311).
         prior_rows = self.list_live_sessions_for_class(int(class_id))
@@ -55670,6 +55854,7 @@ class SchoolDB(LovesDB):
                 teacher_user_id,
                 live_module=live_module,
                 live_slot=live_slot,
+                replace_saved=bool(replace_saved),
             )
         session_id = new_id
         session_row = self.get_live_session(session_id)
@@ -55687,12 +55872,17 @@ class SchoolDB(LovesDB):
         if seq_floor > 0:
             # Old tabs still hold the last run's seq and drop lower bodies.
             first_state["state_seq"] = seq_floor + 1
+        mod = str(live_module or "").strip().upper()
+        sl = str(live_slot or "").strip().upper()
+        if replace_saved and mod and sl.startswith("C"):
+            self._note_replace_saved_slot(first_state, mod, sl)
         self._write_teacher_state(session_id, first_state)
         if live_module is not None or live_slot is not None:
             self.set_live_session_teacher_state(
                 session_id,
                 live_module=live_module,
                 live_slot=live_slot,
+                replace_saved=bool(replace_saved),
             )
         else:
             if not self.schema_v2_owns_live_stage_questions(session_id):

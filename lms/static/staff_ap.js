@@ -113,6 +113,9 @@ import {
   defaultCopySource,
 } from "/static/deck_seed_help.js";
 import {
+  deckReplaceDialogCopy,
+  deckSeedReplaceWouldBlock,
+  liveSlotSwitchPrompt,
   savedSlotConflict,
   savedSlotPrompt,
   setClassPromptsForDeck,
@@ -525,6 +528,18 @@ let deckSeedMode = "current";
 let deckSeedModeChosen = false;
 /** @type {any} */
 let deckSeedCatalog = null;
+/** In-memory saved slot labels and metadata (refreshed before replace confirm). */
+let savedSlotsMeta = {};
+/** POST ``replace_saved: true`` on the next live-session start after Start confirm. */
+let pendingReplaceSaved = false;
+/** Allow one Previous/blank deck-seed POST with ``replace: true`` after dialog confirm. */
+let pendingDeckReplaceSeed = false;
+/** True while any MCK-586 replace confirm dialog is open (blocks start/validate POSTs). */
+let replaceConfirmDialogOpen = false;
+/** @type {Promise<boolean>|null} */
+let replaceConfirmDialogFlight = null;
+/** In-class slot switches already confirmed this session (``M4C1`` keys). */
+const liveSlotSwitchConfirmed = new Set();
 /** @type {"ready"|"loading"|"error"} */
 let deckSeedPhase = "ready";
 /** Latest deck-seed fetch. A smaller number is a late reply. */
@@ -1051,7 +1066,13 @@ async function applyDeckSeedChoice() {
   const body = { mode };
   // The server keeps an existing deck when the mode was not clicked.
   // MCK-193: a blank start (nothing to copy) never replaces a deck either.
-  if (!deckSeedModeChosen || mode === "blank") body.keep_existing = true;
+  if (!deckSeedModeChosen || mode === "blank") {
+    if (!pendingDeckReplaceSeed) body.keep_existing = true;
+  }
+  if (pendingDeckReplaceSeed && (mode === "previous" || mode === "blank")) {
+    body.replace = true;
+    pendingDeckReplaceSeed = false;
+  }
   if (mode === "previous") {
     const previous = $("live-deck-seed-previous");
     if (previous instanceof HTMLInputElement && previous.disabled) {
@@ -4530,32 +4551,255 @@ function savedSlotsMap() {
 }
 
 /**
+ * Read saved-slot metadata from the Set Class strip or in-memory cache.
+ * @returns {Record<string, {when?: string, response_count?: number}>}
+ */
+function readSavedSlotsMeta() {
+  if (savedSlotsMeta && Object.keys(savedSlotsMeta).length) return savedSlotsMeta;
+  const host = document.getElementById("live-pack-strip");
+  try {
+    const raw = JSON.parse(host?.getAttribute("data-saved-meta") || "{}");
+    if (raw && typeof raw === "object") return raw;
+  } catch (_) {
+    /* keep empty */
+  }
+  return {};
+}
+
+/**
+ * Pull the latest saved real-class map before a replace confirm (MCK-586).
+ * @returns {Promise<void>}
+ */
+async function refreshSavedSlotsFromServer() {
+  if (!classId) return;
+  try {
+    const data = await api(`/api/classes/${classId}/set-class/saved-slots`);
+    const host = $("live-pack-strip");
+    if (data?.saved && typeof data.saved === "object" && host) {
+      host.setAttribute("data-saved-slots", JSON.stringify(data.saved));
+    }
+    if (data?.saved_meta && typeof data.saved_meta === "object") {
+      savedSlotsMeta = data.saved_meta;
+      host?.setAttribute("data-saved-meta", JSON.stringify(data.saved_meta));
+    }
+  } catch (_) {
+    savedSlotsMeta = readSavedSlotsMeta();
+  }
+}
+
+/**
+ * @returns {boolean} True when start/validate POSTs must wait for a dialog.
+ */
+function startValidatePostsBlocked() {
+  return replaceConfirmDialogOpen;
+}
+
+/**
+ * First class in the module list that does not already have a saved row.
+ * @param {string} module
+ * @param {string[]} slots
+ * @returns {string}
+ */
+function firstUnsavedClassSlot(module, slots) {
+  const saved = savedSlotsMap();
+  const mod = String(module || "").toUpperCase();
+  const list = Array.isArray(slots) ? slots : [];
+  const free = list.find((slot) => !saved[`${mod}${String(slot).toUpperCase()}`]);
+  return free || list[0] || "C1";
+}
+
+/**
  * Ask before a live start replaces a class already saved for that slot.
  *
- * "Change class number" returns false and focuses the Class picker, so
- * nothing is started. "Override" (or no saved class) returns true.
+ * @param {{mode?: string, module?: string, slot?: string}} pick
  * @returns {Promise<boolean>}
  */
-async function confirmSavedSlotStart() {
-  const conflict = savedSlotConflict(savedSlotsMap(), {
-    mode: setClassKind === "office" ? "office" : "live",
-    module: $("live-module-select")?.value || teacherState.live_module,
-    slot: $("live-class-select")?.value || teacherState.live_slot,
+async function confirmReplaceSaved(pick = {}) {
+  if (replaceConfirmDialogFlight) return replaceConfirmDialogFlight;
+  const run = async () => {
+    replaceConfirmDialogOpen = true;
+    try {
+      await refreshSavedSlotsFromServer();
+      const module = String(
+        pick.module || $("live-module-select")?.value || teacherState.live_module || "M1"
+      ).toUpperCase();
+      const slot = String(
+        pick.slot || $("live-class-select")?.value || teacherState.live_slot || "C1"
+      ).toUpperCase();
+      const mode = pick.mode || (setClassKind === "office" ? "office" : "live");
+      const conflict = savedSlotConflict(savedSlotsMap(), readSavedSlotsMeta(), {
+        mode,
+        module,
+        slot,
+      });
+      const dialog = $("set-class-saved-dialog");
+      if (!conflict || !(dialog instanceof HTMLDialogElement)) return true;
+      const copy = savedSlotPrompt(conflict);
+      $("set-class-saved-title").textContent = copy.title;
+      $("set-class-saved-body").textContent = copy.body;
+      $("set-class-saved-change").textContent = copy.change;
+      $("set-class-saved-replace").textContent = copy.replace;
+      dialog.returnValue = "";
+      const onKey = (event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        dialog.close("change");
+      };
+      dialog.addEventListener("keydown", onKey);
+      const choice = await new Promise((resolve) => {
+        dialog.addEventListener(
+          "close",
+          () => {
+            dialog.removeEventListener("keydown", onKey);
+            resolve(dialog.returnValue || "change");
+          },
+          { once: true }
+        );
+        dialog.showModal();
+      });
+      if (choice === "replace") {
+        pendingReplaceSaved = true;
+        return true;
+      }
+      $("live-class-select")?.focus();
+      return false;
+    } finally {
+      replaceConfirmDialogOpen = false;
+    }
+  };
+  replaceConfirmDialogFlight = run().finally(() => {
+    replaceConfirmDialogFlight = null;
   });
-  const dialog = $("set-class-saved-dialog");
-  if (!conflict || !(dialog instanceof HTMLDialogElement)) return true;
-  const copy = savedSlotPrompt(conflict);
-  $("set-class-saved-title").textContent = copy.title;
-  $("set-class-saved-body").textContent = copy.body;
-  $("set-class-saved-override").textContent = copy.override;
+  return replaceConfirmDialogFlight;
+}
+
+/**
+ * Modal confirm when Previous/blank would replace an existing deck (MCK-586).
+ * @returns {Promise<boolean>}
+ */
+async function confirmDeckReplaceDialogIfNeeded() {
+  if (!setupPhase || !$("live-deck-seed")) return true;
+  const pack = selectedSetClassPack();
+  const selected = document.querySelector('input[name="live-deck-seed"]:checked');
+  const mode = deckSeedConfirmMode({
+    selected: String(selected?.value || deckSeedMode || "current"),
+    chosen: deckSeedModeChosen,
+    catalog: deckSeedCatalog,
+    pack,
+  });
+  if (mode === "course") return true;
+  if (
+    !deckSeedReplaceWouldBlock({
+      mode,
+      chosen: deckSeedModeChosen,
+      currentAvailable: Boolean(deckSeedCatalog?.current?.available),
+    })
+  ) {
+    return true;
+  }
+  const dialog = $("set-class-deck-replace-dialog");
+  if (!(dialog instanceof HTMLDialogElement)) return false;
+  const currentQs = Number(deckSeedCatalog?.current?.question_count ?? 0) || 0;
+  const fromLine =
+    mode === "previous"
+      ? String(deckSeedCatalog?.previous?.label || "Previous challenge deck")
+      : "Blank deck";
+  const copy = deckReplaceDialogCopy({
+    module: pack.module,
+    slot: pack.slot,
+    fromLine,
+    toLine: `Current deck (${currentQs} ${currentQs === 1 ? "question" : "questions"})`,
+  });
+  $("set-class-deck-replace-title").textContent = copy.title;
+  const route = $("set-class-deck-replace-route");
+  if (route) route.textContent = copy.route;
+  $("set-class-deck-replace-keep").textContent = copy.keep;
+  $("set-class-deck-replace-go").textContent = copy.replace;
   dialog.returnValue = "";
-  const choice = await new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
-    dialog.showModal();
-  });
-  if (choice === "override") return true;
-  $("live-class-select")?.focus();
-  return false;
+  replaceConfirmDialogOpen = true;
+  try {
+    const choice = await new Promise((resolve) => {
+      const onKey = (event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          dialog.close("keep");
+        }
+      };
+      dialog.addEventListener("keydown", onKey);
+      dialog.addEventListener(
+        "close",
+        () => {
+          dialog.removeEventListener("keydown", onKey);
+          resolve(dialog.returnValue || "keep");
+        },
+        { once: true }
+      );
+      dialog.showModal();
+    });
+    if (choice === "replace") {
+      pendingDeckReplaceSeed = true;
+      return true;
+    }
+    const current = $("live-deck-seed-current");
+    if (current instanceof HTMLInputElement && !current.disabled) current.checked = true;
+    deckSeedMode = "current";
+    deckSeedModeChosen = true;
+    paintDeckSeedPicker();
+    $("live-deck-seed-current")?.focus();
+    return false;
+  } finally {
+    replaceConfirmDialogOpen = false;
+  }
+}
+
+/**
+ * Teacher-only popover before re-pointing a live session onto a saved class.
+ * @param {{conflict: object, prior: {module: string, slot: string}}} args
+ * @returns {Promise<boolean>}
+ */
+async function confirmLiveSlotSwitchPopover(args) {
+  const pop = $("live-slot-switch-popover");
+  if (!pop) return false;
+  const copy = liveSlotSwitchPrompt(args.conflict, args.prior);
+  $("live-slot-switch-title").textContent = copy.title;
+  $("live-slot-switch-body").textContent = copy.body;
+  $("live-slot-switch-stay").textContent = copy.stay;
+  $("live-slot-switch-replace").textContent = copy.replace;
+  pop.hidden = false;
+  replaceConfirmDialogOpen = true;
+  try {
+    return await new Promise((resolve) => {
+      const stay = $("live-slot-switch-stay");
+      const replace = $("live-slot-switch-replace");
+      const finish = (ok) => {
+        pop.hidden = true;
+        stay?.removeEventListener("click", onStay);
+        replace?.removeEventListener("click", onReplace);
+        document.removeEventListener("keydown", onKey);
+        resolve(ok);
+      };
+      const onStay = () => finish(false);
+      const onReplace = () => finish(true);
+      const onKey = (event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          finish(false);
+        }
+      };
+      stay?.addEventListener("click", onStay, { once: true });
+      replace?.addEventListener("click", onReplace, { once: true });
+      document.addEventListener("keydown", onKey);
+      stay?.focus();
+    });
+  } finally {
+    replaceConfirmDialogOpen = false;
+  }
+}
+
+/** @returns {boolean} */
+function teacherLiveControlsActive() {
+  if (setupPhase) return false;
+  return Boolean(liveSessionId || readLiveSessionId());
 }
 
 /**
@@ -4606,17 +4850,16 @@ function paintSetClassNotes() {
 function paintSetClassSummary() {
   const line = $("set-class-summary");
   if (!line) return;
+  const host = $("live-pack-strip");
+  const course = String(host?.getAttribute("data-course") || "MCF3M").toUpperCase();
   const module = String($("live-module-select")?.value || teacherState.live_module || "M1").toUpperCase();
   const slot = String($("live-class-select")?.value || teacherState.live_slot || "C1").toUpperCase();
   const mode = setClassKind === "office" ? "office" : selectedRunKind() === "test" ? "test" : "live";
-  const selected = document.querySelector('input[name="live-deck-seed"]:checked');
-  const deck = String(selected?.value || deckSeedMode || "current");
   line.textContent = setClassSummaryLine({
     mode,
+    course,
     module,
     slot,
-    deck,
-    slides: mode === "office" ? "" : setClassSlidesTitle,
   });
 }
 
@@ -4652,10 +4895,11 @@ function chooseSetClassKind(kind) {
     const defaults = readSetClassDefaultsFromDom();
     const slots = slotsByModule()[module] || ["C1"];
     teacherState.live_module = module;
-    teacherState.live_slot =
+    const want =
       defaults && module === defaults.module && slots.includes(defaults.slot)
         ? defaults.slot
-        : slots[0];
+        : firstUnsavedClassSlot(module, slots);
+    teacherState.live_slot = slots.includes(want) ? want : firstUnsavedClassSlot(module, slots);
   }
   paintLiveClassOptions(module);
   paintSetClassNotes();
@@ -4733,17 +4977,24 @@ function paintLiveClassOptions(moduleId) {
   }
   const slots = slotsByModule()[module] || slotsByModule().M1 || ["C1", "C2", "C3"];
   const current = String(teacherState.live_slot || select.value || "C1").toUpperCase();
-  const chosen = slots.includes(current) ? current : slots[0];
+  const chosen = slots.includes(current) ? current : firstUnsavedClassSlot(module, slots);
+  const saved = savedSlotsMap();
   select.innerHTML = slots
-    .map(
-      (slot) =>
-        `<option value="${slot}"${slot === chosen ? " selected" : ""}>${module} ${slot}</option>`
-    )
+    .map((slot) => {
+      const token = String(slot).toUpperCase();
+      const isSaved = Boolean(saved[`${module}${token}`]);
+      const suffix = isSaved ? " · Saved" : "";
+      const classes = isSaved ? ' class="is-saved-slot"' : "";
+      return `<option value="${slot}"${slot === chosen ? " selected" : ""}${classes}>${module} ${slot}${suffix}</option>`;
+    })
     .join("");
   if (chosen) {
     select.value = chosen;
     teacherState.live_slot = chosen;
   }
+  const stuckOnSaved =
+    chosen === slots[0] && Boolean(saved[`${module}${String(chosen).toUpperCase()}`]);
+  select.classList.toggle("is-saved-fallback", stuckOnSaved);
 }
 
 /**
@@ -5173,7 +5424,12 @@ $("live-mutation-retry")?.addEventListener("click", () => {
 function advanceLivePage(delta) {
   if (pageFlipInFlight) return;
   if (setupPhase && Number(delta) > 0) {
-    applyValidateDateChoice();
+    confirmReplaceSaved()
+      .then((ok) => {
+        if (!ok) return;
+        applyValidateDateChoice().catch((err) => showError("#ap-overlay-error", err));
+      })
+      .catch((err) => showError("#ap-overlay-error", err));
     return;
   }
   const pages = liveLessonPages();
@@ -10381,15 +10637,24 @@ function showValidateGrid(selected) {
  * @returns {Promise<number>}
  */
 async function ensureLiveSessionMinted(opts = {}) {
+  if (startValidatePostsBlocked()) {
+    throw new Error("Finish the confirm dialog first.");
+  }
   const reservedWin = opts.reservedWin || null;
   liveSessionId = readLiveSessionId() || liveSessionId;
   if (!liveSessionId) {
+    /** @type {Record<string, unknown>} */
+    const startBody = {
+      live_module: $("live-module-select")?.value || teacherState.live_module || "M1",
+      live_slot: $("live-class-select")?.value || teacherState.live_slot || "C1",
+    };
+    if (pendingReplaceSaved) {
+      startBody.replace_saved = true;
+      pendingReplaceSaved = false;
+    }
     const res = await api(`/api/classes/${classId}/live-session/start`, {
       method: "POST",
-      body: JSON.stringify({
-        live_module: $("live-module-select")?.value || teacherState.live_module || "M1",
-        live_slot: $("live-class-select")?.value || teacherState.live_slot || "C1",
-      }),
+      body: JSON.stringify(startBody),
     });
     liveSessionId = Number(res.live_session_id || res.live_session?.id || 0);
     noteLiveRunKey(res.live_session?.run_key);
@@ -10424,9 +10689,14 @@ async function ensureLiveSessionMinted(opts = {}) {
  * @returns {Promise<void>}
  */
 async function applyValidateDateChoice(opts = {}) {
+  if (startValidatePostsBlocked()) return;
   // MCK-132: a clicked Course deck that would replace a deck holds Next
   // until Replace deck or Keep current. Nothing (no /begin) is sent.
   if (holdSetClassNextForDeckCopy(opts)) return;
+  if (!(await confirmDeckReplaceDialogIfNeeded())) {
+    closeReservedLiveWindow(opts.reservedWin);
+    return;
+  }
   const gridIso = gridSelectedIso($("ap-day-grid"));
   const hiddenIso = String($("ap-valid-date")?.value || "").trim();
   const iso = gridIso || pickerValue($("ap-valid-date"), logContext) || hiddenIso;
@@ -10698,6 +10968,7 @@ async function commitLiveRunKind() {
 }
 
 async function proceedRunLiveBegin(iso, opts = {}) {
+  if (startValidatePostsBlocked()) return;
   await commitLiveRunKind();
   syncOverlayPickers(logContext, iso);
   const meetingInput = $("ap-meeting-date");
@@ -11933,7 +12204,8 @@ $("ap-gamify-next")?.addEventListener("click", async () => {
   }
 });
 
-$("ap-validate-apply")?.addEventListener("click", () => {
+$("ap-validate-apply")?.addEventListener("click", async () => {
+  if (!(await confirmReplaceSaved())) return;
   const reservedWin = reserveLiveSessionOverlay();
   applyValidateDateChoice({ reservedWin }).catch((err) => showError("#ap-overlay-error", err));
 });
@@ -14157,8 +14429,9 @@ $("teams-spark-reveal")?.addEventListener("click", () => {
 $("live-stage-prev")?.addEventListener("click", () => {
   advanceLivePage(-1);
 });
-$("live-stage-next")?.addEventListener("click", () => {
+$("live-stage-next")?.addEventListener("click", async () => {
   if (setupPhase) {
+    if (!(await confirmReplaceSaved())) return;
     applyValidateDateChoice().catch((err) => showError("#ap-overlay-error", err));
     return;
   }
@@ -14290,37 +14563,75 @@ $("live-round-set")?.addEventListener("click", () => {
  * @param {string} moduleId
  * @param {string} slot
  */
-function applyLivePackChoice(moduleId, slot) {
+async function applyLivePackChoice(moduleId, slot) {
   const module = String(moduleId || "M1").toUpperCase();
   const liveSlot = String(slot || "C1").toUpperCase();
+  const priorModule = String(teacherState.live_module || "M1").toUpperCase();
+  const priorSlot = String(teacherState.live_slot || "C1").toUpperCase();
+  const classSelect = $("live-class-select");
+  if (teacherLiveControlsActive() && liveSlot.startsWith("C") && liveSlot !== priorSlot) {
+    const key = `${module}${liveSlot}`;
+    const conflict = savedSlotConflict(savedSlotsMap(), readSavedSlotsMeta(), {
+      mode: "live",
+      module,
+      slot: liveSlot,
+    });
+    if (conflict && !liveSlotSwitchConfirmed.has(key)) {
+      const ok = await confirmLiveSlotSwitchPopover({
+        conflict,
+        prior: { module: priorModule, slot: priorSlot },
+      });
+      if (!ok) {
+        if (classSelect) classSelect.value = priorSlot;
+        return;
+      }
+      liveSlotSwitchConfirmed.add(key);
+      await applyLivePackChoiceNow(module, liveSlot, { replaceSaved: true });
+      return;
+    }
+  }
+  await applyLivePackChoiceNow(module, liveSlot, { replaceSaved: false });
+}
+
+/**
+ * Write module/slot to teacher state and reload the pack (after any confirm).
+ * @param {string} module
+ * @param {string} liveSlot
+ * @param {{replaceSaved?: boolean}} [opts]
+ * @returns {Promise<void>}
+ */
+async function applyLivePackChoiceNow(module, liveSlot, opts = {}) {
   teacherState.live_module = module;
   teacherState.live_slot = liveSlot;
   textRideSlot = liveSlot === "C2" || liveSlot === "C3" ? liveSlot : "";
   textOnlyChallenge = isTextOnlyLiveSlot(liveSlot) ? liveSlot : "";
   const sessionId = liveSessionId || readLiveSessionId();
+  const patchBody = { live_module: module, live_slot: liveSlot };
+  if (opts.replaceSaved) patchBody.replace_saved = true;
   if (teacherState.stage === "meet" && sessionId) {
-    const body = { live_module: module, live_slot: liveSlot };
-    if (liveSlot === "C1") body.meet_action = "reset_a";
-    return patchTeacherState(body)
-      .then(() => loadSavedLiveLesson(module, liveSlot))
-      .then(() => paintLiveSlotPicks())
-      .catch((err) => showError("#ap-overlay-error", err));
-  }
-  const write = sessionId
-    ? patchTeacherState({ live_module: module, live_slot: liveSlot }).then(() =>
-        postActiveMedia({ challenge: liveSlot })
-      )
-    : Promise.resolve();
-  write
-    .then(() => loadSavedLiveLesson(module, liveSlot))
-    .then(() => {
-      paintLiveLessonBadge();
-      if (sessionId && liveClassSeedMedia()) return ensureC1MediaSeeded();
-      if (liveClassSeedMedia()) paintActiveMediaStatus(null);
+    if (liveSlot === "C1") patchBody.meet_action = "reset_a";
+    try {
+      await patchTeacherState(patchBody);
+      await loadSavedLiveLesson(module, liveSlot);
       paintLiveSlotPicks();
-      return null;
-    })
-    .catch((err) => showError("#ap-overlay-error", err));
+    } catch (err) {
+      showError("#ap-overlay-error", err);
+    }
+    return;
+  }
+  try {
+    if (sessionId) {
+      await patchTeacherState(patchBody);
+      await postActiveMedia({ challenge: liveSlot });
+    }
+    await loadSavedLiveLesson(module, liveSlot);
+    paintLiveLessonBadge();
+    if (sessionId && liveClassSeedMedia()) await ensureC1MediaSeeded();
+    else if (liveClassSeedMedia()) paintActiveMediaStatus(null);
+    paintLiveSlotPicks();
+  } catch (err) {
+    showError("#ap-overlay-error", err);
+  }
 }
 
 /**
@@ -14430,7 +14741,7 @@ $("set-class-kind-office")?.addEventListener("click", () => {
   chooseSetClassStart("office");
 });
 $("set-class-start")?.addEventListener("click", async () => {
-  if (!(await confirmSavedSlotStart())) return;
+  if (!(await confirmReplaceSaved())) return;
   const reservedWin = reserveLiveSessionOverlay();
   applyValidateDateChoice({ reservedWin }).catch((err) => showError("#ap-overlay-error", err));
 });
@@ -14438,6 +14749,7 @@ $("set-class-run-kind-test")?.addEventListener("click", () => {
   chooseSetClassStart("test");
 });
 syncSetClassRunKindUi();
+savedSlotsMeta = readSavedSlotsMeta();
 bindStaffInfoPopovers();
 loadSetClassSlides().catch(() => {});
 

@@ -31,7 +31,7 @@
     "prompt-feedback-close",
     "rw-chip",
     "save-work",
-    "set-class-saved-override",
+    "set-class-saved-replace",
     "set-class-start",
     "student-canvas-line",
     "student-canvas-pen",

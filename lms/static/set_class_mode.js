@@ -47,6 +47,41 @@ export function setClassStartFields(mode) {
 }
 
 /**
+ * Normalize module and live-class slot tokens for display.
+ *
+ * @param {string} module
+ * @param {string} slot
+ * @returns {{module: string, slot: string, modNum: string, classNum: string, short: string}}
+ */
+export function formatModuleClass(module, slot) {
+  const mod = String(module || "").trim().toUpperCase();
+  const cls = String(slot || "").trim().toUpperCase();
+  const modNum = mod.replace(/^M/, "") || mod;
+  const classNum = cls.replace(/^C/, "") || cls;
+  const officeNum = cls.replace(/^O/, "") || cls;
+  const short =
+    cls.startsWith("O") ? `${mod} · Open office ${officeNum}` : `${mod} · Class ${classNum}`;
+  return { module: mod, slot: cls, modNum, classNum, short };
+}
+
+/**
+ * Saved metadata for one slot key (``M4C1``).
+ *
+ * @param {Record<string, string>|null|undefined} saved
+ * @param {Record<string, {when?: string, response_count?: number}>|null|undefined} savedMeta
+ * @param {string} key
+ * @returns {{when: string, response_count: number|null}}
+ */
+export function savedSlotMetaForKey(saved, savedMeta, key) {
+  const meta = savedMeta && typeof savedMeta === "object" ? savedMeta[key] : null;
+  const when = String(meta?.when || (saved && saved[key]) || "").trim();
+  const countRaw = meta?.response_count;
+  const response_count =
+    countRaw == null || Number.isNaN(Number(countRaw)) ? null : Math.max(0, Number(countRaw));
+  return { when, response_count };
+}
+
+/**
  * The saved class a live start would replace, or ``null``.
  *
  * End keeps one Lesson Slides row and one catch-up link per module and
@@ -54,67 +89,130 @@ export function setClassStartFields(mode) {
  * it. Open office always takes the next unused number, so it never asks.
  *
  * @param {Record<string, string>|null|undefined} saved ``M4C1`` → Toronto time label.
+ * @param {Record<string, {when?: string, response_count?: number}>|null|undefined} [savedMeta]
  * @param {{mode?: string, module?: string, slot?: string}} pick
- * @returns {{module: string, slot: string, when: string}|null}
+ * @returns {{module: string, slot: string, when: string, response_count: number|null}|null}
  */
-export function savedSlotConflict(saved, pick) {
+export function savedSlotConflict(saved, savedMeta, pick) {
   if (pick?.mode === "office") return null;
   const module = String(pick?.module || "").trim().toUpperCase();
   const slot = String(pick?.slot || "").trim().toUpperCase();
   if (!module || !slot.startsWith("C") || !saved || typeof saved !== "object") return null;
   const key = `${module}${slot}`;
   if (!Object.prototype.hasOwnProperty.call(saved, key)) return null;
-  return { module, slot, when: String(saved[key] || "").trim() };
+  const detail = savedSlotMetaForKey(saved, savedMeta, key);
+  return { module, slot, when: detail.when, response_count: detail.response_count };
+}
+
+/** Saved date + response count line for dialogs. */
+function savedWhenCountLine(when, response_count) {
+  const bits = [];
+  if (when) bits.push(`Saved ${when}`);
+  if (response_count != null) {
+    const noun = response_count === 1 ? "response" : "responses";
+    bits.push(`${response_count} ${noun}`);
+  }
+  return bits.join(" · ");
 }
 
 /**
- * Title, body, and Override label for the saved-class prompt.
+ * Start Set Class copy when a saved real class would be replaced.
  *
- * @param {{module: string, slot: string, when: string}} conflict From ``savedSlotConflict``.
- * @returns {{title: string, body: string, override: string}}
+ * @param {{module: string, slot: string, when: string, response_count: number|null}} conflict
+ * @returns {{title: string, body: string, change: string, replace: string}}
  */
 export function savedSlotPrompt(conflict) {
-  const modNum = conflict.module.replace(/^M/, "") || conflict.module;
-  const classNum = conflict.slot.replace(/^C/, "") || conflict.slot;
-  const name = `Module ${modNum}, Class ${classNum}`;
-  const when = conflict.when ? ` from ${conflict.when}` : "";
+  const head = formatModuleClass(conflict.module, conflict.slot);
   return {
-    title: `${name} already has a saved class`,
-    body:
-      `Lesson Slides has a class${when} saved as ${name}. Starting this one replaces ` +
-      "that entry and its catch-up link when you end the class. Pick another class number " +
-      "if this is a different lesson.",
-    override: `Override ${conflict.module} ${conflict.slot}`,
+    title: head.short,
+    body: savedWhenCountLine(conflict.when, conflict.response_count),
+    change: "Change class number",
+    replace: "Replace saved class",
   };
+}
+
+/**
+ * In-class slot switch popover when moving onto a saved real class.
+ *
+ * @param {{module: string, slot: string, when: string, response_count: number|null}} target Saved target slot.
+ * @param {{module: string, slot: string}} current Teacher's current slot.
+ * @returns {{title: string, body: string, stay: string, replace: string}}
+ */
+export function liveSlotSwitchPrompt(target, current) {
+  const to = formatModuleClass(target.module, target.slot);
+  const detail = savedWhenCountLine(target.when, target.response_count);
+  const body = detail
+    ? `Lesson Slides already has saved work for this class (${detail}). Switching replaces that saved class and its catch-up link when you end.`
+    : "Lesson Slides already has saved work for this class. Switching replaces that saved class and its catch-up link when you end.";
+  return {
+    title: `Switch to ${to.short}?`,
+    body,
+    stay: liveSlotStayLabel(current.module, current.slot),
+    replace: "Switch and replace",
+  };
+}
+
+/**
+ * Fix the Stay button label to match spec ``Stay on Class 3`` style.
+ *
+ * @param {string} module
+ * @param {string} slot
+ * @returns {string}
+ */
+export function liveSlotStayLabel(module, slot) {
+  const num = String(slot || "").trim().toUpperCase().replace(/^C/, "") || slot;
+  return `Stay on Class ${num}`;
+}
+
+/**
+ * Deck replace dialog for Previous / blank on Set Class (MCK-586).
+ *
+ * @param {{module: string, slot: string, fromLine: string, toLine: string}} parts
+ * @returns {{title: string, route: string, keep: string, replace: string}}
+ */
+export function deckReplaceDialogCopy(parts) {
+  const head = formatModuleClass(parts.module, parts.slot);
+  const route =
+    String(parts.route || "").trim() ||
+    `${String(parts.fromLine || "").trim()} → ${String(parts.toLine || "").trim()}`.trim();
+  return {
+    title: `Replace the deck for ${head.short}?`,
+    route,
+    keep: "Keep current deck",
+    replace: "Replace deck",
+  };
+}
+
+/**
+ * Whether a clicked Previous or blank seed would replace an existing deck.
+ *
+ * @param {{mode?: string, chosen?: boolean, currentAvailable?: boolean}} state
+ * @returns {boolean}
+ */
+export function deckSeedReplaceWouldBlock(state = {}) {
+  if (!state.chosen) return false;
+  const mode = String(state.mode || "current");
+  if (mode !== "previous" && mode !== "blank") return false;
+  return Boolean(state.currentAvailable);
 }
 
 /**
  * Footer line for the Set Class card.
  *
- * Live and test name the module, class, and deck. A test run says
- * "current deck" because it copies that deck. Office names the next open
- * office and leaves the deck clause off.
+ * Live and test name the course, module, and class. Office names the next
+ * open office. Deck chips are omitted from this summary (MCK-586).
  *
- * @param {{mode?: string, module?: string, slot?: string, deck?: string, slides?: string}} parts
- * @returns {string} For example ``Starting live class: Module 2, Class 1, current deck.``
+ * @param {{mode?: string, course?: string, module?: string, slot?: string, deck?: string, slides?: string}} parts
+ * @returns {string}
  */
 export function setClassSummaryLine(parts) {
-  // MCK-447: no Test class choice, so no "Starting test class" line.
   const mode = parts?.mode === "office" ? "office" : "live";
+  const course = String(parts?.course || "").trim().toUpperCase() || "MCF3M";
   const module = String(parts?.module || "M1").trim().toUpperCase();
   const slot = String(parts?.slot || "C1").trim().toUpperCase();
-  const modNum = module.replace(/^M/, "") || module;
-  const modLabel = `Module ${modNum}`;
+  const head = formatModuleClass(module, slot);
   if (mode === "office") {
-    const officeNum = slot.replace(/^O/, "") || slot;
-    return `Starting open office: ${modLabel}, Open office ${officeNum}.`;
+    return `Starting Open office · ${course} · ${head.short}`;
   }
-  const type = "live class";
-  const classNum = slot.replace(/^C/, "") || slot;
-  const deck = parts?.deck === "previous" || parts?.deck === "course" ? parts.deck : "current";
-  const deckPhrase =
-    deck === "previous" ? "previous deck" : deck === "course" ? "course deck" : "current deck";
-  const slides = String(parts?.slides || "").replace(/\s+/g, " ").trim();
-  const slidesClause = slides ? `, ${slides}` : "";
-  return `Starting ${type}: ${modLabel}, Class ${classNum}, ${deckPhrase}${slidesClause}.`;
+  return `Starting Live class · ${course} · ${head.short}`;
 }

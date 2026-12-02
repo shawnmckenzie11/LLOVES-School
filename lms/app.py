@@ -127,6 +127,7 @@ from school_db import (  # noqa: E402
     DeleteTestLiveClassConflict,
     LiveRunKindConflict,
     DeckReplaceNotConfirmed,
+    SavedClassReplaceNotConfirmed,
     SlideCountMismatch,
     GroupAnswerLocked,
     RankAgreeConflict,
