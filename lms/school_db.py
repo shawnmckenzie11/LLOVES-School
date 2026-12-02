@@ -17362,9 +17362,53 @@ class SchoolDB(LovesDB):
                     int(class_id), module_key, slot_key
                 ),
             }
+        source_real_only = self._active_test_session(int(class_id))
         # Fast path. The write transaction reads this again, including the
         # join-stage exemption, so a slot that goes live mid-copy is refused.
         self._refuse_deck_copy_into_live_slot(int(class_id), module_key, slot_key)
+        if choice == "course":
+            src_m, src_s = self._require_live_lesson_token(
+                str(source_module or ""), str(source_slot or "")
+            )
+            source_class = int(class_id)
+            if source_class_id not in (None, ""):
+                source_class = int(source_class_id)
+            if source_class != int(class_id):
+                if teacher_user_id is None or not self.teacher_owns_class(
+                    int(teacher_user_id), source_class
+                ):
+                    raise PermissionError("You can't copy a deck from that class.")
+                if not self.teacher_owns_class(int(teacher_user_id), int(class_id)):
+                    raise PermissionError("You can't copy a deck into that class.")
+                if self._course_code_for_class(source_class) != course:
+                    raise ValueError("Choose a deck from this course.")
+                self._require_deck_copy_sibling(
+                    int(class_id), source_class, int(teacher_user_id)
+                )
+                if not self.class_has_current_live_deck(
+                    source_class, src_m, src_s
+                ):
+                    raise ValueError(f"No deck saved for {src_m} {src_s}.")
+            else:
+                if src_m == module_key and src_s == slot_key:
+                    raise ValueError("Choose a different deck from this course.")
+                source_path = metadata_path(course, src_m, src_s)
+                on_disk = (
+                    source_path.is_file()
+                    and source_path.parent.parent.name == course
+                )
+                has_overlay = self._slot_has_deck_overlay(
+                    int(class_id),
+                    src_m,
+                    src_s,
+                    real_deck_only=source_real_only,
+                )
+                if not on_disk and not has_overlay:
+                    raise ValueError(f"No deck saved for {src_m} {src_s}.")
+                if not self.class_live_deck_available(
+                    int(class_id), src_m, src_s
+                ):
+                    raise ValueError(f"No deck saved for {src_m} {src_s}.")
         if (
             require_replace_confirm
             and not replace
@@ -17378,7 +17422,6 @@ class SchoolDB(LovesDB):
         source_m: str | None = None
         source_s: str | None = None
         source_class: int | None = None
-        source_real_only = self._active_test_session(int(class_id))
         if choice == "previous":
             source_s = previous_challenge_slot(slot_key)
             source_m = module_key
