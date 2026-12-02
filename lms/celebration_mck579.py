@@ -20,6 +20,8 @@ except ImportError:
 
 try:
     from celebration import (
+        AwardTallyStale,
+        STAFF_COPY,
         COUNTED_SESSION_STATUSES,
         SETTING_HELD_CARDS,
         SETTING_PUBLIC_SNAPSHOT,
@@ -44,6 +46,8 @@ try:
     )
 except ImportError:
     from lms.celebration import (  # type: ignore
+        AwardTallyStale,
+        STAFF_COPY,
         COUNTED_SESSION_STATUSES,
         SETTING_HELD_CARDS,
         SETTING_PUBLIC_SNAPSHOT,
@@ -96,6 +100,8 @@ class ClassPreview:
     empty: bool = False
     blocked: str = ""
     period_id: int = 0
+    open_period_id: int = 0
+    last_closed_period_id: int = 0
 
 
 @dataclass
@@ -103,7 +109,6 @@ class _CommitClassWork:
     """Precomputed announce writes for one class (gather runs before the txn)."""
 
     preview: ClassPreview
-    reuse: dict[str, Any] | None = None
     backfill: bool = False
     leaders0: list[dict[str, Any]] | None = None
     leaders_close: list[dict[str, Any]] = field(default_factory=list)
@@ -136,6 +141,95 @@ def _class_has_award_periods(school: Any, semester_id: int, class_id: int) -> bo
     return row is not None
 
 
+
+
+def _snapshot_leaders_for_course(
+    school: Any, course: str, class_id: int
+) -> list[dict[str, Any]]:
+    """Leaders from the frozen snapshot card for one course/class."""
+    try:
+        from celebration import _held_payload, _parse_snapshot, _resolve_ref  # noqa: PLC0415
+    except ImportError:
+        from lms.celebration import _held_payload, _parse_snapshot, _resolve_ref  # noqa: PLC0415
+
+    leaders: list[dict[str, Any]] = []
+    for payload in (
+        _parse_snapshot(school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, None)),
+        _held_payload(school)[1],
+    ):
+        if not payload:
+            continue
+        for card in payload.get("cards") or []:
+            if not isinstance(card, dict) or card.get("key") != "engaged":
+                continue
+            if str(card.get("course") or "") != str(course or ""):
+                continue
+            card_cid = int(card.get("class_id") or 0)
+            if card_cid not in (0, int(class_id)):
+                continue
+            for ref in card.get("students") or []:
+                if int(ref.get("class_id") or 0) != int(class_id):
+                    continue
+                row = _resolve_ref(school, ref)
+                if row is None:
+                    continue
+                leaders.append(
+                    {
+                        "class_id": int(class_id),
+                        "student_id": int(ref["student_id"]),
+                        "name": student_public_name(row),
+                        "rank": 1,
+                    }
+                )
+            if leaders:
+                return leaders
+    return []
+
+
+def _leaders_for_first_period_backfill(
+    school: Any,
+    *,
+    semester_id: int,
+    class_id: int,
+    course: str,
+    stats0: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """First synthetic period winners: snapshot/grants, else rank with no skip."""
+    leaders = _snapshot_leaders_for_course(school, course, class_id)
+    if leaders:
+        return _leaders_from_winners(leaders)
+    leaders_ranked, _ = rank_with_skip(school, stats0, set(), set())
+    if leaders_ranked:
+        return leaders_ranked
+    return []
+
+
+def _assert_announce_period_anchor(
+    school: Any,
+    conn: sqlite3.Connection,
+    *,
+    semester_id: int,
+    class_id: int,
+    expected_open_id: int,
+    expected_last_closed_id: int,
+) -> None:
+    """Abort when another announce moved the period rows (MCK-579 concurrency)."""
+    row = conn.execute(
+        """
+        SELECT id FROM celebration_award_periods
+        WHERE semester_id = ? AND class_id = ? AND closed_at IS NULL
+        ORDER BY id DESC LIMIT 1
+        """,
+        (int(semester_id), int(class_id)),
+    ).fetchone()
+    open_id = int(row[0]) if row else 0
+    if int(expected_open_id) != open_id:
+        raise AwardTallyStale(STAFF_COPY.get("announce_stale") or "Refresh and try again.")
+    closed = award_periods.last_closed_period(school, int(semester_id), int(class_id))
+    last_id = int(closed["id"]) if closed else 0
+    if int(expected_last_closed_id) != last_id:
+        raise AwardTallyStale(STAFF_COPY.get("announce_stale") or "Refresh and try again.")
+
 def _prepare_commit_work(
     school: Any,
     *,
@@ -150,13 +244,6 @@ def _prepare_commit_work(
     for preview in previews:
         if preview.blocked:
             continue
-        reuse = _recent_announce_reuse(school, semester_id, preview.class_id, now)
-        if reuse:
-            work.append(_CommitClassWork(preview=preview, reuse=reuse))
-            continue
-        skip_student_ids, skip_row_uids = prior_engaged_for_class(
-            school, int(semester_id), preview.class_id
-        )
         backfill = not _class_has_award_periods(school, semester_id, preview.class_id)
         leaders_close = _leaders_from_winners(preview.winners)
         leaders0: list[dict[str, Any]] | None = None
@@ -177,8 +264,12 @@ def _prepare_commit_work(
                 ),
                 period_id=0,
             )
-            leaders0, _ = rank_with_skip(
-                school, stats0, skip_student_ids, skip_row_uids
+            leaders0 = _leaders_for_first_period_backfill(
+                school,
+                semester_id=int(semester_id),
+                class_id=int(preview.class_id),
+                course=str(course_of.get(preview.class_id, preview.course)),
+                stats0=stats0,
             )
         work.append(
             _CommitClassWork(
@@ -627,6 +718,8 @@ def _announce_impl(
                         window_start=win_start.isoformat(),
                         window_end=win_end.isoformat(),
                         period_id=int(closed.get("id") or 0),
+                        open_period_id=int((reuse.get("open") or {}).get("id") or 0),
+                        last_closed_period_id=int(closed.get("id") or 0),
                     )
                 )
                 continue
@@ -656,6 +749,10 @@ def _announce_impl(
                 )
             )
             continue
+
+        closed_anchor = award_periods.last_closed_period(school, semester_id, cid)
+        last_closed_id = int(closed_anchor.get("id") or 0) if closed_anchor else 0
+        open_period_id = int(open_row.get("id") or 0) if open_row else 0
         skip_student_ids, skip_row_uids = prior_engaged_for_class(
             school, int(semester_id), cid
         )
@@ -691,6 +788,8 @@ def _announce_impl(
                 tied=len(leaders) > 1,
                 skipped_prior=skipped_n,
                 empty=empty,
+                open_period_id=open_period_id,
+                last_closed_period_id=last_closed_id,
             )
         )
 
@@ -804,11 +903,21 @@ def _commit_announce(
         try:
             for item in commit_work:
                 preview = item.preview
-                reuse = item.reuse
+                reuse = _recent_announce_reuse(
+                    school, int(semester_id), int(preview.class_id), now
+                )
                 if reuse:
                     opened.append({**reuse["open"], "reused": True})
                     preview.period_id = int(reuse["closed"]["id"])
                     continue
+                _assert_announce_period_anchor(
+                    school,
+                    conn,
+                    semester_id=int(semester_id),
+                    class_id=int(preview.class_id),
+                    expected_open_id=int(preview.open_period_id),
+                    expected_last_closed_id=int(preview.last_closed_period_id),
+                )
                 backfill = item.backfill
                 leaders0 = item.leaders0 or []
                 leaders_close = item.leaders_close
@@ -927,8 +1036,11 @@ def _commit_announce(
                     "reused": False,
                 }
                 opened.append(new_row)
-                for pid in closed_period_ids:
-                    _sync_grants_for_period(school, conn, semester_id, preview.class_id, pid)
+                if not backfill:
+                    for pid in closed_period_ids:
+                        _sync_grants_for_period(
+                            school, conn, semester_id, preview.class_id, pid
+                        )
 
             _write_announced_snapshot_cards(school, previews)
             if began:
@@ -1095,11 +1207,21 @@ def scrub_celebration_storage_for_deleted_students(
         clear_public_celebration_memo()
 
 
-def purge_class_celebration_settings(school: Any, course_titles: set[str]) -> None:
-    """Drop snapshot and held cards for deleted courses (MCK-579)."""
-    if not course_titles:
+def purge_class_celebration_settings(school: Any, class_ids: set[int]) -> None:
+    """Drop snapshot and held cards for deleted classes (MCK-579)."""
+    if not class_ids:
         return
+    targets = {int(x) for x in class_ids if int(x) > 0}
     from celebration import _held_payload, _parse_snapshot  # noqa: PLC0415
+
+    def _card_class_id(card: dict) -> int:
+        cid = int(card.get("class_id") or 0)
+        if cid:
+            return cid
+        for ref in card.get("students") or []:
+            if int(ref.get("class_id") or 0) in targets:
+                return int(ref["class_id"])
+        return 0
 
     for setting, parser in (
         (SETTING_PUBLIC_SNAPSHOT, _parse_snapshot),
@@ -1109,14 +1231,17 @@ def purge_class_celebration_settings(school: Any, course_titles: set[str]) -> No
         payload = parser(raw) if setting == SETTING_PUBLIC_SNAPSHOT else _held_payload(school)[1]
         if not payload:
             continue
-        cards = [
-            c
-            for c in (payload.get("cards") or [])
-            if str(c.get("course") or "") not in course_titles
-        ]
-        if len(cards) != len(payload.get("cards") or []):
+        kept = []
+        changed = False
+        for card in payload.get("cards") or []:
+            if not isinstance(card, dict):
+                changed = True
+                continue
+            if _card_class_id(card) in targets:
+                changed = True
+                continue
+            kept.append(card)
+        if changed:
             import json  # noqa: PLC0415
 
-            school.set_school_setting(
-                setting, json.dumps({**payload, "cards": cards})
-            )
+            school.set_school_setting(setting, json.dumps({**payload, "cards": kept}))

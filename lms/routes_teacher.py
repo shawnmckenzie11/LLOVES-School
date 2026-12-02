@@ -12,6 +12,7 @@ from __future__ import annotations
 from routes_common import LaneBlueprint
 from app import (
     AwardTallyBusy,
+    AwardTallyStale,
     AwardTallyShared,
     CELEBRATION_STAFF_COPY,
     DEV_SECRET_KEY,
@@ -2467,7 +2468,7 @@ def register_teacher(app, school, shared):
             )
         except PermissionError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 403
-        except (AwardTallyBusy, AwardTallyShared) as exc:
+        except (AwardTallyBusy, AwardTallyShared, AwardTallyStale) as exc:
             return jsonify({"ok": False, "error": str(exc)}), 409
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400

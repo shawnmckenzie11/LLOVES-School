@@ -8801,19 +8801,15 @@ class LovesDB:
         """Strip celebration snapshot and held cards for classes about to be deleted."""
         if not class_ids:
             return
-        titles = {
-            str(self._section_code_for_class(int(class_id)) or "").strip()
-            for class_id in class_ids
-        }
-        titles.discard("")
-        if not titles:
+        ids = {int(class_id) for class_id in class_ids if int(class_id) > 0}
+        if not ids:
             return
         try:
             from celebration_mck579 import purge_class_celebration_settings
         except ImportError:  # ``lms`` package import
             from lms.celebration_mck579 import purge_class_celebration_settings
 
-        purge_class_celebration_settings(self, titles)
+        purge_class_celebration_settings(self, ids)
 
     def _delete_class_owned_rows(self, class_ids: list[int], present: set[str]) -> None:
         """Delete per-class rows that have no foreign key to ``classes``.

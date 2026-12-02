@@ -143,6 +143,7 @@ from celebration import (  # noqa: E402
     START_FRESH_FAILED,
     STAFF_COPY as CELEBRATION_STAFF_COPY,
     AwardTallyBusy,
+    AwardTallyStale,
     AwardTallyShared,
     staff_announced_panel_rows,
     staff_award_periods,

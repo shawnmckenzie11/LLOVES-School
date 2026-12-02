@@ -230,7 +230,7 @@
       </div>
       <p id="award-fresh-toast" class="award-fresh-success" role="status" hidden></p>
       {% if celebration_announced_rows %}
-      <div id="award-announced-panel" class="award-announced-panel" role="status">
+      <div id="award-announced-panel" class="award-announced-panel">
         <ul class="award-announced-list">
           {% for row in celebration_announced_rows %}
           <li>{{ row.course }} · {{ row.window_label }} —
@@ -267,11 +267,7 @@
       <dialog id="award-fresh-dialog" class="end-live-dialog" aria-labelledby="award-fresh-title">
         <form class="end-live-dialog-form" method="dialog">
           <h2 id="award-fresh-title">Announce winners and start a new month?</h2>
-          <ul id="award-fresh-summary" class="award-fresh-summary">
-            {% for c in celebration_periods %}
-            <li data-class-id="{{ c.class_id }}"{% if c.shared %} data-shared="1"{% endif %}>{{ c.course }} · {{ c.closing_label }}</li>
-            {% endfor %}
-          </ul>
+          <ul id="award-fresh-summary" class="award-fresh-summary"></ul>
           <p class="award-fresh-restarts">Winners appear on the public board until your next announce.</p>
           <p class="award-fresh-stays">Attendance and participation records stay in each course.</p>
           <div class="end-live-dialog-actions">

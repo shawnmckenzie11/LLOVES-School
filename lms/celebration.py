@@ -126,6 +126,7 @@ STAFF_COPY: dict[str, str] = {
     # MCK-579: monthly announce (Wonder placeholder copy).
     "staff_announced_panel": "On the public board until you announce next month.",  # Wonder copy slot
     "staff_period_running": "{since} — attendance counts toward the next announce.",  # Wonder copy slot
+    "announce_stale": "Another announce finished while this one was loading. Refresh the page and try again.",  # Wonder copy slot
     "announce_failed": "Couldn't announce winners. Try again.",  # Wonder copy slot
 }
 
@@ -1133,51 +1134,63 @@ def staff_announced_panel_rows(school: Any, teacher_user_id: int) -> list[dict[s
         )
     return rows
 
+
+def _engaged_snapshot_card(
+    school: Any,
+    *,
+    course: str,
+    class_id: int,
+    period: dict[str, Any],
+    winner_rows: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Ids-only Most Engaged card for snapshot storage (names resolved live)."""
+    refs: list[dict[str, Any]] = []
+    for win in winner_rows:
+        cid = int(win.get("class_id") or class_id)
+        sid = int(win.get("student_id") or 0)
+        if sid <= 0:
+            continue
+        row = _roster_row(school, cid, sid)
+        if row is None:
+            continue
+        fp = str(win.get("fp") or "") or _student_fp(
+            school, cid, sid, _roster_token(row)
+        )
+        refs.append({"class_id": cid, "student_id": sid, "fp": fp})
+    if not refs:
+        return None
+    start = award_periods.school_date(period.get("starts_at"))
+    end = award_periods.school_date(period.get("window_end") or period.get("closed_at"))
+    label = award_periods.period_label(start, end, WONDER_COPY)
+    return {
+        "key": "engaged",
+        "title": WONDER_COPY["engaged_title"],
+        "kicker": "",
+        "course": str(course or "").strip(),
+        "class_id": int(class_id),
+        "students": refs,
+        "period_id": int(period.get("id") or 0),
+        "period_start": start.isoformat() if start else str(period.get("starts_at") or ""),
+        "through": end.isoformat() if end else "",
+        "window_label": label,
+        "period_label": label,
+    }
+
+
 def _card_from_announced_period(
     school: Any, course: str, period: dict[str, Any], winners: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
     """Snapshot-shaped Most Engaged card from stored winner rows."""
     if not winners:
         return None
-    leaders: list[dict[str, Any]] = []
-    refs = []
-    for win in winners:
-        row = _roster_row(school, win["class_id"], win["student_id"])
-        if row is None:
-            continue
-        fp = str(win.get("fp") or "") or _student_fp(
-            school, int(win["class_id"]), int(win["student_id"]), _roster_token(row)
-        )
-        refs.append(
-            {
-                "class_id": int(win["class_id"]),
-                "student_id": int(win["student_id"]),
-                "fp": fp,
-            }
-        )
-        leaders.append(
-            {
-                "class_id": int(win["class_id"]),
-                "student_id": int(win["student_id"]),
-                "name": student_public_name(row),
-                "present": 0,
-                "points": 0.0,
-            }
-        )
-    if not refs:
-        return None
-    leaders.sort(key=lambda s: str(s.get("name") or "").lower())
-    card = _engaged_card(course, leaders)
-    start = award_periods.school_date(period.get("starts_at"))
-    end = award_periods.school_date(period.get("window_end") or period.get("closed_at"))
-    label = award_periods.period_label(start, end, WONDER_COPY)
-    card["students"] = refs
-    card["period_id"] = int(period["id"])
-    card["period_start"] = start.isoformat() if start else str(period.get("starts_at") or "")
-    card["through"] = end.isoformat() if end else ""
-    card["window_label"] = label
-    card["period_label"] = label
-    return card
+    class_id = int(winners[0].get("class_id") or period.get("class_id") or 0)
+    return _engaged_snapshot_card(
+        school,
+        course=course,
+        class_id=class_id,
+        period=period,
+        winner_rows=winners,
+    )
 
 
 def _write_announced_snapshot_cards(school: Any, previews: Any) -> None:
@@ -1441,6 +1454,10 @@ def refresh_public_celebration_snapshot(school: Any) -> dict[str, Any]:
 
 class AwardTallyBusy(RuntimeError):
     """Start fresh refused: a class in scope is running right now."""
+
+
+class AwardTallyStale(RuntimeError):
+    """Open award period changed while announce was in flight."""
 
 
 class AwardTallyShared(RuntimeError):
@@ -2244,6 +2261,28 @@ def forget_featured_students(school: Any, class_id: int, student_ids: Any) -> bo
     return hit
 
 
+
+
+def _engaged_grant_exists(
+    school: Any, class_id: int, student_id: int, source_ref: str
+) -> bool:
+    """True when this student already has an engaged grant under ``source_ref``."""
+    try:
+        with school._lock:
+            row = school.conn.execute(
+                """
+                SELECT 1 FROM avatar_reward_grants
+                WHERE class_id = ? AND student_id = ? AND source = 'engaged'
+                  AND source_ref = ?
+                LIMIT 1
+                """,
+                (int(class_id), int(student_id), str(source_ref)),
+            ).fetchone()
+        return row is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def reward_appearances(school: Any) -> list[dict[str, Any]]:
     """Featured appearances that earn a Celebrations avatar reward (MCK-116 S1).
 
@@ -2312,10 +2351,24 @@ def reward_appearances(school: Any) -> list[dict[str, Any]]:
                 continue
             # MCK-133: a new award period is a new appearance.
             period = int(row.get("period") or 0)
+            bare_ref = f"engaged:{semester_id}:{epoch}:{course}"
+            if (
+                period
+                and _engaged_grant_exists(
+                    school, ids["class_id"], ids["student_id"], bare_ref
+                )
+                and not _engaged_grant_exists(
+                    school,
+                    ids["class_id"],
+                    ids["student_id"],
+                    f"{bare_ref}:p{period}",
+                )
+            ):
+                period = 0
             suffix = f":p{period}" if period else ""
             out.append(
                 {**ids, "source": "engaged",
-                 "source_ref": f"engaged:{semester_id}:{epoch}:{course}{suffix}",
+                 "source_ref": f"{bare_ref}{suffix}",
                  "award_title": WONDER_COPY["engaged_title"]}
             )
     return out

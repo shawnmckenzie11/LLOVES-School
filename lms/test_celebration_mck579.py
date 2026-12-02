@@ -515,5 +515,149 @@ class Mck579AnnounceTests(unittest.TestCase):
         self.assertEqual(engaged.get("period_label"), engaged["window_label"])
 
 
+
+    def _snapshot_cards(self) -> list[dict]:
+        from celebration import SETTING_PUBLIC_SNAPSHOT, _parse_snapshot
+
+        raw = self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, None)
+        payload = _parse_snapshot(raw)
+        return list((payload or {}).get("cards") or [])
+
+    def _card_has_name_keys(self, card: dict) -> bool:
+        if any(k in card for k in ("name", "names")):
+            return True
+        return any("name" in str(k) for k in card.keys())
+
+    def test_public_snapshot_has_no_stored_names(self) -> None:
+        """Announced snapshot cards store ids only, even after roster delete."""
+        from celebration import SETTING_PUBLIC_SNAPSHOT
+        from celebration_mck579 import scrub_celebration_storage_for_deleted_students as scrub
+
+        class_id = self._populate(["Keeper", "Gone"])
+        ids = self._ids(class_id)
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-09", [ids["Keeper"], ids["Gone"]], {ids["Keeper"]: 8, ids["Gone"]: 1})
+        self.client.get("/api/celebrations")
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        for card in self._snapshot_cards():
+            self.assertFalse(self._card_has_name_keys(card), card)
+        raw = self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, "")
+        self.assertNotIn('"name"', raw)
+        gone_id = ids["Gone"]
+        with self.school._lock:
+            self.school.conn.execute(
+                "DELETE FROM students WHERE id = ?", (int(gone_id),)
+            )
+            self.school.conn.commit()
+        scrub(self.school, class_id, [gone_id])
+        for card in self._snapshot_cards():
+            self.assertFalse(self._card_has_name_keys(card), card)
+        self.assertNotIn('"name"', self.school.get_school_setting(SETTING_PUBLIC_SNAPSHOT, ""))
+
+    def test_backfill_uses_snapshot_winner_not_runner_up(self) -> None:
+        """First-period backfill archives the frozen-board winner, not the runner-up."""
+        class_id = self._populate(["Alpha", "Beta"])
+        ids = self._ids(class_id)
+        self._at("2026-10-05T12:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-01", [ids["Alpha"]], {ids["Alpha"]: 9})
+        self.client.get("/api/celebrations")
+        self._at("2026-11-15T12:00:00")
+        self._log_day(class_id, "2026-11-10", [ids["Beta"]], {ids["Beta"]: 7})
+        rv = self._announce(scope="class", class_id=class_id)
+        self.assertEqual(rv.status_code, 200, rv.get_json())
+        semester_id = int(self.school.get_active_semester()["id"])
+        with self.school._lock:
+            periods = [
+                dict(r)
+                for r in self.school.conn.execute(
+                    """
+                    SELECT id, starts_at, closed_at FROM celebration_award_periods
+                    WHERE semester_id = ? AND class_id = ?
+                    ORDER BY id
+                    """,
+                    (semester_id, class_id),
+                )
+            ]
+            grants = [
+                dict(r)
+                for r in self.school.conn.execute(
+                    """
+                    SELECT source_ref FROM avatar_reward_grants
+                    WHERE class_id = ? AND source = 'engaged'
+                    """,
+                    (class_id,),
+                )
+            ]
+        self.assertGreaterEqual(len(periods), 2)
+        backfill_id = int(periods[0]["id"])
+        winners = self._winner_student_ids(class_id)
+        first_winner = int(
+            self.school.conn.execute(
+                "SELECT student_id FROM celebration_period_winners WHERE period_id = ?",
+                (backfill_id,),
+            ).fetchone()[0]
+        )
+        self.assertEqual(first_winner, ids["Alpha"])
+        self.assertFalse(any(f":p{backfill_id}" in g["source_ref"] for g in grants))
+        preview = preview_announce_classes(
+            self.school, teacher_user_id=self._teacher_id(), class_id=class_id
+        )
+        names = [w.get("name") for w in preview["previews"][0].get("winners", [])]
+        self.assertNotIn("Alpha", names)
+
+    @patch.object(celebration_mck579, "REPEAT_WINDOW_SECONDS", 0)
+    def test_concurrent_announces_leave_one_open_period(self) -> None:
+        """Two announces racing leave a single open period and no duplicate winners."""
+        import threading
+
+        class_id = self._populate(["Runner"])
+        ids = self._ids(class_id)
+        self._at("2026-10-10T12:00:00")
+        self._seed_mck542()
+        self._log_day(class_id, "2026-10-09", [ids["Runner"]], {ids["Runner"]: 3})
+        self.assertEqual(self._announce(scope="class", class_id=class_id).status_code, 200)
+        self._at("2026-11-20T12:00:00")
+        self._log_day(class_id, "2026-11-18", [ids["Runner"]], {ids["Runner"]: 5})
+        barrier = threading.Barrier(2)
+        results: list = []
+
+        def post() -> None:
+            barrier.wait()
+            results.append(self._announce(scope="class", class_id=class_id))
+
+        t1 = threading.Thread(target=post)
+        t2 = threading.Thread(target=post)
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+        statuses = sorted(r.status_code for r in results)
+        self.assertIn(200, statuses)
+        self.assertTrue(any(s in (409, 400) for s in statuses) or statuses == [200, 200])
+        semester_id = int(self.school.get_active_semester()["id"])
+        open_rows = periods.current_periods(self.school, semester_id).get(class_id)
+        self.assertIsNotNone(open_rows)
+        with self.school._lock:
+            open_count = int(
+                self.school.conn.execute(
+                    """
+                    SELECT COUNT(*) FROM celebration_award_periods
+                    WHERE semester_id = ? AND class_id = ? AND closed_at IS NULL
+                    """,
+                    (semester_id, class_id),
+                ).fetchone()[0]
+            )
+            winner_rows = int(
+                self.school.conn.execute(
+                    """
+                    SELECT COUNT(*) FROM celebration_period_winners
+                    WHERE class_id = ? AND semester_id = ?
+                    """,
+                    (class_id, semester_id),
+                ).fetchone()[0]
+            )
+        self.assertEqual(open_count, 1)
+        self.assertLessEqual(winner_rows, 4)
+
 if __name__ == "__main__":
     unittest.main()

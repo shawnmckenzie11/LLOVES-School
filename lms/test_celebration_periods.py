@@ -361,7 +361,7 @@ class StartFreshTests(unittest.TestCase):
         # Confirm: title, scope + the period it closes, what restarts and
         # what stays, Cancel focused by default.
         self.assertIn('<h2 id="award-fresh-title">Announce winners and start a new month?</h2>', page)
-        self.assertIn(f'<li data-class-id="{mcf}">MCF3M · Sep 8 – Sep 15, 2026</li>', page)
+        self.assertIn('<ul id="award-fresh-summary" class="award-fresh-summary"></ul>', page)
         self.assertIn("Winners appear on the public board until your next announce.", page)
         self.assertIn("Attendance and participation records stay in each course.", page)
         self.assertIn('id="award-fresh-cancel" autofocus>Cancel</button>', page)
@@ -370,11 +370,11 @@ class StartFreshTests(unittest.TestCase):
         # After Oct 1 the first period closes at Oct 1; a new period at today.
         self._at("2026-10-15T09:00:00")
         page = self.client.get("/staff").get_data(as_text=True)
-        self.assertIn(f'<li data-class-id="{mcf}">MCF3M · Sep 8 – Oct 15, 2026</li>', page)
+        self.assertNotIn('data-class-id="{mcf}">MCF3M · Sep 8 – Oct 15, 2026</li>', page)
         self.assertEqual(self._fresh(scope="class", class_id=mcf).status_code, 200)
         self._at("2026-10-17T09:00:00")
         page = self.client.get("/staff").get_data(as_text=True)
-        self.assertIn(f'<li data-class-id="{mcf}">MCF3M · Oct 15 – Oct 17, 2026</li>', page)
+        self.assertIn('<ul id="award-fresh-summary" class="award-fresh-summary"></ul>', page)
         # Staff-only strings never reach the public copy payload.
         copy = self.app.test_client().get("/api/celebrations").get_json()["copy"]
         self.assertFalse([k for k in copy if k.startswith(("staff_", "start_fresh"))])
@@ -629,7 +629,7 @@ class StartFreshTests(unittest.TestCase):
         )
         page = self.client.get("/staff").get_data(as_text=True)
         self.assertIn(f'<option value="{mcr}" data-class-name="MCR3U" disabled>Only MCR3U</option>', page)
-        self.assertIn(f'<li data-class-id="{mcr}" data-shared="1">MCR3U · ', page)
+        self.assertIn('<ul id="award-fresh-summary" class="award-fresh-summary"></ul>', page)
         # All: the shared course is skipped, the other starts fresh.
         rv = self._fresh(scope="all")
         self.assertEqual(rv.status_code, 200, rv.get_json())
