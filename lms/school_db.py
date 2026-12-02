@@ -2703,11 +2703,17 @@ class LovesDB:
         self._live_database_url = live_database_url
         self._live_presence_schema = live_presence_schema
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            from sentry_db_trace import school_sqlite_connection_factory
+        except ImportError:
+            from lms.sentry_db_trace import school_sqlite_connection_factory
+
         self.conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
             timeout=SQLITE_BUSY_TIMEOUT_MS / 1000,
             isolation_level=None,
+            factory=school_sqlite_connection_factory(),
         )
         # One worker at a time runs the DDL + seed (MCK-104, MCK-76). The WAL
         # switch is inside the lock too: on a fresh file the workers raced it
