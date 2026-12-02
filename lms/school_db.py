@@ -38805,6 +38805,43 @@ class SchoolDB(LovesDB):
         except Exception:  # noqa: BLE001 - setup may not have a live board yet
             return None
 
+    def _student_public_group_member(
+        self, row: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Return one allow-listed teammate row for student ``groups`` payloads.
+
+        The student portal only needs display name and avatar key for
+        classmates on a team. Full ``game_state`` member rows include points
+        and moods and must not reach ``/api/student/state``.
+        """
+        try:
+            member_id = int(row["id"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        label = str(row.get("codename") or row.get("first_name") or "").strip()
+        if not label:
+            return None
+        return {
+            "id": member_id,
+            "codename": label,
+            "character_key": row.get("character_key"),
+        }
+
+    def _student_public_groups(
+        self, teams: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Copy session teams with redacted ``members`` for student clients."""
+        public: list[dict[str, Any]] = []
+        for team in teams:
+            copied = dict(team)
+            copied["members"] = [
+                member
+                for row in team.get("members") or []
+                if (member := self._student_public_group_member(row)) is not None
+            ]
+            public.append(copied)
+        return public
+
     def apply_student_live_group_projection(
         self, payload: dict[str, Any], session_id: int
     ) -> dict[str, Any]:
@@ -38813,7 +38850,8 @@ class SchoolDB(LovesDB):
         teacher = self.live_session_teacher_state_payload(session_id)
         run = bool(teacher.get("run_as_group"))
         board_on = bool(teacher.get("scoreboard_visible"))
-        groups = self._named_teams_for_live_session(session_id) if run else []
+        raw_groups = self._named_teams_for_live_session(session_id) if run else []
+        groups = self._student_public_groups(raw_groups) if run else []
         payload["groups"] = groups
         if not run:
             payload["my_team"] = None
