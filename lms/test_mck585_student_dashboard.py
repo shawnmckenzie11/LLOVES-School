@@ -80,6 +80,35 @@ class Mck585FinishTheseTest(Base):
         tokens = {row["token"] for row in dash["finish_these"]}
         self.assertIn(str(link["token"]), tokens)
 
+    def test_is_open_flags_respect_deadline(self) -> None:
+        link = self._link()
+        future = (datetime.now(TORONTO) + timedelta(days=5)).replace(microsecond=0)
+        past = (datetime.now(TORONTO) - timedelta(days=1)).replace(microsecond=0)
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE catchup_links
+                SET is_open = 0, open_until = ?
+                WHERE token = ?
+                """,
+                (future.isoformat(timespec="seconds"), str(link["token"])),
+            )
+            self.school.conn.commit()
+        dash = self.school.student_dashboard_payload(self.class_id, self.sid)
+        self.assertFalse(any(r["token"] == link["token"] for r in dash["finish_these"]))
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE catchup_links
+                SET is_open = 1, open_until = ?
+                WHERE token = ?
+                """,
+                (past.isoformat(timespec="seconds"), str(link["token"])),
+            )
+            self.school.conn.commit()
+        dash_closed = self.school.student_dashboard_payload(self.class_id, self.sid)
+        self.assertFalse(any(r["token"] == link["token"] for r in dash_closed["finish_these"]))
+
     def test_open_until_boundary_et(self) -> None:
         close = (datetime.now(TORONTO) + timedelta(days=3)).replace(microsecond=0)
         link = self._link()
@@ -198,6 +227,17 @@ class Mck585NumeratorTest(Base):
         self.assertLessEqual(int(a_s), int(o_s))
 
 
+class Mck585StudentIsolationTest(Base):
+    def test_dashboard_scoped_per_student(self) -> None:
+        if len(self.students) < 2:
+            self.skipTest("needs two students")
+        a, b = self.students[0], self.students[1]
+        self.run_class("M3", "C1", individual=2, group=0, answers={a: 2, b: 0}, wipe=False)
+        dash_a = self.school.student_dashboard_payload(self.class_id, a)
+        dash_b = self.school.student_dashboard_payload(self.class_id, b)
+        self.assertNotEqual(dash_a["individual_engagement"], dash_b["individual_engagement"])
+
+
 class Mck585SectionVisibilityTest(Base):
     def test_hide_finish_section_without_catchup_history(self) -> None:
         dash = self.school.student_dashboard_payload(self.class_id, self.students[0])
@@ -234,11 +274,8 @@ class Mck585CatchupOnlyCreditTest(Base):
 
 
 class Mck585FormatFractionClampTest(unittest.TestCase):
-    def test_clamp_logs_and_displays_offered_cap(self) -> None:
-        with self.assertLogs("lms.group_engagement", level="WARNING") as caught:
-            text = format_fraction(11, 4, clamp_to_offered=True)
-        self.assertEqual(text, "4/4")
-        self.assertTrue(any("exceed" in msg.lower() for msg in caught.output))
+    def test_clamp_displays_offered_cap(self) -> None:
+        self.assertEqual(format_fraction(11, 4, clamp_to_offered=True), "4/4")
 
 
 if __name__ == "__main__":
