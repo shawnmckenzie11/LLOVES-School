@@ -545,6 +545,7 @@
              data-next-label="{{ set_class.label }}"
              data-open-office-next='{{ set_class.open_office_next | tojson }}'
              data-saved-slots='{{ (set_class.saved or {}) | tojson }}'
+             data-saved-meta='{{ (set_class.saved_meta or {}) | tojson }}'
              data-slots-by-module='{{ (packs.slots_by_module or {"M1": ["C1", "C2", "C3", "C4"]}) | tojson }}'>
           <label class="live-pack-field" for="live-course-select" hidden>
             <span>Course code</span>
@@ -580,11 +581,21 @@
               </label>
               <label class="live-pack-field" for="live-class-select"{% if course_simple %} hidden{% endif %}>
                 <span>Class</span>
+                <div class="live-class-select-wrap">
                 <select id="live-class-select" aria-label="Class">
                   {% for slot in (packs.slots_by_module or {}).get(set_class.module, ['C1', 'C2', 'C3', 'C4']) %}
                   <option value="{{ slot }}"{% if slot == set_class.slot %} selected{% endif %}>{{ set_class.module }} {{ slot }}</option>
                   {% endfor %}
                 </select>
+                </div>
+                <div id="live-slot-switch-popover" class="live-slot-switch-popover" hidden role="dialog" aria-modal="true" aria-labelledby="live-slot-switch-title">
+                  <h3 class="live-slot-switch-title" id="live-slot-switch-title"></h3>
+                  <p class="live-slot-switch-body" id="live-slot-switch-body"></p>
+                  <div class="live-slot-switch-actions">
+                    <button type="button" class="secondary" id="live-slot-switch-stay" autofocus>Stay on current class</button>
+                    <button type="button" class="btn-danger" id="live-slot-switch-replace">Switch and replace</button>
+                  </div>
+                </div>
               </label>
             </div>
           </div>
@@ -666,7 +677,7 @@
           </div>
         </div>
         <div class="set-class-footer" id="set-class-footer">
-          <p class="set-class-summary" id="set-class-summary">Starting live class: Module {{ set_class.module[1:] }}, Class {{ set_class.slot[1:] }}, current deck.</p>{# copy: Wonder #}
+          <p class="set-class-summary" id="set-class-summary">Starting Live class · {{ packs.course or set_class.course or 'MCF3M' }} · {{ set_class.module }} · Class {{ set_class.slot[1:] }}</p>{# copy: set_class_mode.js #}
           <button type="button" class="set-class-start" id="set-class-start">Start live class</button>{# copy: Wonder #}
         </div>
         {# Text is set by savedSlotPrompt in set_class_mode.js. #}
@@ -675,8 +686,19 @@
             <h2 id="set-class-saved-title"></h2>
             <p id="set-class-saved-body"></p>
             <div class="end-live-dialog-actions">
-              <button type="submit" class="secondary" value="change" autofocus>Change class number</button>
-              <button type="submit" class="btn-danger" value="override" id="set-class-saved-override">Override</button>
+              <button type="submit" class="secondary" value="change" id="set-class-saved-change" autofocus>Change class number</button>
+              <button type="submit" class="btn-danger" value="replace" id="set-class-saved-replace">Replace saved class</button>
+            </div>
+          </form>
+        </dialog>
+        {# Text is set by deckReplaceDialogCopy in set_class_mode.js. #}
+        <dialog id="set-class-deck-replace-dialog" class="end-live-dialog" aria-labelledby="set-class-deck-replace-title">
+          <form method="dialog" class="end-live-dialog-form">
+            <h2 id="set-class-deck-replace-title"></h2>
+            <p id="set-class-deck-replace-route" class="live-deck-copy-route"></p>
+            <div class="end-live-dialog-actions">
+              <button type="submit" class="secondary" value="keep" id="set-class-deck-replace-keep" autofocus>Keep current deck</button>
+              <button type="submit" class="btn-danger" value="replace" id="set-class-deck-replace-go">Replace deck</button>
             </div>
           </form>
         </dialog>

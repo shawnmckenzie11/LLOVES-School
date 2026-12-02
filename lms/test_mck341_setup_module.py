@@ -191,7 +191,7 @@ class SetupModuleTests(Base):
         self.assertIn('data-next-slot="C1"', html)
         self.assertIn('value="M2" selected', html)
         self.assertIn('value="C1" selected>M2 C1', html)
-        self.assertIn("Starting live class: Module 2, Class 1", html)
+        self.assertIn("Starting Live class · MCR3U · M2 · Class 1", html)
 
         other_page = self.client.get(f"/staff/class/{other_id}?tab=live&run=1")
         other_html = other_page.get_data(as_text=True)

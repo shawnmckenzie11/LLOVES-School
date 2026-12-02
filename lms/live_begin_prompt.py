@@ -19,6 +19,7 @@ def confirm_begin_then_start(
     live_slot: Any,
     is_test: bool = False,
     is_office: bool = False,
+    replace_saved: bool = False,
     start: Callable[..., dict[str, Any]],
 ) -> dict[str, Any]:
     """Wrap the open module when the prompt still applies, then start.
@@ -61,6 +62,7 @@ def confirm_begin_then_start(
             live_module=module,
             live_slot=slot,
             is_test=bool(is_test),
+            replace_saved=bool(replace_saved),
         )
 
     if is_test or is_office:
