@@ -76,7 +76,7 @@ export function applyCanvasBoardBackground(canvas, imageUrl) {
  * @returns {Promise<HTMLImageElement | null>}
  */
 export function loadBoardBackgroundImage(imageUrl) {
-  const url = safeBoardImageUrl(imageUrl);
+  const url = safeBoardImageUrl(imageUrl) || safeStudentBoardImageUrl(imageUrl);
   if (!url) return Promise.resolve(null);
   const existing = loaded.get(url);
   if (existing) return existing;
