@@ -70,7 +70,7 @@ class PostgresSchoolLockDuringConnectTests(unittest.TestCase):
 
     def test_slow_pg_connect_does_not_hold_write_lock(self) -> None:
         """Another thread can take ``write_lock`` while PG connect is slow."""
-        from board_ops import PostgresBoardOps
+        from board_ops import BoardSessionClosed, PostgresBoardOps
 
         school_lock = threading.Lock()
         presence = _SlowPresence(delay_s=2.0)
@@ -124,7 +124,7 @@ class PostgresBoardWriteConcurrencyTests(unittest.TestCase):
 
         import psycopg
 
-        from board_ops import PostgresBoardOps
+        from board_ops import BoardSessionClosed, PostgresBoardOps
         from live_presence import LivePresenceStore
 
         db_name = f"lloves_mck593_{uuid.uuid4().hex[:8]}"
@@ -218,7 +218,7 @@ class QuitInkRaceTests(unittest.TestCase):
         from unittest import mock
 
         from app import create_app
-        from board_ops import PostgresBoardOps
+        from board_ops import BoardSessionClosed, PostgresBoardOps
         from engagement_events import PostgresEngagementEvents
 
         root = tempfile.TemporaryDirectory()
@@ -305,7 +305,7 @@ class QuitInkRaceTests(unittest.TestCase):
 
         from app import create_app
         from live_presence import LivePresenceStore
-        from board_ops import PostgresBoardOps
+        from board_ops import BoardSessionClosed, PostgresBoardOps
         from engagement_events import PostgresEngagementEvents
 
         root = tempfile.TemporaryDirectory()
@@ -359,8 +359,10 @@ class QuitInkRaceTests(unittest.TestCase):
         run_key = school.live_board_run_key(session_id)
         stop = threading.Event()
         ink_errors: list[BaseException] = []
+        rejected = 0
 
         def ink_burst() -> None:
+            nonlocal rejected
             turn = 0
             while not stop.is_set():
                 try:
@@ -378,6 +380,9 @@ class QuitInkRaceTests(unittest.TestCase):
                         ],
                     )
                     turn += 1
+                except BoardSessionClosed:
+                    rejected += 1
+                    continue
                 except BaseException as exc:  # noqa: BLE001
                     if not stop.is_set():
                         ink_errors.append(exc)
