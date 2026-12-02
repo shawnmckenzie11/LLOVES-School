@@ -738,10 +738,17 @@ def _recent_announce_reuse(
     if created.tzinfo is None:
         created = created.replace(tzinfo=timezone.utc)
     ref = datetime.now(timezone.utc)
-    if (
+    wall_recent = (
         abs((ref - closed_at).total_seconds()) < REPEAT_WINDOW_SECONDS
         and abs((ref - created).total_seconds()) < REPEAT_WINDOW_SECONDS
-    ):
+    )
+    open_start = award_periods._wall(open_row.get("starts_at"))
+    school_anchor = now.replace(tzinfo=None) if now.tzinfo else now
+    school_recent = (
+        open_start is not None
+        and abs((school_anchor - open_start).total_seconds()) < REPEAT_WINDOW_SECONDS
+    )
+    if wall_recent and school_recent:
         return {"closed": closed, "open": open_row, "reused": True}
     return None
 
