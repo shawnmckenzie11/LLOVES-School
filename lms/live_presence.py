@@ -756,41 +756,59 @@ class LivePresenceStore:
             RuntimeError: A row for this session was still present.
         """
         sid = int(session_id)
+        try:
+            from sentry_db_trace import traced_pg_execute
+        except ImportError:
+            from lms.sentry_db_trace import traced_pg_execute
+
+        traced = traced_pg_execute
         with self._conn() as conn:
             raw = conn.connection
             previous = raw.autocommit
             raw.autocommit = False
             try:
-                found_attendees = conn.execute(
+                found_attendees = traced(
+                    "db.pg.presence",
+                    raw,
                     """
                     SELECT COUNT(*) AS n FROM live_presence_attendees
                     WHERE live_session_id = %s
                     """,
                     (sid,),
                 ).fetchone()
-                found_session = conn.execute(
+                found_session = traced(
+                    "db.pg.presence",
+                    raw,
                     "SELECT COUNT(*) AS n FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 ).fetchone()
                 removed = int(
                     int(found_attendees["n"] or 0) or int(found_session["n"] or 0)
                 )
-                conn.execute(
+                traced(
+                    "db.pg.presence",
+                    raw,
                     "DELETE FROM live_presence_attendees WHERE live_session_id = %s",
                     (sid,),
                 )
-                conn.execute(
+                traced(
+                    "db.pg.presence",
+                    raw,
                     "DELETE FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 )
-                left_attendees = conn.execute(
+                left_attendees = traced(
+                    "db.pg.presence",
+                    raw,
                     """
                     SELECT COUNT(*) AS n FROM live_presence_attendees
                     WHERE live_session_id = %s
                     """,
                     (sid,),
                 ).fetchone()
-                left_session = conn.execute(
+                left_session = traced(
+                    "db.pg.presence",
+                    raw,
                     "SELECT COUNT(*) AS n FROM live_presence_sessions WHERE id = %s",
                     (sid,),
                 ).fetchone()
@@ -824,13 +842,21 @@ class LivePresenceStore:
         living = sorted({int(sid) for sid in living_ids})
         if not living:
             return 0
+        try:
+            from sentry_db_trace import traced_pg_execute
+        except ImportError:
+            from lms.sentry_db_trace import traced_pg_execute
+
+        traced = traced_pg_execute
         with self._conn() as conn:
             raw = conn.connection
             previous = raw.autocommit
             raw.autocommit = False
             try:
                 marks = ",".join(["%s"] * len(living))
-                present = conn.execute(
+                present = traced(
+                    "db.pg.presence",
+                    raw,
                     f"""
                     SELECT COUNT(*) AS n FROM live_presence_sessions
                     WHERE id NOT IN ({marks})
@@ -839,14 +865,18 @@ class LivePresenceStore:
                 ).fetchone()
                 removed = int(present["n"] or 0)
                 if removed:
-                    conn.execute(
+                    traced(
+                        "db.pg.presence",
+                        raw,
                         f"""
                         DELETE FROM live_presence_attendees
                         WHERE live_session_id NOT IN ({marks})
                         """,
                         living,
                     )
-                    conn.execute(
+                    traced(
+                        "db.pg.presence",
+                        raw,
                         f"""
                         DELETE FROM live_presence_sessions
                         WHERE id NOT IN ({marks})
