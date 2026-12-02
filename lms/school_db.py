@@ -48336,6 +48336,7 @@ class SchoolDB(LovesDB):
                     ON r.class_id = c.class_id AND r.run_key = c.run_key
                 WHERE c.class_id = ? AND c.live_module = ? AND c.live_slot = ?
                   AND r.discarded = 0 AND r.is_real = 1
+                  AND c.run_key NOT LIKE '%~cu%'
                   AND NOT EXISTS (
                     SELECT 1 FROM lesson_slides_dismissed dismissed_run
                     WHERE dismissed_run.class_id = c.class_id
@@ -48684,6 +48685,91 @@ class SchoolDB(LovesDB):
         )
         total += bonus
         return self._as_participation_count(total + nudge)
+
+    def student_dashboard_module_answered(
+        self, class_id: int, live_module: str, student_id: int
+    ) -> int | float:
+        """Latest-run-per-slot answered count for the student dashboard only.
+
+        Matches ``participation_module_offered`` and lesson slides. Omits vote
+        and win bonuses from the X/Y numerator. Catch-up and live answers on
+        superseded runs do not count.
+        """
+        from participation_exclusion import sql_exclude_non_counted_participation_run
+
+        from participation_weight import item_participation_weight
+
+        try:
+            from board_poll_score import module_adjustment
+        except ImportError:
+            from lms.board_poll_score import module_adjustment
+
+        mod = str(live_module or "").strip().upper()
+        pairs = self.participation_module_counted_pairs(class_id, mod)
+        nudge = module_adjustment(self, int(class_id), mod, int(student_id))
+        if not pairs:
+            return self._as_participation_count(nudge)
+        slot_runs: dict[str, str] = {}
+        for slot in ("C1", "C2", "C3", "C4"):
+            run_key = self._latest_real_run_key_for_slot(class_id, mod, slot)
+            if run_key:
+                slot_runs[slot] = str(run_key)
+        if not slot_runs:
+            return self._as_participation_count(nudge)
+        run_filter_parts: list[str] = []
+        run_params: list[Any] = []
+        for slot, run_key in sorted(slot_runs.items()):
+            run_filter_parts.append("(UPPER(p.live_slot) = ? AND p.run_key = ?)")
+            run_params.extend([slot, run_key])
+        run_filter = " AND (" + " OR ".join(run_filter_parts) + ")"
+        pair_expr = "UPPER(p.live_slot) || char(31) || p.question_key"
+        real_run_clause = sql_exclude_non_counted_participation_run(
+            "p.class_id", "p.run_key"
+        )
+        placeholders = ",".join("?" * len(pairs))
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT {pair_expr} AS pair_key, p.prompt_kind, p.item_json
+                FROM participation_answers a
+                INNER JOIN participation_items p
+                    ON p.class_id = a.class_id AND p.run_key = a.run_key
+                   AND p.question_key = a.question_key
+                WHERE p.class_id = ? AND p.live_module = ? AND a.student_id = ?
+                  AND {pair_expr} IN ({placeholders}){run_filter}{real_run_clause}
+                """,
+                (int(class_id), mod, int(student_id), *sorted(pairs), *run_params),
+            ).fetchall()
+        total = 0.0
+        seen: set[str] = set()
+        for row in rows:
+            pair_key = str(row["pair_key"] or "")
+            if not pair_key or pair_key in seen:
+                continue
+            weight = item_participation_weight(
+                str(row["prompt_kind"] or ""),
+                publish_mode="individual",
+                item_json=row["item_json"],
+            )
+            if weight <= 0:
+                continue
+            seen.add(pair_key)
+            total += weight
+        total += self._participation_cell_change_delta(
+            int(class_id), mod, int(student_id), pairs, seen
+        )
+        return self._as_participation_count(total + nudge)
+
+    def catchup_submittable_open_count(self, token: str, student_id: int) -> int:
+        """Unanswered submittable catch-up items a student can still submit."""
+        open_n = 0
+        for question in self.catchup_questions(str(token), int(student_id)):
+            if question.get("answered"):
+                continue
+            if question.get("read_only"):
+                continue
+            open_n += 1
+        return open_n
 
     def participation_module_change_delta(
         self, class_id: int, live_module: str, student_id: int
@@ -49275,20 +49361,26 @@ class SchoolDB(LovesDB):
             if count > 0:
                 offered[slot] = count
                 ran.add(slot)
-        with self._lock:
-            answered_rows = self.conn.execute(
-                f"""
-                SELECT UPPER(p.live_slot) AS slot, COUNT(DISTINCT {pair}) AS n
-                FROM participation_answers a
-                INNER JOIN participation_items p
-                    ON p.class_id = a.class_id AND p.run_key = a.run_key
-                   AND p.question_key = a.question_key
-                WHERE p.class_id = ? AND p.live_module = ? AND a.student_id = ?{real_run_clause}
-                GROUP BY UPPER(p.live_slot)
-                """,
-                (cid, mod, sid),
-            ).fetchall()
-        answered = {str(r["slot"]): int(r["n"]) for r in answered_rows}
+        answered: dict[str, int] = {}
+        for slot in ("C1", "C2", "C3", "C4"):
+            run_key = self._latest_real_run_key_for_slot(cid, mod, slot)
+            if not run_key:
+                continue
+            with self._lock:
+                row = self.conn.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT {pair}) AS n
+                    FROM participation_answers a
+                    INNER JOIN participation_items p
+                        ON p.class_id = a.class_id AND p.run_key = a.run_key
+                       AND p.question_key = a.question_key
+                    WHERE p.class_id = ? AND p.live_module = ? AND a.student_id = ?
+                      AND UPPER(p.live_slot) = ? AND p.run_key = ?{real_run_clause}
+                    """,
+                    (cid, mod, sid, slot, str(run_key)),
+                ).fetchone()
+            if row and int(row["n"] or 0) > 0:
+                answered[slot] = int(row["n"])
         return offered, answered, ran
 
     def student_dashboard_payload(self, class_id: int, student_id: int) -> dict[str, Any]:
@@ -49296,12 +49388,12 @@ class SchoolDB(LovesDB):
         from student_dashboard import (
             SLOTS,
             build_module_card,
+            finish_these_open_count_label,
             module_label,
             module_number,
             past_module_summary,
             pick_current_module,
             dashboard_header_line,
-            finish_these_row_text,
             slot_class_label,
             slot_dot_state,
             slot_state_label,
@@ -49329,41 +49421,61 @@ class SchoolDB(LovesDB):
                     "state_label": slot_state_label(state),
                 }
             )
-        mod_ans = answered_mod.get((sid, str(current)), {"n": 0})["n"]
-        # MCK-548: a teacher's Explore change shows in the student's own
-        # count. Only the number changes; no change flag or who changed it.
-        mod_ans = max(0, int(mod_ans) + self.participation_module_change_delta(cid, str(current), sid))
+        mod_ans = self.student_dashboard_module_answered(cid, str(current), sid)
         mod_off = self.participation_module_offered(
             cid, str(current), include_individual=True, include_group=False
         )
-        finish: list[dict[str, Any]] = []
+        from catchup_landing import (
+            finish_closes_line,
+            finish_these_row_label,
+            link_close_sort_instant,
+            link_still_open,
+        )
+
+        finish_by_slot: dict[tuple[str, str], dict[str, Any]] = {}
+        has_catchup_history = False
         for link in self.list_catchup_links(cid):
-            if not int(link.get("is_open") or 0):
+            has_catchup_history = True
+            link_row = {**link, "class_id": cid}
+            if not link_still_open(self, link_row):
                 continue
-            open_q = [
-                q
-                for q in self.catchup_questions(str(link["token"]), sid)
-                if not q.get("answered")
-            ]
-            if not open_q:
+            slot_key = str(link.get("live_slot") or link.get("label") or "").strip().upper()
+            mod_key = str(link.get("live_module") or "").strip().upper()
+            open_n = self.catchup_submittable_open_count(str(link["token"]), sid)
+            if open_n <= 0:
                 continue
-            slot_key = str(link.get("live_slot") or link.get("label") or "")
-            open_n = len(open_q)
-            finish.append(
-                {
-                    "token": str(link["token"]),
-                    "live_module": str(link.get("live_module") or ""),
-                    "live_slot": slot_key,
-                    "label": slot_key.upper(),
-                    "class_label": slot_class_label(slot_key),
-                    "finish_row_label": finish_these_row_text(slot_key, open_n),
-                    "open_count": open_n,
-                    "url": self.catchup_canonical_path_for_link(
-                        {**link, "class_id": cid}
-                    ),
-                }
+            token = str(link["token"])
+            row = {
+                "token": token,
+                "live_module": mod_key,
+                "live_slot": slot_key,
+                "label": slot_key,
+                "class_label": slot_class_label(slot_key),
+                "finish_row_label": finish_these_row_label(
+                    mod_key, slot_key, open_n
+                ),
+                "open_count": open_n,
+                "open_count_label": finish_these_open_count_label(open_n),
+                "closes_line": finish_closes_line(self, link_row),
+                "close_sort": link_close_sort_instant(self, link_row),
+                "url": self.catchup_canonical_path_for_link(link_row),
+            }
+            dedupe = (mod_key, slot_key)
+            prev = finish_by_slot.get(dedupe)
+            updated = str(link.get("updated_at") or "")
+            if prev is None or updated > str(prev.get("_updated_at") or ""):
+                finish_by_slot[dedupe] = {**row, "_updated_at": updated}
+        finish = list(finish_by_slot.values())
+        finish.sort(
+            key=lambda row: (
+                row["close_sort"],
+                module_number(row["live_module"]),
+                str(row["live_slot"]),
             )
-        finish.sort(key=lambda row: (module_number(row["live_module"]), row["live_slot"]))
+        )
+        for row in finish:
+            row.pop("close_sort", None)
+            row.pop("_updated_at", None)
         past: list[dict[str, Any]] = []
 
         for mod in modules:
@@ -49392,8 +49504,13 @@ class SchoolDB(LovesDB):
             "current_module": str(current),
             "this_module": build_module_card(mod_ans, mod_off, slots=slots),
             "finish_these": finish,
+            "show_finish_these_section": has_catchup_history,
             "past_modules": past,
-            "individual_engagement": format_fraction(int(mod_ans or 0), int(mod_off or 0)),
+            "individual_engagement": format_fraction(
+                int(mod_ans or 0),
+                int(mod_off or 0),
+                clamp_to_offered=True,
+            ),
             "group_engagement": self.group_engagement_fractions(
                 cid, module=str(current)
             ).get(sid, "0/0"),
