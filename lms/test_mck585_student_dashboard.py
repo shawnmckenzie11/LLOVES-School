@@ -196,6 +196,30 @@ class Mck585FinishTheseTest(Base):
         )
         dash_open = self.school.student_dashboard_payload(self.class_id, self.sid)
         self.assertTrue(any(r["token"] == link["token"] for r in dash_open["finish_these"]))
+    def test_finish_these_hidden_after_close_plus_one_second(self) -> None:
+        """Dashboard Finish These drops the row one second after the deadline."""
+        from unittest.mock import patch
+
+        import catchup_landing as landing
+
+        close = (datetime.now(TORONTO) + timedelta(days=1)).replace(microsecond=0)
+        link = self._link()
+        stored = close.isoformat(timespec="seconds")
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE catchup_links SET open_until = ?, is_open = 1 WHERE token = ?",
+                (stored, str(link["token"])),
+            )
+            self.school.conn.commit()
+        frozen = close + timedelta(seconds=1)
+        original_still_open = landing.link_still_open
+
+        def still_open(school, link, *, now=None):
+            return original_still_open(school, link, now=frozen)
+
+        with patch.object(landing, "link_still_open", still_open):
+            dash = self.school.student_dashboard_payload(self.class_id, self.sid)
+        self.assertFalse(any(r["token"] == link["token"] for r in dash["finish_these"]))
 
     def test_distinct_module_labels(self) -> None:
         self.run_class(
@@ -549,6 +573,107 @@ class Mck585GroupSkipFinishTest(Base):
         )
 
 
+class Mck585LcQaGateTest(Base):
+    """LC QA items 4 and 6 on PR #565."""
+
+    def test_done_slot_excludes_finish_these_when_latest_run_complete(self) -> None:
+        """QA 6: Done N/N must not show catch-up open for never-live superseded items."""
+        sid = self.students[0]
+        old_run = self.run_class(
+            "M6",
+            "C1",
+            individual=3,
+            group=0,
+            answers={sid: 0},
+            ensure_data_indices=(0, 1, 2),
+            wipe=False,
+        )
+        self.run_class(
+            "M6",
+            "C1",
+            individual=1,
+            group=0,
+            answers={sid: 1},
+            wipe=False,
+        )
+        self.assertIsNone(
+            self.school.conn.execute(
+                """
+                SELECT 1 FROM participation_answers
+                WHERE class_id = ? AND run_key = ? AND student_id = ? AND source = 'live'
+                LIMIT 1
+                """,
+                (self.class_id, old_run, sid),
+            ).fetchone()
+        )
+        dash = self.school.student_dashboard_payload(self.class_id, sid)
+        c1 = next(row for row in dash["this_module"]["slots"] if row["slot"] == "C1")
+        self.assertEqual(c1["state"], "done")
+        earned, offered = (int(x) for x in dash["individual_engagement"].split("/"))
+        self.assertEqual(earned, offered)
+        self.assertEqual(dash["individual_engagement"], "1/1")
+        m6_c1_rows = [
+            row
+            for row in dash["finish_these"]
+            if row.get("live_module") == "M6" and row.get("live_slot") == "C1"
+        ]
+        self.assertEqual(m6_c1_rows, [])
+        latest_token = next(
+            row["token"]
+            for row in self.school.list_catchup_links(self.class_id)
+            if row.get("live_module") == "M6" and row.get("live_slot") == "C1"
+        )
+        self.assertEqual(self.school.catchup_submittable_open_count(latest_token, sid), 0)
+
+    def test_earlier_module_open_catchup_stays_after_later_module_runs(self) -> None:
+        """QA 4: still-open catch-up from an earlier module keeps its module label."""
+        sid = self.students[0]
+        self.run_class(
+            "M2",
+            "C1",
+            individual=2,
+            group=0,
+            answers={sid: 0},
+            ensure_data_indices=(0, 1),
+            wipe=False,
+        )
+        for slot in ("C2", "C3", "C4"):
+            self.run_class(
+                "M2",
+                slot,
+                individual=1,
+                group=0,
+                answers={sid: 1},
+                wipe=False,
+            )
+        future = (datetime.now(TORONTO) + timedelta(days=5)).replace(microsecond=0)
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE catchup_links
+                SET open_until = ?, is_open = 1
+                WHERE class_id = ?
+                """,
+                (future.isoformat(timespec="seconds"), self.class_id),
+            )
+            self.school.conn.commit()
+        self.run_class(
+            "M3",
+            "C1",
+            individual=1,
+            group=0,
+            answers={sid: 1},
+            wipe=False,
+        )
+        self.assertTrue(self.school.module_complete(self.class_id, "M2"))
+        dash = self.school.student_dashboard_payload(self.class_id, sid)
+        self.assertEqual(dash["current_module"], "M3")
+        m2_rows = [row for row in dash["finish_these"] if row.get("live_module") == "M2"]
+        self.assertEqual(len(m2_rows), 1)
+        self.assertTrue(m2_rows[0]["finish_row_label"].startswith("M2 ·"))
+        self.assertGreater(int(m2_rows[0]["open_count"]), 0)
+
+
 class Mck585DashboardTeacherStepTest(Base):
     """Board poll teacher steps respect latest-run-per-slot on the dashboard only."""
 
@@ -587,6 +712,32 @@ class Mck585DashboardTeacherStepTest(Base):
                 ),
             )
             self.school.conn.commit()
+
+    def test_weekly_teacher_step_on_superseded_run_still_counts(self) -> None:
+        sid = self.students[0]
+        old_run = self.run_class(
+            "M6",
+            "C1",
+            individual=2,
+            group=0,
+            answers={sid: 0},
+            ensure_data_indices=(0, 1),
+            wipe=False,
+        )
+        self.run_class(
+            "M6",
+            "C1",
+            individual=1,
+            group=0,
+            answers={sid: 0},
+            ensure_data_indices=(0,),
+            wipe=False,
+        )
+        self._teacher_board_delta(old_run, sid, 2)
+        dash = self.school.student_dashboard_payload(self.class_id, sid)
+        weekly = self.school.participation_student_module_answered(self.class_id, "M6", sid)
+        self.assertEqual(dash["individual_engagement"], "0/1")
+        self.assertGreaterEqual(float(weekly), 2.0)
 
     def test_superseded_run_teacher_step_ignored_latest_counts(self) -> None:
         sid = self.students[0]
