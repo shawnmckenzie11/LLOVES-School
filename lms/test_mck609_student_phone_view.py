@@ -65,10 +65,19 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
         self.assertIn(">Send</button>", html)
         self.assertNotIn(">Done</button>", html)
 
+    def test_answered_stack_hidden_css(self) -> None:
+        """[hidden] on stack chrome wins over flex display rules."""
+        css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
+        self.assertIn("#answered-stack-pill[hidden]", css)
+        self.assertIn(".me-answered-stack[hidden]", css)
+        block = css.split("#answered-stack-pill[hidden]")[1].split("}", 1)[0]
+        self.assertIn("display: none", block)
+
     def test_board_close_hook_and_mck587(self) -> None:
         """Close tick locks boards; thawPhone uses the text field."""
         ui = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
-        self.assertIn("export function lockStudentQuestionBoardClosed", ui)
+        self.assertIn("export async function lockStudentQuestionBoardClosed", ui)
+        self.assertIn("_pullBoardSnapshot", ui)
         thaw = ui.split("function thawPhone(")[1].split("const queue = createPresenceQueue")[0]
         self.assertIn("allowChange: !readOnly", ui)
         self.assertIn("text.readOnly = false", thaw)
@@ -241,6 +250,53 @@ class Mck609AcceptanceTests(Base):
         self.assertIn("paintAnsweredStackChrome(stackForPill", portal)
         stack_js = (LMS_DIR / "static" / "student_answered_stack.js").read_text(encoding="utf-8")
         self.assertIn("openMinimizedUnanswered", stack_js)
+
+
+    def test_closed_board_read_returns_strokes(self) -> None:
+        """Closed SYW GET still returns saved canvas strokes for the student."""
+        client, sid, _token = self._student_client(int(self.students[0]))
+        student_id = int(self.students[0])
+        placement = self.school.add_staff_question_to_class_playlist(
+            self.class_id,
+            "M1",
+            "C1",
+            question_type="poll",
+            text="Reload ink",
+            page_number=9,
+            stage="round",
+            extra_item={"answer_with": "board"},
+        )
+        self.school.ensure_live_session_items(sid)
+        item = next(
+            row
+            for row in self.school.list_live_session_items(sid)
+            if str(row.get("item_id") or "") == str(placement.get("item_id") or "")
+        )
+        published = self.school.publish_live_session_item(
+            sid, int(item["id"]), publish_mode="individual"
+        )
+        prompt_id = int(published["prompt_id"])
+        self.school.append_question_board_ops(
+            sid,
+            prompt_id,
+            student_id,
+            [
+                {
+                    "type": "stroke_add",
+                    "id": "mck609-reload",
+                    "points": [[0.1, 0.2], [0.4, 0.5]],
+                },
+                {"type": "stroke_end", "id": "mck609-reload"},
+            ],
+        )
+        self.school.submit_question_board(sid, prompt_id, student_id, "")
+        self.school.close_live_session_item(sid, int(item["id"]))
+        res = client.get(f"/api/student/question-board/{prompt_id}")
+        self.assertEqual(res.status_code, 200, res.get_json())
+        body = res.get_json() or {}
+        strokes = (body.get("canvas_view") or {}).get("strokes") or []
+        self.assertGreater(len(strokes), 0)
+        self.assertTrue(body.get("read_only") or body.get("editing_locked"))
 
 
 if __name__ == "__main__":

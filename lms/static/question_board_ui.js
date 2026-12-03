@@ -352,6 +352,11 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     }
     const initial = String(slot.getAttribute("data-qboard-initial-feedback") || "");
     if (initial) paintBoardFeedback(slot, initial);
+    if (typeof root._pullBoardSnapshot === "function") {
+      void root._pullBoardSnapshot(true);
+    } else {
+      root._poll?.kick?.(true);
+    }
     return;
   }
   if (root && root._poll) {
@@ -915,6 +920,33 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   polls.add(poll);
   root._poll = poll;
 
+  /**
+   * Pull one board snapshot (readonly closed cards may stop the poll before the first tick).
+   * @param {boolean} [force]
+   * @returns {Promise<void>}
+   */
+  root._pullBoardSnapshot = async (force = false) => {
+    if (force) poll.kick(true);
+    const query = since ? `?since=${since}` : "";
+    const res = await fetch(
+      urls.read + query,
+      studentInit({ credentials: "same-origin", headers: { Accept: "application/json" } })
+    );
+    if (res.status === 429 || res.status === 503 || res.status >= 500) return;
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) return;
+    applyIncoming(data);
+  };
+  const closedSnapshot =
+    slot.getAttribute("data-qboard-readonly") === "1" ||
+    (slot.closest(".student-live-card") instanceof HTMLElement &&
+      slot.closest(".student-live-card").dataset.liveCardStatus === "closed");
+  if (closedSnapshot) {
+    await root._pullBoardSnapshot(true);
+  } else {
+    void root._pullBoardSnapshot(true);
+  }
+
   submit.addEventListener("click", async () => {
     if (root._editingLocked || pictureUploadBlocksControls()) return;
     if (options.lockOnSubmit && typeof board.closeTextEntry === "function") {
@@ -991,7 +1023,7 @@ async function ensureStudentBoard(slot) {
     lockOnSubmit: true,
   });
   if (slot.getAttribute("data-qboard-readonly") === "1") {
-    lockStudentQuestionBoardClosed(promptId);
+    await lockStudentQuestionBoardClosed(promptId);
   }
 }
 
@@ -1010,7 +1042,7 @@ export function mountStudentQuestionBoards() {
  *
  * @param {string|number} promptId Published prompt id on the lifecycle card.
  */
-export function lockStudentQuestionBoardClosed(promptId) {
+export async function lockStudentQuestionBoardClosed(promptId) {
   const pid = String(promptId || "").trim();
   if (!pid) return;
   document.querySelectorAll(`[data-qboard-prompt="${CSS.escape(pid)}"]`).forEach((slot) => {
@@ -1019,6 +1051,9 @@ export function lockStudentQuestionBoardClosed(promptId) {
   });
   const root = phoneRoots.get(`live:${pid}`);
   if (!(root instanceof HTMLElement)) return;
+  if (typeof root._pullBoardSnapshot === "function") {
+    await root._pullBoardSnapshot(true);
+  }
   const submit = root.querySelector(".prompt-submit");
   const change = root.querySelector(".qboard-change");
   const text = root.querySelector(".qboard-text");

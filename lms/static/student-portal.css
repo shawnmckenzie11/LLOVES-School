@@ -2807,6 +2807,13 @@ body.student-home.is-celebrating .student-me .me-stats {
   letter-spacing: 0.02em;
 }
 
+#answered-stack-pill[hidden],
+#answered-stack-panel[hidden],
+#answered-stack-panel-wrap[hidden],
+.me-answered-stack[hidden] {
+  display: none !important;
+}
+
 .me-answered-stack {
   display: flex;
   flex-direction: column;

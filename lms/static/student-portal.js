@@ -5486,7 +5486,7 @@ function paintLifecycleQuestionStack(payload) {
       const content = item?.content || item?.prompt?.payload || {};
       if (!questionBoardMode(content)) continue;
       const promptId = Number(item?.prompt?.id) || 0;
-      if (promptId) lockStudentQuestionBoardClosed(promptId);
+      if (promptId) void lockStudentQuestionBoardClosed(promptId);
     }
   };
   lockClosedQuestionBoards();
@@ -7694,7 +7694,7 @@ function applyResultsView(event) {
     ];
     const closedItem = rows.find((row) => String(row?.id || "") === itemId);
     const promptId = Number(closedItem?.prompt?.id) || 0;
-    if (promptId) lockStudentQuestionBoardClosed(promptId);
+    if (promptId) void lockStudentQuestionBoardClosed(promptId);
   }
   paintLifecycleQuestionStack(lastStudentPayload);
   liveTiming.noteResultsView(event);

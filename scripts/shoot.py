@@ -7574,6 +7574,61 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         school.end_live_class_session(sid2, record_participation=False)
         _mck208_end_active_live(school, class_id)
 
+        live_wait = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+        sid_wait = int(live_wait["id"])
+        school.set_live_session_teacher_state(
+            sid_wait,
+            live_module="M1",
+            live_slot="C2",
+            stage="round",
+            page_number=3,
+            page_id="round_1",
+            class_set=True,
+        )
+        school.join_live_class_session(sid_wait, maple_id, codename="Maple")
+        wait_placement = school.add_staff_question_to_class_playlist(
+            class_id,
+            "M1",
+            "C2",
+            question_type="mc",
+            text="Waiting only",
+            page_number=22,
+            stage="round",
+            options=["1", "2", "3", "4"],
+            correct_index=0,
+        )
+        school.ensure_live_session_items(sid_wait)
+        wait_item = next(
+            row
+            for row in school.list_live_session_items(sid_wait)
+            if str(row.get("item_id") or "") == str(wait_placement.get("item_id") or "")
+        )
+        school.publish_live_session_item(sid_wait, int(wait_item["id"]), publish_mode="individual")
+        att_wait = school.list_live_session_attendees(sid_wait)
+        visit_wait = str(next(row["visit_token"] for row in att_wait if row.get("codename") == "Maple"))
+        phone_wait = browser.new_context(viewport={"width": 390, "height": 844})
+        wait_page = phone_wait.new_page()
+        wait_page.goto(f"{origin}/student/s/{visit_wait}", wait_until="domcontentloaded")
+        _mck215_reach_live_home(wait_page)
+        wait_page.wait_for_selector("#live-question-stack .student-live-card", timeout=30000)
+        pill_hidden = wait_page.evaluate(
+            """() => {
+              const pill = document.getElementById("answered-stack-pill");
+              if (!pill) return true;
+              if (pill.hidden) return true;
+              return getComputedStyle(pill).display === "none";
+            }"""
+        )
+        if not pill_hidden:
+            raise SystemExit("answered-stack pill visible with zero stack count (MCK-609)")
+        _mask_demo_identity(wait_page)
+        waiting_shot = out_dir / "mck609-waiting-no-stack-pill-390.png"
+        wait_page.screenshot(path=str(waiting_shot))
+        written.append(waiting_shot)
+        phone_wait.close()
+        school.end_live_class_session(sid_wait, record_participation=False)
+        _mck208_end_active_live(school, class_id)
+
         live3 = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
         sid3 = int(live3["id"])
         school.set_live_session_teacher_state(
@@ -7627,13 +7682,27 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         syw_student = phone3.new_page()
         syw_student.goto(f"{origin}/student/s/{visit3}", wait_until="domcontentloaded")
         _mck215_reach_live_home(syw_student)
-        syw_student.wait_for_selector("#live-question-stack, #answered-stack-pill", timeout=30000)
-        syw = out_dir / "mck609-closed-show-your-work-390.png"
+        syw_student.wait_for_selector("#live-question-stack", timeout=30000)
         syw_student.locator(".student-live-card").first.wait_for(state="visible", timeout=30000)
         if syw_student.locator(".qboard-change:visible").count() > 0:
             raise SystemExit("closed SYW still shows Change answer (MCK-609)")
+        syw = out_dir / "mck609-closed-show-your-work-390.png"
         syw_student.screenshot(path=str(syw))
         written.append(syw)
+        syw_student.reload(wait_until="networkidle")
+        _mck215_reach_live_home(syw_student)
+        syw_student.locator(".student-live-card").first.wait_for(state="visible", timeout=30000)
+        syw_student.wait_for_function(
+            """() => {
+              const root = document.querySelector(".qboard-phone");
+              const strokes = root?._boardApi?.getInk?.().strokes;
+              return Array.isArray(strokes) && strokes.length > 0;
+            }""",
+            timeout=30000,
+        )
+        syw_reload = out_dir / "mck609-closed-show-your-work-after-reload-390.png"
+        syw_student.screenshot(path=str(syw_reload))
+        written.append(syw_reload)
         phone3.close()
         browser.close()
     for secret in secrets:
