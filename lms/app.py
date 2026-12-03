@@ -1946,9 +1946,10 @@ def _flush_engagement_rev_bumps(response: Response) -> Response:
 
 
 def _lloves_worker_pid(response: Response) -> Response:
-    """Expose gunicorn worker pid on student ``/state`` (MCK-607 repro)."""
+    """Expose gunicorn worker pid on student live polls and submit (MCK-607 repro)."""
     try:
-        if is_live_state_poll(request.path):
+        path = request.path or ""
+        if is_live_state_poll(path) or path.rstrip("/") == "/api/student/live-prompt/response":
             response.headers["X-Lloves-Worker-Pid"] = str(os.getpid())
     except Exception:  # noqa: BLE001
         pass

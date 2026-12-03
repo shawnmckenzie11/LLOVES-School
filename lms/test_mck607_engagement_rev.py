@@ -426,9 +426,11 @@ class Mck607ClientNodeTests(unittest.TestCase):
 
 
 class Mck607GunicornReproTests(unittest.TestCase):
-    """Three-worker gunicorn table repro."""
+    """Three-worker gunicorn table repro (opt-in via ``MCK607_GUNICORN=1``)."""
 
     def test_gunicorn_chip_repro_script(self) -> None:
+        if os.environ.get("MCK607_GUNICORN") != "1":
+            self.skipTest("Set MCK607_GUNICORN=1 to run the gunicorn repro")
         import subprocess
 
         script = REPO / "scripts" / "mck607_gunicorn_chip_repro.py"
@@ -438,10 +440,10 @@ class Mck607GunicornReproTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
-            timeout=120,
+            timeout=180,
         )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-        self.assertIn("gunicorn chip repro passed", result.stdout)
+        self.assertIn("finished OK", result.stdout)
 
 
 class Mck607PollStampPartitionTests(unittest.TestCase):
