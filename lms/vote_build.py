@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import math
 import binascii
 import hashlib
 import json
@@ -72,6 +73,20 @@ def parse_bonus(raw: Any, *, default: float = BONUS_DEFAULT) -> float:
         value = float(raw)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"bonus must be a number from 0 to {BONUS_MAX:g}") from exc
+    except OverflowError:
+        _logger.warning(
+            "vote bonus overflow (max %s); clamping",
+            BONUS_MAX,
+        )
+        value = BONUS_MAX
+    if not math.isfinite(value):
+        if math.isnan(value):
+            raise ValueError(f"bonus must be a number from 0 to {BONUS_MAX:g}")
+        _logger.warning(
+            "vote bonus non-finite (max %s); clamping",
+            BONUS_MAX,
+        )
+        value = BONUS_MAX if value > 0 else BONUS_MIN
     if value < BONUS_MIN:
         raise ValueError(f"bonus must be a number from 0 to {BONUS_MAX:g}")
     if value > BONUS_MAX:
@@ -89,15 +104,32 @@ def _stored_bonus_value(raw: Any, *, label: str, default: float = BONUS_DEFAULT)
         return float(default)
     try:
         numeric = float(raw)
-    except (TypeError, ValueError):
-        return parse_bonus(raw, default=default)
+    except (TypeError, ValueError, OverflowError):
+        _logger.warning(
+            "stored %s bonus is not numeric; defaulting to zero",
+            label,
+        )
+        return 0.0
+    if not math.isfinite(numeric):
+        _logger.warning(
+            "stored %s bonus is not finite; defaulting to zero",
+            label,
+        )
+        return 0.0
+    if numeric < BONUS_MIN:
+        _logger.warning(
+            "stored %s bonus below floor; clamping to zero",
+            label,
+        )
+        numeric = BONUS_MIN
     if numeric > BONUS_MAX:
         _logger.warning(
             "stored %s bonus above cap (max %s); clamping",
             label,
             BONUS_MAX,
         )
-    return parse_bonus(raw, default=default)
+    snapped = round(numeric / BONUS_STEP) * BONUS_STEP
+    return round(min(BONUS_MAX, max(BONUS_MIN, snapped)), 2)
 
 
 def parse_bonuses(body: dict[str, Any]) -> dict[str, float] | None:
@@ -993,6 +1025,7 @@ def credit_vote_bonus_on_submit(
         return
     vote_key = bonus_question_key(base_key, VOTE_BONUS_SOURCE)
     when = str(answered_at or "").strip() or _stamp()
+    allow_update = _live_session_allows_bonus_update(school, int(session_id))
     with school._lock:
         _upsert_vote_bonus_row(
             school.conn,
@@ -1003,6 +1036,7 @@ def credit_vote_bonus_on_submit(
             student_id=int(student_id),
             when=when,
             points=bonuses["vote_bonus"],
+            allow_update=allow_update,
         )
         school.conn.commit()
 
@@ -1064,6 +1098,14 @@ def _vote_mc_award_payload(
     return payload
 
 
+def _live_session_allows_bonus_update(school: Any, session_id: int) -> bool:
+    """True while the live session is still active (safe to refresh bonus rows)."""
+    session = school.get_live_session(int(session_id))
+    if session is None:
+        return False
+    return str(session.get("status") or "") == "active"
+
+
 def _upsert_vote_bonus_row(
     conn: Any,
     *,
@@ -1074,29 +1116,46 @@ def _upsert_vote_bonus_row(
     student_id: int,
     when: str,
     points: float,
+    allow_update: bool,
 ) -> None:
-    """Write one vote-bonus row, updating points when it already exists."""
+    """Write one vote-bonus row.
+
+    While the live session is active, refresh points on conflict. After End,
+    keep the first row byte-for-byte (``INSERT OR IGNORE``).
+    """
+    params = (
+        int(class_id),
+        run_key,
+        module,
+        vote_key,
+        int(student_id),
+        VOTE_BONUS_SOURCE,
+        json.dumps({"points": float(points), "kind": VOTE_BONUS_SOURCE}),
+        when,
+    )
+    if allow_update:
+        conn.execute(
+            """
+            INSERT INTO participation_answers (
+                class_id, run_key, live_module, question_key,
+                student_id, source, answer_json, answered_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(class_id, run_key, question_key, student_id) DO UPDATE SET
+                source = excluded.source,
+                answer_json = excluded.answer_json,
+                answered_at = excluded.answered_at
+            """,
+            params,
+        )
+        return
     conn.execute(
         """
-        INSERT INTO participation_answers (
+        INSERT OR IGNORE INTO participation_answers (
             class_id, run_key, live_module, question_key,
             student_id, source, answer_json, answered_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(class_id, run_key, question_key, student_id) DO UPDATE SET
-            source = excluded.source,
-            answer_json = excluded.answer_json,
-            answered_at = excluded.answered_at
         """,
-        (
-            int(class_id),
-            run_key,
-            module,
-            vote_key,
-            int(student_id),
-            VOTE_BONUS_SOURCE,
-            json.dumps({"points": float(points), "kind": VOTE_BONUS_SOURCE}),
-            when,
-        ),
+        params,
     )
 
 
@@ -1188,10 +1247,38 @@ def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> No
                         continue
                     seen_winners.add(author)
                     winners.append(author)
+        allow_update = _live_session_allows_bonus_update(school, int(session_id))
         own = not school.conn.in_transaction
         if own:
             school.conn.execute("BEGIN IMMEDIATE")
         try:
+            voter_ids = {student_id for student_id, _letter, _when in voters}
+            if bonuses["vote_bonus"] > 0 and allow_update:
+                if voter_ids:
+                    placeholders = ",".join("?" * len(voter_ids))
+                    school.conn.execute(
+                        f"""
+                        DELETE FROM participation_answers
+                        WHERE class_id = ? AND run_key = ? AND question_key = ?
+                          AND source = ? AND student_id NOT IN ({placeholders})
+                        """,
+                        (
+                            class_id,
+                            run_key,
+                            vote_key,
+                            VOTE_BONUS_SOURCE,
+                            *sorted(voter_ids),
+                        ),
+                    )
+                else:
+                    school.conn.execute(
+                        """
+                        DELETE FROM participation_answers
+                        WHERE class_id = ? AND run_key = ? AND question_key = ?
+                          AND source = ?
+                        """,
+                        (class_id, run_key, vote_key, VOTE_BONUS_SOURCE),
+                    )
             if bonuses["vote_bonus"] > 0:
                 for student_id, _letter, when in voters:
                     _upsert_vote_bonus_row(
@@ -1203,15 +1290,17 @@ def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> No
                         student_id=student_id,
                         when=when,
                         points=bonuses["vote_bonus"],
+                        allow_update=allow_update,
                     )
-            school.conn.execute(
-                """
-                DELETE FROM participation_answers
-                WHERE class_id = ? AND run_key = ? AND question_key = ?
-                  AND source = ?
-                """,
-                (class_id, run_key, win_key, WIN_BONUS_SOURCE),
-            )
+            if allow_update:
+                school.conn.execute(
+                    """
+                    DELETE FROM participation_answers
+                    WHERE class_id = ? AND run_key = ? AND question_key = ?
+                      AND source = ?
+                    """,
+                    (class_id, run_key, win_key, WIN_BONUS_SOURCE),
+                )
             if bonuses["win_bonus"] > 0:
                 when = _stamp()
                 payload_json = json.dumps(
