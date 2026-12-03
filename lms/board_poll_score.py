@@ -1226,6 +1226,20 @@ def wipe_removed_question(school: Any, class_id: int, item_id: str) -> None:
                 )
                 school.conn.execute(
                     f"""
+                    DELETE FROM participation_record_answers
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
+                    DELETE FROM participation_record_items
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
                     DELETE FROM live_question_skips
                     WHERE class_id = ? AND question_key IN ({marks})
                     """,

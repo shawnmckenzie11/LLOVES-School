@@ -3452,6 +3452,13 @@ class GameShowDB:
             ).fetchone()
             if live:
                 raise ValueError("Cannot remove a student who is on a live game team")
+            self.conn.execute(
+                """
+                DELETE FROM participation_record_answers
+                WHERE class_id = ? AND student_id = ?
+                """,
+                (int(class_id), int(student_id)),
+            )
             self.conn.execute("DELETE FROM students WHERE id = ?", (student_id,))
             self.conn.commit()
         return self.dashboard(class_id, sort)

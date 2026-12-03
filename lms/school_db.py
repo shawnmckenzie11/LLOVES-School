@@ -53411,6 +53411,22 @@ class SchoolDB(LovesDB):
                 """,
                 key_params,
             )
+            self.conn.execute(
+                f"""
+                DELETE FROM participation_record_answers
+                WHERE class_id = ? AND run_key IN ({key_ph})
+                  AND source IN ('vote_bonus', 'win_bonus')
+                """,
+                key_params,
+            )
+            for table in ("participation_record_answers", "participation_record_items"):
+                self.conn.execute(
+                    f"""
+                    DELETE FROM {table}
+                    WHERE class_id = ? AND run_key IN ({key_ph})
+                    """,
+                    key_params,
+                )
         self.conn.execute(
             f"""
             DELETE FROM catchup_links
