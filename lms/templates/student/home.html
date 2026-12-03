@@ -33,6 +33,9 @@
         <p class="me-stat"><span class="me-stat-label">Engagement</span><span class="me-stat-value"><strong id="me-engagement">0/0</strong><span id="me-engagement-flash" class="me-engagement-flash" hidden></span></span></p>
         <p class="me-stat"><span class="me-stat-label">Group engagement</span><strong id="me-group-engagement">0/0</strong></p>
       </div>
+      <div class="me-answered-stack" id="me-answered-stack" hidden>
+        <button type="button" id="answered-stack-pill" class="answered-stack-pill" aria-expanded="false" aria-controls="answered-stack-panel" hidden></button>
+      </div>
     </div>
     <div id="student-minimized-host" class="student-minimized-host" hidden aria-label="Minimized questions"></div>
     <div id="student-question-dock" class="student-question-dock" hidden aria-label="Docked questions, media, whiteboards, and slides"></div>
@@ -42,6 +45,9 @@
       <span class="live-reconnect-copy">Reconnecting…</span>
       <button type="button" class="live-reconnect-retry hidden" id="student-reconnect-retry" hidden>Retry</button>
     </p>
+    <div id="answered-stack-panel-wrap" class="answered-stack-panel-wrap" hidden>
+      <div id="answered-stack-panel" class="answered-stack-panel" hidden aria-labelledby="answered-stack-pill"></div>
+    </div>
   </header>
   <main class="student-live-response" id="live-response" aria-live="polite">
     {% if teacher_features.media %}
@@ -173,7 +179,8 @@
     {% if payload.celebrate %}
     <form id="celebration-done" class="celebration-done" method="post" action="{{ url_for('student_celebration_done') }}">
       <input type="hidden" name="visit_token" value="{{ visit_token or '' }}">
-      <button type="submit">Done</button>
+      <p class="celebration-done-status" data-celebration-status hidden role="status"></p>
+      <button type="submit">Send</button>
     </form>
     {% endif %}
   </div>

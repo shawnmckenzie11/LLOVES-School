@@ -2191,8 +2191,12 @@ def register_live(app, school, shared):
             live_id = int(session.get("student_live_session_id") or 0)
         session_row = school.get_live_session(live_id) if live_id else None
         status = str((session_row or {}).get("status") or "")
-        if status == "active" or any(
-            school.session_status_for_visit_token(token) == "active" for token in tokens
+        celebrating = bool(live_id and school.session_is_celebrating(int(live_id)))
+        if not celebrating and (
+            status == "active"
+            or any(
+                school.session_status_for_visit_token(token) == "active" for token in tokens
+            )
         ):
             return "Class is still running.", 403
         for token in tokens:

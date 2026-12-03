@@ -503,7 +503,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     tools.querySelectorAll("button").forEach((btn) => {
       if (btn instanceof HTMLButtonElement) btn.disabled = false;
     });
-    typed.readOnly = false;
+    text.readOnly = false;
   }
 
   const queue = createPresenceQueue({
@@ -980,6 +980,53 @@ export function mountStudentQuestionBoards() {
   document.querySelectorAll("[data-qboard-prompt]").forEach((slot) => {
     if (slot instanceof HTMLElement) void ensureStudentBoard(slot);
   });
+}
+
+/**
+ * Lock every mounted student board for a live prompt after the question closes.
+ * Works even when the card was minimized and the poll has stopped.
+ *
+ * @param {string|number} promptId Published prompt id on the lifecycle card.
+ */
+export function lockStudentQuestionBoardClosed(promptId) {
+  const pid = String(promptId || "").trim();
+  if (!pid) return;
+  document.querySelectorAll(`[data-qboard-prompt="${CSS.escape(pid)}"]`).forEach((slot) => {
+    if (!(slot instanceof HTMLElement)) return;
+    slot.setAttribute("data-qboard-readonly", "1");
+  });
+  const root = phoneRoots.get(`live:${pid}`);
+  if (!(root instanceof HTMLElement)) return;
+  const submit = root.querySelector(".prompt-submit");
+  const change = root.querySelector(".qboard-change");
+  const text = root.querySelector(".qboard-text");
+  const tools = root.querySelector(".live-canvas-stage .qboard-tools, .qboard-tools");
+  freezePhoneFromRoot(
+    root,
+    {
+      board: root._boardApi,
+      submit,
+      change,
+      typed: text,
+      tools,
+      root,
+    },
+    true
+  );
+  const poll = root._poll;
+  if (poll && typeof poll.stop === "function") poll.stop();
+}
+
+/**
+ * Shared freeze path for exported close hooks.
+ * @param {HTMLElement} root
+ * @param {any} parts
+ * @param {boolean} readOnly
+ */
+function freezePhoneFromRoot(root, parts, readOnly) {
+  root._editingLocked = true;
+  root._awaitingChange = !readOnly;
+  lockSubmittedQuestionBoard(parts, { allowChange: !readOnly });
 }
 
 /**
