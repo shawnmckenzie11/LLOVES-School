@@ -27,7 +27,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Sequence
 from zoneinfo import ZoneInfo
 
 from engagement_rollup import rollup_ddl_postgres_parts, rollup_ddl_sqlite
@@ -581,11 +581,16 @@ class _Store:
         live_session: int | None = None,
         run_key: str | None = None,
         limit: int = 2000,
+        kinds: Collection[str] | None = None,
+        recent: bool = False,
     ) -> list[dict[str, Any]]:
         """Events for one class, oldest first. Staff use only.
 
         ``run_key`` picks one run. ``live_session`` alone can span several
         runs because sqlite reuses session ids; callers resolve it to a key.
+
+        When ``recent`` is True, the newest ``limit`` rows are kept (MCK-607).
+        ``kinds`` restricts the SQL read when set.
         """
         sql = f"SELECT id, {_COLUMNS} FROM engagement_events WHERE class_id = ?"
         params: list[Any] = [int(class_id)]
@@ -595,10 +600,30 @@ class _Store:
         if live_session is not None:
             sql += " AND live_session = ?"
             params.append(int(live_session))
-        sql += " ORDER BY id LIMIT ?"
-        params.append(max(1, min(int(limit), 10000)))
+        if kinds:
+            kind_list = sorted({str(k) for k in kinds if str(k)})
+            if kind_list:
+                marks = ",".join("?" * len(kind_list))
+                sql += f" AND kind IN ({marks})"
+                params.extend(kind_list)
+        cap = max(1, min(int(limit), 10000))
+        if recent:
+            sql += " ORDER BY id DESC LIMIT ?"
+        else:
+            sql += " ORDER BY id LIMIT ?"
+        params.append(cap)
+        rows = self._fetch(sql, tuple(params))
+        if recent and rows:
+            rows = list(reversed(rows))
+        if recent and len(rows) >= cap:
+            logger.warning(
+                "engagement_events list_for_class hit limit=%s class_id=%s session=%s",
+                cap,
+                int(class_id),
+                live_session,
+            )
         out = []
-        for raw in self._fetch(sql, tuple(params)):
+        for raw in rows:
             row = dict(raw) if not isinstance(raw, dict) else raw
             try:
                 row["payload"] = json.loads(row.get("payload") or "{}")

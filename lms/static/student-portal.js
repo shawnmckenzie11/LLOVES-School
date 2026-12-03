@@ -608,6 +608,13 @@ const liveSubmitInFlight = new Set();
 /** @type {number} */
 let lastStateSeq = -1;
 let lastPollStamp = "";
+/** @type {number} */
+let lastEngagementRev = -1;
+/** @type {string} */
+let lastEngagementEpoch = "";
+/** @type {AbortController | null} */
+let studentStateAbort = null;
+const STUDENT_STATE_FETCH_MS = 10000;
 let lastPrefetchCh = "";
 let lastTallyTouch = "";
 let lastSlideRev = null;
@@ -840,8 +847,36 @@ function flashEngagementBonus(delta) {
  * Paint the engagement chip, flashing a bonus when the numerator gains a fraction.
  * @param {unknown} next
  */
-function paintEngagementChip(next) {
+/**
+ * True when the server epoch is newer than the last painted chip.
+ * @param {{engagement_epoch?: string, engagement_rev?: number, me?: {engagement_epoch?: string, engagement_rev?: number}}} data
+ * @returns {boolean}
+ */
+function engagementEpochAdvances(data) {
+  const epoch = String(
+    data?.me?.engagement_epoch || data?.engagement_epoch || ""
+  ).trim();
+  if (!epoch) return true;
+  if (!lastEngagementEpoch) return true;
+  return epoch !== lastEngagementEpoch;
+}
+
+/**
+ * Remember the engagement guard the server last painted.
+ * @param {{engagement_epoch?: string, engagement_rev?: number, me?: {engagement_epoch?: string, engagement_rev?: number}}} data
+ */
+function noteEngagementEpoch(data) {
+  const epoch = String(
+    data?.me?.engagement_epoch || data?.engagement_epoch || ""
+  ).trim();
+  if (epoch) lastEngagementEpoch = epoch;
+  const rev = Number(data?.me?.engagement_rev ?? data?.engagement_rev);
+  if (Number.isFinite(rev)) lastEngagementRev = rev;
+}
+
+function paintEngagementChip(next, epochData) {
   if (!meEngagementEl) return;
+  if (epochData && !engagementEpochAdvances(epochData)) return;
   const text = String(next || "0/0");
   const prevN = engagementNumerator(lastEngagementText);
   const nextN = engagementNumerator(text);
@@ -858,6 +893,7 @@ function paintEngagementChip(next) {
     }
   }
   lastEngagementText = text;
+  if (epochData) noteEngagementEpoch(epochData);
 }
 
 function paintMe(payload) {
@@ -874,9 +910,12 @@ function paintMe(payload) {
     if (chip) meChipEl.title = "Meet window only";
     else meChipEl.removeAttribute("title");
   }
-  paintEngagementChip(me.engagement || "0/0");
-  if (meGroupEngagementEl) {
-    meGroupEngagementEl.textContent = String(me.group_engagement || "0/0");
+  if (engagementEpochAdvances(payload)) {
+    paintEngagementChip(me.engagement || "0/0", payload);
+    if (meGroupEngagementEl) {
+      meGroupEngagementEl.textContent = String(me.group_engagement || "0/0");
+    }
+    noteEngagementEpoch(payload);
   }
   if (meRankEl) meRankEl.hidden = true;
   setTabTitle(String(me.codename || ""));
@@ -7376,9 +7415,18 @@ function scheduleNewsState() {
  * @param {{engagement?: string, group_engagement?: string}} data
  */
 function applySelfEngagement(data) {
+  if (!engagementEpochAdvances(data)) return;
   if (isEngagementFraction(data?.engagement)) {
-    paintEngagementChip(data.engagement);
-    if (lastStudentPayload?.me) lastStudentPayload.me.engagement = String(data.engagement);
+    paintEngagementChip(data.engagement, data);
+    if (lastStudentPayload?.me) {
+      lastStudentPayload.me.engagement = String(data.engagement);
+      if (data.engagement_epoch) {
+        lastStudentPayload.me.engagement_epoch = String(data.engagement_epoch);
+      }
+      if (data.engagement_rev != null) {
+        lastStudentPayload.me.engagement_rev = Number(data.engagement_rev);
+      }
+    }
   }
   if (isEngagementFraction(data?.group_engagement) && meGroupEngagementEl) {
     meGroupEngagementEl.textContent = String(data.group_engagement);
@@ -7386,6 +7434,7 @@ function applySelfEngagement(data) {
       lastStudentPayload.me.group_engagement = String(data.group_engagement);
     }
   }
+  noteEngagementEpoch(data);
 }
 
 /**
@@ -7550,7 +7599,16 @@ function scheduleStudentPoll() {
  * pull the busy delay back to 0.
  */
 function reissueStudentStateOnce() {
-  if (studentPollInFlight) return;
+  if (studentPollInFlight) {
+    if (studentStateAbort) {
+      try {
+        studentStateAbort.abort();
+      } catch (_err) {
+        /* already finished */
+      }
+    }
+    studentPollQueued = false;
+  }
   if (studentPollTimer) {
     window.clearTimeout(studentPollTimer);
     studentPollTimer = 0;
@@ -7621,9 +7679,36 @@ async function tick() {
     if (lastPrefetchCh) params.set("prefetch_ch", lastPrefetchCh);
     if (lastTallyTouch) params.set("tally_touch", lastTallyTouch);
     if (lastSlideRev != null) params.set("slide_rev", String(lastSlideRev));
+    if (lastEngagementRev >= 0) params.set("engagement_rev", String(lastEngagementRev));
     const qs = params.toString() ? `?${params}` : "";
     const pollSentAt = Date.now();
-    const res = await fetch(`/api/student/state${qs}`, visitFetchInit());
+    studentStateAbort = typeof AbortController === "function" ? new AbortController() : null;
+    const fetchInit = visitFetchInit(
+      studentStateAbort ? { signal: studentStateAbort.signal } : {}
+    );
+    let abortTimer = 0;
+    if (studentStateAbort) {
+      abortTimer = window.setTimeout(() => {
+        try {
+          studentStateAbort?.abort();
+        } catch (_err) {
+          /* noop */
+        }
+      }, STUDENT_STATE_FETCH_MS);
+    }
+    let res;
+    try {
+      res = await fetch(`/api/student/state${qs}`, fetchInit);
+    } catch (err) {
+      if (studentStateAbort?.signal?.aborted) {
+        noteStudentPollBusy(0);
+        return;
+      }
+      throw err;
+    } finally {
+      if (abortTimer) window.clearTimeout(abortTimer);
+      studentStateAbort = null;
+    }
     const pollReceivedAt = Date.now();
     const pollRttMs = pollReceivedAt - pollSentAt;
     const retryAfterMs = retryAfterMsFromResponse(res, pollReceivedAt);
@@ -7660,6 +7745,7 @@ async function tick() {
     if (data.unchanged) {
       studentNewsTries = 0;
       if (data.stamp) lastPollStamp = String(data.stamp);
+      if (data.engagement_rev != null) lastEngagementRev = Number(data.engagement_rev);
       if (data.prefetch_ch) void maybeRefreshLivePrefetch(String(data.prefetch_ch));
       if (data.state_seq != null) lastStateSeq = Number(data.state_seq);
       const nextTally = data.tally_touch ? String(data.tally_touch) : lastTallyTouch;
@@ -7686,6 +7772,14 @@ async function tick() {
       if (data.live_session_id && data.status !== "ended") {
         ensureStudentNewsWire(data.live_session_id);
       }
+      if (data.me && engagementEpochAdvances(data)) {
+        applySelfEngagement({
+          engagement: data.me.engagement,
+          group_engagement: data.me.group_engagement,
+          engagement_rev: data.engagement_rev,
+          engagement_epoch: data.me.engagement_epoch || data.engagement_epoch,
+        });
+      }
       studentNewsWire?.noteSeq(lastStateSeq);
       noteStudentPollRtt(pollRttMs);
       markStudentLiveFrameFresh();
@@ -7693,6 +7787,7 @@ async function tick() {
       return;
     }
     if (data.stamp) lastPollStamp = String(data.stamp);
+    if (data.engagement_rev != null) lastEngagementRev = Number(data.engagement_rev);
     if (data.tally_touch != null) lastTallyTouch = String(data.tally_touch);
     seedTallyTouchOptIn(data);
     studentNewsTries = 0;
