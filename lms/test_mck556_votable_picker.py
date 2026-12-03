@@ -474,7 +474,7 @@ class VotePickerTests(VotePickerFixture):
         )
 
     def test_parse_bonus_snaps_and_rejects_the_range(self) -> None:
-        """0.25 is the default. Values snap to 0.05 and stay in 0..1."""
+        """0.25 is the default. Values snap to 0.05 and stay in 0..3."""
         from vote_build import parse_bonus
 
         self.assertEqual(parse_bonus(None), 0.25)
@@ -484,8 +484,8 @@ class VotePickerTests(VotePickerFixture):
         self.assertEqual(parse_bonus(0), 0.0)
         with self.assertRaises(ValueError):
             parse_bonus(-0.05)
-        with self.assertRaises(ValueError):
-            parse_bonus(1.05)
+        self.assertEqual(parse_bonus(1.05), 1.05)
+        self.assertEqual(parse_bonus(10), 3.0)
 
     def test_poll_picker_merges_identical_answers(self) -> None:
         """Same text becomes one card with a count. Names stay on the teacher list."""

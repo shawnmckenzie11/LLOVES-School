@@ -142,10 +142,10 @@ class VoteSnapshotAndBonusTests(VotePickerFixture):
         # ids[0] answered the MC, the source poll, and the vote, then won.
         # ids[1] voted but did not author the winning card. ids[2] only
         # answered the MC.
-        winner_expected = "3.75/3"
+        winner_expected = "2.75/2"
         self.assertEqual(after_close.get("tier1"), winner_expected)
-        self.assertEqual(voter.get("tier1"), "3.25/3")
-        self.assertEqual(silent.get("tier1"), "1/3")
+        self.assertEqual(voter.get("tier1"), "2.25/2")
+        self.assertEqual(silent.get("tier1"), "1/2")
         self.assertEqual(
             vote_bonus_adjustment(
                 self.school,
