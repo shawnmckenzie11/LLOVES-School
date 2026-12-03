@@ -26,7 +26,7 @@ _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # PgBouncer ``client_idle_timeout`` on Fly Managed Postgres closes a client
 # that has not issued a query. This pool is LIFO inside each worker.
-# Production is 4 gunicorn workers × 8 threads. The pool matches ``THREADS``
+# Production is 3 gunicorn workers × 8 threads. The pool matches ``THREADS``
 # per worker so a board or heartbeat read is not stuck behind a four-seat cap.
 # Idle connections are recycled before Fly's pooler ``client_idle_timeout``.
 # Recycle anything idle this long before the pooler does.
@@ -158,7 +158,18 @@ class LivePresenceUnavailable(Exception):
 
 
 class LivePresenceCircuitOpen(LivePresenceUnavailable):
-    """The per-store connect breaker is open; dial was skipped."""
+    """The per-store connect breaker is open; ``psycopg.connect`` was skipped.
+
+    Another thread may still be dialing; see :class:`LivePresenceDialInFlight`.
+    """
+
+
+class LivePresenceDialInFlight(LivePresenceUnavailable):
+    """Outage-onset single-flight: another thread already holds the dial slot.
+
+    Postgres may still be healthy. Callers use the same retry JSON as other
+    blips, but this must not mark ``cached_label`` down or log the breaker as open.
+    """
 
 
 def _env_float(name: str, default: float) -> float:
@@ -235,7 +246,7 @@ _CONNECT_TIMEOUT_WARNED = False
 def presence_connect_timeout_seconds() -> int:
     """Whole seconds for ``psycopg.connect(connect_timeout=…)``.
 
-    libpq floors at 2 seconds.
+    psycopg floors sub-2 values to 2 seconds (libpq ``connect_timeout``).
 
     Returns:
         ``LIVE_PG_CONNECT_TIMEOUT``, default 2, minimum 2.
@@ -293,6 +304,34 @@ def presence_retry_after_seconds() -> int:
     low = max(1, int(round(base * 0.75)))
     high = max(low, int(round(base * 1.25)))
     return random.randint(low, high)
+
+
+def presence_dial_in_flight_retry_after_seconds() -> int:
+    """HTTP ``Retry-After`` hint after a single-flight or cooldown backoff.
+
+    Returns:
+        1 or 2 seconds so clients retry quickly without aligning on the
+        long breaker cooldown.
+    """
+    import random
+
+    return random.randint(1, 2)
+
+
+def presence_unavailable_retry_after_seconds(
+    exc: BaseException | None = None,
+) -> int:
+    """Pick ``Retry-After`` for a live-presence retry response.
+
+    Args:
+        exc: Raised :class:`LivePresenceUnavailable` when known.
+
+    Returns:
+        Whole seconds for the response header.
+    """
+    if isinstance(exc, LivePresenceDialInFlight):
+        return presence_dial_in_flight_retry_after_seconds()
+    return presence_retry_after_seconds()
 
 
 def _note_breaker_transition(state: str, detail: str) -> None:
@@ -504,7 +543,7 @@ def _attendee_payload(row: dict[str, Any]) -> dict[str, Any]:
 class LivePresenceStore:
     """Postgres rows for live session status and attendee heartbeats.
 
-    One process checks out a connection per call. Production is four gunicorn
+    One process checks out a connection per call. Production is three gunicorn
     workers and eight threads each; the pool size matches ``serve_capacity.THREADS``
     per worker. Statements are autocommit so a heartbeat
     does not hold a transaction open across the poll. Idle connections are
@@ -560,6 +599,8 @@ class LivePresenceStore:
         self._probe_lease_until = 0.0
         self._consecutive_connect_fails = 0
         self._recent_connect_fail_at: list[float] = []
+        self._last_connect_fail_at = 0.0
+        self._dial_lock = threading.Lock()
         self.ensure_schema()
 
     def connect_breaker_is_open(self) -> bool:
@@ -568,9 +609,12 @@ class LivePresenceStore:
             return True
         if not presence_breaker_enabled():
             return False
-        if self._breaker_open and time.monotonic() < self._breaker_open_until:
-            return True
-        return self._probe_in_flight
+        now = time.monotonic()
+        with self._breaker_lock:
+            self._expire_stale_probe_locked(now)
+            if self._breaker_open and now < self._breaker_open_until:
+                return True
+            return self._probe_in_flight
 
     def reset_connect_breaker_for_tests(self) -> None:
         """Return the store breaker to closed. Tests only."""
@@ -582,6 +626,7 @@ class LivePresenceStore:
             self._probe_lease_until = 0.0
             self._consecutive_connect_fails = 0
             self._recent_connect_fail_at.clear()
+            self._last_connect_fail_at = 0.0
 
     def _breaker_trip_open(self, detail: str) -> None:
         """Open the circuit after trip thresholds are met."""
@@ -610,6 +655,39 @@ class LivePresenceStore:
         if trip:
             self._breaker_trip_open(detail)
 
+    def _connect_failure_cooldown_active(self, *, probe_owner: int | None) -> bool:
+        """True when a fresh dial must wait after the last connect failure.
+
+        Half-open probe dials are exempt so the breaker can test recovery.
+        """
+        if probe_owner is not None:
+            return False
+        now = time.monotonic()
+        with self._breaker_lock:
+            if self._last_connect_fail_at <= 0:
+                return False
+            return (
+                now - self._last_connect_fail_at
+            ) < presence_connect_timeout_seconds()
+
+    def _dial_singleflight_active(self) -> bool:
+        """Return whether fresh dials must be single-flight.
+
+        After a recent connect failure, only one thread may call
+        ``psycopg.connect`` at a time so peers fail fast during outage
+        onset. A healthy store allows concurrent cold-pool dials.
+        """
+        if not presence_breaker_enabled() or presence_force_open():
+            return False
+        now = time.monotonic()
+        with self._breaker_lock:
+            if self._consecutive_connect_fails > 0:
+                return True
+            cutoff = now - _BREAKER_FAIL_WINDOW_S
+            return any(
+                stamp >= cutoff for stamp in self._recent_connect_fail_at
+            )
+
     def _breaker_record_connect_success(self) -> None:
         """Close the circuit after a fresh dial succeeds."""
         if not presence_breaker_enabled():
@@ -618,6 +696,10 @@ class LivePresenceStore:
             was_open = self._breaker_open
             self._consecutive_connect_fails = 0
             self._recent_connect_fail_at.clear()
+            self._last_connect_fail_at = 0.0
+            self._probe_in_flight = False
+            self._probe_owner = None
+            self._probe_lease_until = 0.0
             self._breaker_open = False
             self._breaker_open_until = 0.0
             if was_open:
@@ -635,9 +717,7 @@ class LivePresenceStore:
         now = time.monotonic()
         owner = threading.get_ident()
         with self._breaker_lock:
-            if self._probe_in_flight and now > self._probe_lease_until:
-                self._probe_in_flight = False
-                self._probe_owner = None
+            self._expire_stale_probe_locked(now)
             if not self._breaker_open:
                 return None
             if now < self._breaker_open_until:
@@ -650,11 +730,21 @@ class LivePresenceStore:
             _note_breaker_transition("half_open", "probe dial")
             return owner
 
+    def _expire_stale_probe_locked(self, now: float) -> None:
+        """Drop a half-open probe whose lease outlived ``connect_timeout``.
+
+        Callers must hold ``_breaker_lock``.
+        """
+        if self._probe_in_flight and now > self._probe_lease_until:
+            self._probe_in_flight = False
+            self._probe_owner = None
+
     def _breaker_release_probe(self, owner: int | None) -> None:
         """Clear the half-open probe lease when ``owner`` holds it."""
         if owner is None:
             return
         with self._breaker_lock:
+            self._expire_stale_probe_locked(time.monotonic())
             if self._probe_owner == owner:
                 self._probe_in_flight = False
                 self._probe_owner = None
@@ -705,6 +795,9 @@ class LivePresenceStore:
         """
         self._ping_ok = bool(ok)
         self._ping_at = time.monotonic()
+        if ok and presence_breaker_enabled():
+            with self._breaker_lock:
+                self._last_connect_fail_at = 0.0
 
     def ping(self) -> bool:
         """True when ``SELECT 1`` succeeds. Cached for 30 seconds.
@@ -1452,7 +1545,20 @@ class LivePresenceStore:
         try:
             raw = self._take_idle()
             if raw is None:
-                raw = self._connect(bypass_breaker=bypass_breaker)
+                own_dial = False
+                if (
+                    not bypass_breaker
+                    and self._dial_singleflight_active()
+                ):
+                    own_dial = self._dial_lock.acquire(blocking=False)
+                    if not own_dial:
+                        note_presence_blip("dial in flight")
+                        raise LivePresenceDialInFlight("dial in flight")
+                try:
+                    raw = self._connect(bypass_breaker=bypass_breaker)
+                finally:
+                    if own_dial:
+                        self._dial_lock.release()
             wrapped = _PresenceConnection(self, raw)
             try:
                 yield wrapped
@@ -1467,7 +1573,11 @@ class LivePresenceStore:
         except LivePresenceUnavailable as exc:
             # Pool wait is a full semaphore, not a dead server. Constraint
             # failures are converted below and are not marked down either.
-            if "pool busy" not in str(exc):
+            # Dial-in-flight is a peer backing off while another thread dials.
+            if (
+                "pool busy" not in str(exc)
+                and not isinstance(exc, LivePresenceDialInFlight)
+            ):
                 self._note_checkout(ok=False)
             raise
         except Exception as exc:
@@ -1537,12 +1647,23 @@ class LivePresenceStore:
         probe_owner: int | None = None
         try:
             probe_owner = self._breaker_before_connect(bypass_breaker=bypass_breaker)
+            if (
+                not bypass_breaker
+                and presence_breaker_enabled()
+                and self._connect_failure_cooldown_active(probe_owner=probe_owner)
+            ):
+                note_presence_blip("connect failure cooldown")
+                raise LivePresenceDialInFlight("connect failure cooldown")
             conn = self._dial_postgres()
             if not bypass_breaker and presence_breaker_enabled():
                 self._breaker_record_connect_success()
             return conn
+        except LivePresenceDialInFlight:
+            raise
         except Exception as exc:
             if not bypass_breaker and _is_connect_phase_error(exc):
+                with self._breaker_lock:
+                    self._last_connect_fail_at = time.monotonic()
                 self._breaker_record_connect_failure(type(exc).__name__)
             raise
         finally:

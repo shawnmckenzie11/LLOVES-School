@@ -887,7 +887,7 @@ def student_required(f: Callable) -> Callable:
                     response.headers["Retry-After"] = "2"
                     return response, 503
                 if request.path.startswith("/api/"):
-                    from live_presence import presence_retry_after_seconds
+                    from live_presence import presence_unavailable_retry_after_seconds
 
                     response = jsonify(
                         {
@@ -897,7 +897,7 @@ def student_required(f: Callable) -> Callable:
                             "retry": True,
                         }
                     )
-                    response.headers["Retry-After"] = str(presence_retry_after_seconds())
+                    response.headers["Retry-After"] = str(presence_unavailable_retry_after_seconds(exc))
                     return response
                 resolved = None
             if resolved is not None:

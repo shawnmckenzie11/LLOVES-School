@@ -196,7 +196,7 @@ class LoadRetryTests(unittest.TestCase):
             "worker_restarts": 0,
             "log_worker_timeouts": 0,
             "log_autorestarts": 0,
-            "max_workers": 4,
+            "max_workers": 3,
             "classes": 2,
             "kinds": {
                 "sse_first_byte": {"n": 84, "errors_5xx": sse_bad, "status": {"200": 81, "599": 3}},
@@ -208,7 +208,7 @@ class LoadRetryTests(unittest.TestCase):
         """http_p95 104 ms and exactly five 599s is the retryable gate failure."""
         summary = self._summary()
         self.assertEqual(summary["errors_5xx"], 5)
-        failures = self.mod.smoke_gate_errors(summary, max_p95_ms=400, min_workers=4, min_classes=2)
+        failures = self.mod.smoke_gate_errors(summary, max_p95_ms=400, min_workers=3, min_classes=2)
         self.assertEqual(failures, ["errors_5xx=5, want 0"])
         decision = self.mod.client_timeout_retry(summary, failures)
         self.assertTrue(decision["retry"])
@@ -217,13 +217,13 @@ class LoadRetryTests(unittest.TestCase):
     def test_server_status_and_latency_do_not_retry(self) -> None:
         """500-504 and a p95 miss fail hard. An empty failure list does not retry."""
         summary = self._summary(**{"500": 1})
-        failures = self.mod.smoke_gate_errors(summary, max_p95_ms=400, min_workers=4, min_classes=2)
+        failures = self.mod.smoke_gate_errors(summary, max_p95_ms=400, min_workers=3, min_classes=2)
         decision = self.mod.client_timeout_retry(summary, failures)
         self.assertFalse(decision["retry"])
         self.assertIn("500", decision["reason"])
         slow = self._summary()
         slow["http_p95_ms"] = 400.0
-        slow_failures = self.mod.smoke_gate_errors(slow, max_p95_ms=400, min_workers=4, min_classes=2)
+        slow_failures = self.mod.smoke_gate_errors(slow, max_p95_ms=400, min_workers=3, min_classes=2)
         self.assertFalse(self.mod.client_timeout_retry(slow, slow_failures)["retry"])
         self.assertFalse(self.mod.client_timeout_retry(summary, [])["retry"])
 

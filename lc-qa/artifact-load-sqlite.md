@@ -70,6 +70,6 @@ WAL, autocommit, and the shared process lock stay for a machine with no Postgres
 
 ## Residual
 
-- Fly machine size is unchanged (shared-cpu-1x, 1 GB, 4 workers × 8 threads, timeout 120). Not smoked on Fly.
+- Fly machine size is unchanged (shared-cpu-1x, 1 GB, 3 workers × 8 threads, timeout 120). Not smoked on Fly.
 - A second process on the same file can still wait on `busy_timeout` (30s). Production runs one gunicorn worker.
 - The 0.5s team-membership cache can lag a team edit by one poll.

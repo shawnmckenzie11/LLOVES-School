@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCK-14 / Sentry LLOVES-LMS-2: concurrent boot replace of course expectations.
 
-Production runs four gunicorn workers without ``--preload``. Each one calls
+Production runs three gunicorn workers without ``--preload``. Each one calls
 ``seed_curriculum`` → ``replace_course_expectations("MCF3M", ...)`` on the
 same sqlite file at the same moment. The connection is in autocommit mode,
 so the DELETE and each INSERT used to commit on their own and a second

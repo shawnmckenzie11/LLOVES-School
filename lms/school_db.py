@@ -1635,7 +1635,7 @@ def configure_sqlite_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
 def boot_schema_lock(db_path: Path | str) -> Iterator[None]:
     """Run startup DDL in one worker process at a time (MCK-104, MCK-76).
 
-    Gunicorn starts four workers without ``--preload`` and each one builds
+    Gunicorn starts three workers without ``--preload`` and each one builds
     ``SchoolDB`` on the same sqlite file. Every additive migration is
     ``PRAGMA table_info`` then ``ALTER TABLE ... ADD COLUMN``, so on a DB
     that is missing a column two workers can both see it missing and the
