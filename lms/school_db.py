@@ -55506,7 +55506,6 @@ class SchoolDB(LovesDB):
             "participation_answers",
             "participation_record_answers",
             "participation_record_items",
-            "participation_items",
             "participation_cell_changes",
             "participation_runs",
             "group_engagement",

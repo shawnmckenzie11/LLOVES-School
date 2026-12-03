@@ -422,6 +422,96 @@ def _run_open_for_changes(school: Any, class_id: int, run_key: str) -> None:
         raise ExploreError("This class was discarded.", 409)
 
 
+def _run_module_slot(school: Any, class_id: int, run_key: str) -> tuple[str, str]:
+    """Module and slot labels stored on participation items for one run."""
+    with school._lock:
+        row = school.conn.execute(
+            """
+            SELECT live_module, live_slot FROM participation_items
+            WHERE class_id = ? AND run_key = ?
+            ORDER BY id ASC LIMIT 1
+            """,
+            (int(class_id), str(run_key)),
+        ).fetchone()
+    if row is None:
+        return "", ""
+    return str(row["live_module"] or "").strip().upper(), str(row["live_slot"] or "").strip().upper()
+
+
+def run_report_participation_totals(
+    school: Any, class_id: int, run_key: str, student_id: int
+) -> tuple[float | int, int] | None:
+    """Weekly-report-style participation for one run (bonuses included).
+
+    Uses ``participation_run_offered`` and the weighted ``participation_*``
+    rows for that ``run_key`` so Explore matches the teacher weekly step and
+    the student's module card. Returns ``None`` when the run has no offered
+    opportunities and no live session rows.
+    """
+    from participation_exclusion import sql_exclude_non_counted_participation_run
+    from participation_weight import item_participation_weight
+
+    try:
+        from board_poll_score import module_adjustment
+    except ImportError:
+        from lms.board_poll_score import module_adjustment
+    try:
+        from vote_build import vote_bonus_adjustment
+    except ImportError:
+        from lms.vote_build import vote_bonus_adjustment
+
+    key = str(run_key or "").strip()
+    if not key:
+        return None
+    cid = int(class_id)
+    sid = int(student_id)
+    session_ids = _live_session_ids_for_run(school, cid, key)
+    offered = school.participation_run_offered(
+        cid, key, include_individual=True, include_group=False
+    )
+    if offered <= 0 and not session_ids:
+        return None
+    mod, slot = _run_module_slot(school, cid, key)
+    real = sql_exclude_non_counted_participation_run("p.class_id", "p.run_key")
+    pair_expr = "UPPER(p.live_slot) || char(31) || p.question_key"
+    with school._lock:
+        rows = school.conn.execute(
+            f"""
+            SELECT {pair_expr} AS pair_key, p.prompt_kind, p.item_json, p.live_slot
+            FROM participation_answers a
+            INNER JOIN participation_items p
+                ON p.class_id = a.class_id AND p.run_key = a.run_key
+               AND p.question_key = a.question_key
+            WHERE p.class_id = ? AND p.run_key = ? AND a.student_id = ?{real}
+            """,
+            (cid, key, sid),
+        ).fetchall()
+    total = 0.0
+    seen: set[str] = set()
+    for row in rows:
+        pair_key = str(row["pair_key"] or "")
+        if not pair_key or pair_key in seen:
+            continue
+        weight = item_participation_weight(
+            str(row["prompt_kind"] or ""),
+            publish_mode="individual",
+            item_json=row["item_json"],
+        )
+        if weight <= 0:
+            continue
+        seen.add(pair_key)
+        total += weight
+    total += vote_bonus_adjustment(
+        school, cid, mod, sid, run_key=key, counted_runs_only=True
+    )
+    if mod and slot:
+        total += module_adjustment(
+            school, cid, mod, sid, slot_runs={slot: key}
+        )
+    earned = school._as_participation_count(total)
+    return earned, int(offered)
+
+
 def _parse_tier1_parts(text: str) -> tuple[float, int]:
     """Split an ``earned/offered`` chip label into numeric parts.
 
@@ -443,14 +533,33 @@ def _parse_tier1_parts(text: str) -> tuple[float, int]:
     return earned, offered
 
 
+def _live_session_ids_for_run(school: Any, class_id: int, run_key: str) -> list[int]:
+    """Every ``live_class_sessions`` row for one participation run key."""
+    key = str(run_key or "").strip()
+    if not key:
+        return []
+    with school._lock:
+        rows = school.conn.execute(
+            """
+            SELECT id FROM live_class_sessions
+            WHERE class_id = ? AND run_key = ?
+            ORDER BY id ASC
+            """,
+            (int(class_id), key),
+        ).fetchall()
+    return [int(row["id"]) for row in rows]
+
+
 def run_chip_participation_totals(
     school: Any, class_id: int, run_key: str, student_id: int
 ) -> tuple[float, int] | None:
     """Match the in-class tier-1 chip for one ended run, when a session exists.
 
     Uses the same ``_live_student_card`` path as the student phone, including
-    vote bonuses and board credit steps. Returns ``None`` when this run was
-    seeded without a live session row (Explore fixtures keep the weighted grid).
+    vote bonuses and board credit steps. When more than one session row shares
+    the run key, their tier-1 numerators and denominators are summed. Returns
+    ``None`` when this run was seeded without a live session row (Explore
+    fixtures keep the weighted grid).
 
     Args:
         school: Open school database.
@@ -461,19 +570,18 @@ def run_chip_participation_totals(
     Returns:
         ``(earned, offered)`` or ``None``.
     """
-    with school._lock:
-        row = school.conn.execute(
-            """
-            SELECT id FROM live_class_sessions
-            WHERE class_id = ? AND run_key = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (int(class_id), str(run_key)),
-        ).fetchone()
-    if row is None:
+    session_ids = _live_session_ids_for_run(school, class_id, run_key)
+    if not session_ids:
         return None
-    card = school._live_student_card(int(class_id), int(row["id"]), int(student_id))
-    return _parse_tier1_parts(str(card.get("tier1") or "0/0"))
+    sid = int(student_id)
+    cid = int(class_id)
+    best: tuple[float, int] | None = None
+    for live_session_id in session_ids:
+        card = school._live_student_card(cid, live_session_id, sid)
+        earned, offered = _parse_tier1_parts(str(card.get("tier1") or "0/0"))
+        if best is None or offered > best[1] or (offered == best[1] and earned > best[0]):
+            best = (earned, offered)
+    return best if best is not None else (0.0, 0)
 
 
 def run_graded_cell_participation_delta(
@@ -550,7 +658,9 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
         sid = student["student_id"]
         out_cells: list[dict[str, Any]] = []
         score_n = score_of = 0
-        chip = run_chip_participation_totals(school, class_id, run_key, sid)
+        chip = run_report_participation_totals(school, class_id, run_key, sid)
+        if chip is None:
+            chip = run_chip_participation_totals(school, class_id, run_key, sid)
         for q in qs:
             cell = cells[(sid, q["question_key"])]
             adj = cell["adjusted"]

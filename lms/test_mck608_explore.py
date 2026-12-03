@@ -91,8 +91,8 @@ class Mck608ExploreTests(VotePickerFixture):
             ).fetchone()
             self.assertIsNone(graded, qkey)
 
-    def test_explore_participation_matches_live_chip(self) -> None:
-        """Explore run total matches the tier-1 chip (bonuses included)."""
+    def test_explore_participation_matches_weekly_module_counts(self) -> None:
+        """Explore run totals match the weekly module numerator (bonuses included)."""
         self._use_real_session()
         built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
         self.school.submit_live_prompt_response(
@@ -102,14 +102,18 @@ class Mck608ExploreTests(VotePickerFixture):
         self.school.end_live_class_session(self.session_id, record_participation=True)
         key = self._run_key()
         sid = self.ids[0]
-        chip = self.school.student_live_engagement_fields(
-            self.class_id, self.session_id, sid
-        )["tier1"]
-        earned, offered = _tier_parts(chip)
+        weekly_n = float(
+            self.school.participation_student_module_answered(self.class_id, "M1", sid)
+        )
+        weekly_o = int(
+            self.school.participation_module_offered(
+                self.class_id, "M1", include_individual=True, include_group=False
+            )
+        )
         payload = explore.explore_payload(self.school, self.class_id, key)
         row = next(s for s in payload["students"] if s["student_id"] == sid)
-        self.assertAlmostEqual(float(row["participation"]["n"]), earned, places=2)
-        self.assertEqual(int(row["participation"]["of"]), int(offered))
+        self.assertAlmostEqual(float(row["participation"]["n"]), weekly_n, places=2)
+        self.assertEqual(int(row["participation"]["of"]), weekly_o)
 
     def test_teacher_cell_edit_adjusts_chip_based_total(self) -> None:
         """Graded Explore edits add weighted delta on top of the chip numerator."""
@@ -126,6 +130,99 @@ class Mck608ExploreTests(VotePickerFixture):
         total_n = chip_earned + delta
         self.assertAlmostEqual(total_n, -0.75)
 
+
+
+    def test_explore_parity_weekly_report_and_module_card(self) -> None:
+        """Ended run: Explore totals match weekly participation and the module card."""
+        self._use_real_session()
+        self._add(
+            {
+                "type": "mc",
+                "text": "2+2",
+                "options": ["1", "2", "3", "4"],
+                "correct_index": 3,
+            }
+        )
+        mc_prompt, mc_live = self._publish("2+2")
+        self.school.submit_live_prompt_response(mc_prompt, self.ids[0], {"choice": "D"})
+        self.school.close_live_session_item(self.session_id, mc_live)
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        letters = {
+            row["text"].casefold(): "AB"[i] for i, row in enumerate(built["options"])
+        }
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[1], {"choice": letters["blue"]}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        key = self._run_key()
+        sid = self.ids[0]
+        mod = "M1"
+        payload = explore.explore_payload(self.school, self.class_id, key)
+        row = next(s for s in payload["students"] if s["student_id"] == sid)
+        explore_n = float(row["participation"]["n"])
+        explore_of = float(row["participation"]["of"])
+        weekly_n = float(self.school.participation_student_module_answered(self.class_id, mod, sid))
+        weekly_o = int(
+            self.school.participation_module_offered(
+                self.class_id, mod, include_individual=True, include_group=False
+            )
+        )
+        report = self.school.class_participation(self.class_id)
+        rep_row = next(s for s in report["students"] if s["student_id"] == sid)
+        rep_cell = rep_row["modules"][mod]
+        module_card = self.school.student_module_participation(self.class_id, sid, mod)
+        self.assertAlmostEqual(explore_n, weekly_n, places=2)
+        self.assertAlmostEqual(explore_n, float(rep_cell["answered"]), places=2)
+        self.assertAlmostEqual(explore_n, float(module_card["answered"]), places=2)
+        self.assertEqual(int(explore_of), weekly_o)
+        self.assertEqual(int(explore_of), int(rep_cell["offered"]))
+        self.assertGreaterEqual(explore_n, float(explore_of))
+
+    def test_run_chip_combines_every_live_session_row(self) -> None:
+        """A newer empty session row must not hide an older session's chip."""
+        self._use_real_session()
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": "A"}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        key = self._run_key()
+        sid = self.ids[0]
+        single = explore.run_chip_participation_totals(self.school, self.class_id, key, sid)
+        self.assertIsNotNone(single)
+        with self.school._lock:
+            base = self.school.conn.execute(
+                "SELECT * FROM live_class_sessions WHERE id = ?",
+                (self.session_id,),
+            ).fetchone()
+            self.school.conn.execute(
+                """
+                INSERT INTO live_class_sessions (
+                    class_id, offering_id, teacher_user_id, run_key, status,
+                    started_at, ended_at, is_test, session_code
+                ) VALUES (?, ?, ?, ?, 'ended', ?, ?, ?, ?)
+                """,
+                (
+                    int(base["class_id"]),
+                    int(base["offering_id"]),
+                    int(base["teacher_user_id"]),
+                    str(base["run_key"]),
+                    str(base["ended_at"] or base["started_at"]),
+                    str(base["ended_at"] or base["started_at"]),
+                    int(base["is_test"] or 0),
+                    "dup-same-run",
+                ),
+            )
+            self.school.conn.commit()
+        combined = explore.run_chip_participation_totals(self.school, self.class_id, key, sid)
+        self.assertIsNotNone(combined)
+        self.assertAlmostEqual(combined[0], single[0], places=2)
+        self.assertEqual(combined[1], single[1])
 
 if __name__ == "__main__":
     unittest.main()
