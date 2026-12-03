@@ -1,24 +1,50 @@
-"""Per-build memo for student ``/state`` and home-shell snapshots (MCK-599).
+"""Student ``/state`` build memo (MCK-599) and shared-slice LRU (MCK-594).
 
 While a student snapshot is assembling, ``live_session_teacher_state_payload``
 and ``game.game_state`` are each computed at most once per key on this thread.
-Teacher reads return a shallow ``dict`` shell so the cached blob stays intact;
-callers that mutate nested fields must copy first. Game state is keyed by
-``(class_id, game_id)``; ``game_id=None`` is the open-game slot and never
-aliases a cached ended game.
+Game state is keyed by ``(class_id, game_id)``; the open-game slot never aliases
+a cached ended game.
+
+Per-worker LRU: class-wide slices (media, teacher chrome, allow-listed groups,
+metadata, boards) keyed by poll stamp, session status, and ``(game_id,
+game_status)``. Never caches per-student fields or gamification.
 """
 
 from __future__ import annotations
 
 import copy
+import json
+import sys
 import threading
-from typing import Any, Callable
+import time
+from collections import OrderedDict
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 _local = threading.local()
 _MISS_TEACHER = 0
 _MISS_GAME = 0
 _MISS_LOCK = threading.Lock()
 _OPEN_GAME_KEY: object = object()
+
+SHARED_CACHE_MAX = 8
+SHARED_CACHE_TTL_S = 1.0
+
+_cache_lock = threading.Lock()
+_shared_cache: OrderedDict[tuple[Any, ...], tuple[float, Mapping[str, Any], int]] = (
+    OrderedDict()
+)
+
+_SHARED_KEYS = frozenset(
+    {
+        "active_media",
+        "teacher_state",
+        "google_slide",
+        "groups",
+        "group_controls",
+        "live_metadata",
+    }
+)
 
 
 def reset_miss_counters() -> None:
@@ -57,6 +83,7 @@ def begin_student_live_build(session_id: int, class_id: int) -> None:
             "class_id": int(class_id),
             "teacher": None,
             "game_states": {},
+            "shared_cache_dirty": False,
         }
     )
 
@@ -72,6 +99,19 @@ def _active_frame() -> dict[str, Any] | None:
     """Return the innermost build frame when a student snapshot is assembling."""
     stack = _stack()
     return stack[-1] if stack else None
+
+
+def mark_student_shared_cache_dirty() -> None:
+    """Flag the active student build so a shared LRU hit is bypassed."""
+    frame = _active_frame()
+    if frame is not None:
+        frame["shared_cache_dirty"] = True
+
+
+def shared_cache_dirty_for_active_build() -> bool:
+    """True when a write during this student build invalidated shared cache."""
+    frame = _active_frame()
+    return bool(frame is not None and frame.get("shared_cache_dirty"))
 
 
 def invalidate_teacher_state(session_id: int) -> None:
@@ -144,15 +184,8 @@ def _store_cached_game_state(
         states[_OPEN_GAME_KEY] = payload
 
 
-
-
 def _teacher_read_shell(cached: dict[str, Any]) -> dict[str, Any]:
-    """Return a caller-safe teacher view without a full-tree copy per hit.
-
-    The cache stores a deep snapshot once per build. Each read gets a fresh
-    top-level dict and shallow clones of nested dict/list values so in-place
-    edits (for example ``round_flags``) do not affect later reads.
-    """
+    """Return a caller-safe teacher view without a full-tree copy per hit."""
     out: dict[str, Any] = {}
     for key, value in cached.items():
         if isinstance(value, dict):
@@ -163,14 +196,11 @@ def _teacher_read_shell(cached: dict[str, Any]) -> dict[str, Any]:
             out[key] = value
     return out
 
+
 def memoized_teacher_state(
     session_id: int, compute: Callable[[], dict[str, Any]]
 ) -> dict[str, Any]:
     """Return teacher state, reusing one build per live session when memoized.
-
-    Args:
-        session_id: ``live_class_sessions.id``.
-        compute: Callable that loads public teacher state from sqlite.
 
     Returns:
         A read-only view for student builds: shallow clones of nested dict/list
@@ -196,11 +226,6 @@ def memoized_game_state(
 ) -> dict[str, Any]:
     """Reuse ``game_state`` payloads per ``(class_id, game_id)`` in one student build.
 
-    Args:
-        class_id: Game-show ``classes.id``.
-        game_id: Optional game row; ``None`` is the open-game lookup only.
-        compute: Callable that runs the real ``game_state`` implementation.
-
     Returns:
         Cached game-state dict by reference on memo hits. Callers must not
         mutate the payload or nested structures in place during a student build.
@@ -219,3 +244,178 @@ def memoized_game_state(
     payload = compute()
     _store_cached_game_state(states, game_id, payload)
     return payload
+
+
+def _deep_freeze(value: Any) -> Any:
+    """Return an immutable tree (``MappingProxyType`` / tuples)."""
+    if isinstance(value, dict):
+        return MappingProxyType(
+            {str(k): _deep_freeze(v) for k, v in value.items()}
+        )
+    if isinstance(value, list):
+        return tuple(_deep_freeze(v) for v in value)
+    return value
+
+
+def _deep_thaw(value: Any) -> Any:
+    """Deep-copy a frozen tree back into plain dicts and lists."""
+    if isinstance(value, MappingProxyType):
+        return {k: _deep_thaw(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_deep_thaw(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _deep_thaw(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_deep_thaw(v) for v in value]
+    return value
+
+
+def freeze_student_shared_slices(slices: dict[str, Any]) -> Mapping[str, Any]:
+    """Validate and deep-freeze one shared slice bundle for the LRU."""
+    extra = set(slices) - _SHARED_KEYS
+    if extra:
+        raise ValueError(f"student shared cache rejects keys: {sorted(extra)}")
+    return _deep_freeze({k: slices[k] for k in _SHARED_KEYS if k in slices})
+
+
+def thaw_student_shared_slices(frozen: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a mutable deep copy of frozen shared slices for merging."""
+    return _deep_thaw(dict(frozen))
+
+
+def shared_slice_entry_bytes(frozen: Mapping[str, Any]) -> int:
+    """Approximate serialized size of one cache entry (for VM memory budgeting)."""
+    try:
+        return len(
+            json.dumps(_deep_thaw(dict(frozen)), separators=(",", ":"), default=str)
+        )
+    except (TypeError, ValueError):
+        return sys.getsizeof(frozen)
+
+
+def make_shared_cache_key(
+    *,
+    class_id: int,
+    session_id: int,
+    class_poll_stamp: str,
+    state_seq: int,
+    status: str,
+    run_key: str,
+    game_id: int,
+    game_status: str,
+    shared_slice_rev: str,
+) -> tuple[int, int, str, int, str, str, int, str, str]:
+    """Build the LRU key for one class-wide student shared snapshot."""
+    return (
+        int(class_id),
+        int(session_id),
+        str(class_poll_stamp or ""),
+        int(state_seq),
+        str(status or ""),
+        str(run_key or ""),
+        int(game_id),
+        str(game_status or ""),
+        str(shared_slice_rev or ""),
+    )
+
+
+def _prune_expired_locked(now: float) -> None:
+    """Drop expired rows; caller must hold ``_cache_lock``."""
+    drop = [k for k, (ts, _, _) in _shared_cache.items() if now - ts > SHARED_CACHE_TTL_S]
+    for key in drop:
+        _shared_cache.pop(key, None)
+
+
+def get_student_shared_slices(
+    key: tuple[Any, ...],
+) -> tuple[dict[str, Any] | None, int]:
+    """Return a thawed shared bundle and its byte size, or ``(None, 0)`` on miss."""
+    now = time.monotonic()
+    with _cache_lock:
+        _prune_expired_locked(now)
+        row = _shared_cache.get(key)
+        if row is None:
+            return None, 0
+        stored_at, frozen, entry_bytes = row
+        if now - stored_at > SHARED_CACHE_TTL_S:
+            _shared_cache.pop(key, None)
+            return None, 0
+        _shared_cache.move_to_end(key)
+        return thaw_student_shared_slices(frozen), entry_bytes
+
+
+def put_student_shared_slices(
+    key: tuple[Any, ...], slices: dict[str, Any]
+) -> int:
+    """Store frozen shared slices; returns approximate entry bytes."""
+    frozen = freeze_student_shared_slices(slices)
+    entry_bytes = shared_slice_entry_bytes(frozen)
+    now = time.monotonic()
+    with _cache_lock:
+        _prune_expired_locked(now)
+        _shared_cache[key] = (now, frozen, entry_bytes)
+        _shared_cache.move_to_end(key)
+        while len(_shared_cache) > SHARED_CACHE_MAX:
+            _shared_cache.popitem(last=False)
+    return entry_bytes
+
+
+def invalidate_student_shared_cache(
+    *,
+    class_id: int | None = None,
+    session_id: int | None = None,
+    mark_dirty: bool = True,
+) -> int:
+    """Drop LRU rows for a class and/or session after a write invalidates them."""
+    if class_id is None and session_id is None:
+        return 0
+    cid = int(class_id) if class_id is not None else None
+    sid = int(session_id) if session_id is not None else None
+    removed = 0
+    with _cache_lock:
+        for key in list(_shared_cache):
+            if cid is not None and key[0] != cid:
+                continue
+            if sid is not None and key[1] != sid:
+                continue
+            _shared_cache.pop(key, None)
+            removed += 1
+    if mark_dirty:
+        frame = _active_frame()
+        if frame is not None and (
+            session_id is None or int(session_id) == int(frame["session_id"])
+        ):
+            mark_student_shared_cache_dirty()
+    return removed
+
+
+def note_student_shared_cache_write(
+    *,
+    class_id: int | None = None,
+    session_id: int | None = None,
+) -> int:
+    """Invalidate LRU rows and bypass cache for the in-flight student build."""
+    return invalidate_student_shared_cache(
+        class_id=class_id, session_id=session_id, mark_dirty=True
+    )
+
+
+def clear_student_shared_cache() -> None:
+    """Empty the LRU (tests only)."""
+    with _cache_lock:
+        _shared_cache.clear()
+
+
+def shared_cache_stats() -> list[dict[str, Any]]:
+    """Return per-entry metadata for diagnostics and tests."""
+    now = time.monotonic()
+    with _cache_lock:
+        rows = [
+            {
+                "key": key,
+                "age_s": now - stored_at,
+                "entry_bytes": entry_bytes,
+            }
+            for key, (stored_at, _, entry_bytes) in _shared_cache.items()
+        ]
+    return rows

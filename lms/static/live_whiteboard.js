@@ -1,3 +1,4 @@
+import { mergePollBackoffMs } from "./live_poll_feel.js";
 import { wireFormativeWhiteboard, colorForOwner, cursorChipInkStyle } from "./whiteboard_formative.js";
 import {
   loadBoardBackgroundImage,
@@ -558,14 +559,21 @@ export function createBoardDeltaPoll(opts) {
         const status = Number(result && result.status) || 200;
         const busy = Boolean(result && (result.busy || result.retry));
         if (busy || status === 429 || status >= 500) {
-          delay = Math.min(Math.max(delay, BOARD_DELTA_POLL_MS) * 2, 8000);
+          const retryAfterMs = Number(result && result.retryAfterMs) || 0;
+          const base = Math.max(delay || 0, BOARD_DELTA_POLL_MS);
+          delay = mergePollBackoffMs(base, {
+            retryAfterMs,
+            floorMs: BOARD_DELTA_POLL_MS,
+          });
           return;
         }
         delay = 0;
         if (result && typeof opts.onDelta === "function") opts.onDelta(result);
       })
       .catch(() => {
-        delay = Math.min(Math.max(delay, BOARD_DELTA_POLL_MS) * 2, 8000);
+        delay = mergePollBackoffMs(Math.max(delay || 0, BOARD_DELTA_POLL_MS), {
+          floorMs: BOARD_DELTA_POLL_MS,
+        });
       })
       .finally(() => {
         inFlight = false;

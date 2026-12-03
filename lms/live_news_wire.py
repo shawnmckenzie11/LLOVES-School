@@ -3,7 +3,7 @@
 Mutations stay ordinary HTTP. After a successful write the route emits a
 postcard (ids, ``state_seq``, a short label). Staff and student tabs share
 one ``GET /api/live/session/<sid>/events`` stream. The log is its own
-sqlite file so the four gunicorn workers on the 1 GB machine see the same
+sqlite file so the three gunicorn workers on the 1 GB machine see the same
 tape without taking the school catalogue lock.
 
 One tail thread reads the tape for every seat on this worker. Each read
@@ -508,7 +508,7 @@ def news_db_path(data_dir: Path | str) -> Path:
 
 
 def _connect(path: Path) -> sqlite3.Connection:
-    """Open the tape with WAL so four workers can append and tail.
+    """Open the tape with WAL so three workers can append and tail.
 
     Args:
         path: ``live_news_wire.sqlite``.
@@ -1777,7 +1777,7 @@ def emit_answer_landed(
 
 
 # One lead tap covers a burst this long. The clock is a row in the news
-# tape, so the four gunicorn workers share it.
+# tape, so the three gunicorn workers share it.
 INK_TAP_COALESCE_S = 0.25
 _trail_lock = threading.Lock()
 _trail_timers: dict[tuple[str, int, str], threading.Timer] = {}

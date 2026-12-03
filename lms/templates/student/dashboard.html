@@ -48,6 +48,7 @@
       </div>
     </section>
 
+    {% if dashboard.show_finish_these_section %}
     <section class="sd-card" aria-labelledby="sd-finish">
       <h2 id="sd-finish" class="sd-card-title">{{ copy.card_finish }}</h2>
       {% if dashboard.finish_these %}
@@ -55,16 +56,22 @@
         {% for row in dashboard.finish_these %}
         <li class="sd-finish-row{% if focus_catchup == row.token %} is-focus{% endif %}">
           <a class="sd-finish-link" href="{{ row.url }}?play=1">
-            <span class="sd-finish-text">{{ row['finish_row_label'] or (row['class_label'] ~ ' · ' ~ row['open_count'] ~ ' ' ~ copy.finish_open) }}</span>
-            <span class="sd-finish-chevron" aria-hidden="true">›</span>
+            <span class="sd-finish-copy">
+              <span class="sd-finish-text">{{ row['finish_row_label'] }}</span>
+              {% if row.get('closes_line') %}
+              <span class="sd-finish-closes">{{ row['closes_line'] }}</span>
+              {% endif %}
+            </span>
+            <span class="sd-finish-count">{{ row.get('open_count_label') or (row['open_count'] ~ ' ' ~ copy.finish_open) }}</span>
           </a>
         </li>
         {% endfor %}
       </ul>
       {% else %}
-      <p class="sd-calm-line">{{ copy.finish_empty }}</p>
+      <p class="sd-calm-line sd-finish-empty">{{ copy.finish_empty }}</p>
       {% endif %}
     </section>
+    {% endif %}
 
     {% if dashboard.past_modules %}
     <section class="sd-card" aria-labelledby="sd-past">

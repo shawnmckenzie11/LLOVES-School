@@ -17,7 +17,10 @@ This module is pure. It does not read the database or the answer order.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
+
+_FRACTION_LOGGER = logging.getLogger(__name__)
 
 # Ranking questions are worth 1. A no-check all-correct send earns 2.
 RANK_POSSIBLE = 1
@@ -34,15 +37,33 @@ GROUP_ENGAGEMENT_SOURCE_LIVE = "live"
 GROUP_ENGAGEMENT_SOURCE_LIVE_SUBMIT = "live_submit"
 
 
-def format_fraction(earned: int, possible: int) -> str:
+def format_fraction(
+    earned: int,
+    possible: int,
+    *,
+    clamp_to_offered: bool = False,
+) -> str:
     """Return ``earned/possible``, including ``0/0``, ``1/1``, and ``2/1``.
 
     Args:
         earned: Points recorded for the student.
         possible: Points offered. A ranking question offers 1. A group
             multiple-choice question offers 1. A no-check rank can earn 2.
+        clamp_to_offered: When True, never show earned above possible and log
+            a warning when clamping (student dashboard guard).
     """
-    return f"{int(earned)}/{int(possible)}"
+    e = int(earned)
+    p = int(possible)
+    if clamp_to_offered and p >= 0 and e > p:
+        _FRACTION_LOGGER.warning(
+            "format_fraction would exceed offered (%s/%s); displaying %s/%s",
+            e,
+            p,
+            p,
+            p,
+        )
+        e = p
+    return f"{e}/{p}"
 
 
 def member_ids_from_json(raw: Any) -> list[int]:

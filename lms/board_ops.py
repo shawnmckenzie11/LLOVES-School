@@ -4,11 +4,11 @@ Ink used to live in one JSON blob rewritten on every POST. That
 read-modify-write lost points across gunicorn workers. A board is now a
 sequence of ops. ``board_seq`` is a per-board counter advanced with
 ``UPDATE … RETURNING`` inside the same transaction as the inserts, so
-four workers cannot hand out the same sequence number.
+three workers cannot hand out the same sequence number.
 
 Postgres is the store when live presence is attached. Sqlite is the
 fallback for local dev and CI. Schema creation takes a Postgres advisory
-lock and ignores a duplicate-table race so four workers can boot together.
+lock and ignores a duplicate-table race so three workers can boot together.
 """
 
 from __future__ import annotations
@@ -2881,37 +2881,51 @@ class PostgresBoardOps(_BoardStore):
     def _transaction(self, work: Callable[[Exec], Any]) -> Any:
         """Run ``work`` in one Postgres transaction on a pooled connection.
 
-        ``write_lock``, when set, is the school lock Submit holds. The
-        ink check and the insert then cannot interleave with Submit.
+        ``write_lock``, when set, is the school lock Submit holds. Checkout
+        borrows a Postgres connection before that lock so a slow pool
+        connect does not block sqlite-only callers such as auth. The lock
+        and school ``BEGIN IMMEDIATE`` still wrap the Postgres transaction
+        so Submit cannot interleave with ink writes.
 
         Args:
             work: Statement body.
         """
         lock = getattr(self, "write_lock", None)
 
-        def body() -> Any:
+        def locked_body(wrapped: Any) -> Any:
             """Reserve the school transaction, then write Postgres.
 
             The school ``BEGIN IMMEDIATE`` is held until the Postgres
             transaction commits, so Submit cannot snapshot a gap and a
             stroke cannot insert after that snapshot.
             """
-            self._hold_school()
-            try:
-                with self.presence._conn() as wrapped:
-                    raw = wrapped.connection
-                    with raw.transaction():
-                        result = work(_pg_exec(raw))
-            except Exception:
-                self._drop_school(commit=False)
-                raise
-            self._drop_school(commit=True)
-            return result
+            raw = wrapped.connection
 
-        if lock is None:
-            return body()
-        with lock:
-            return body()
+            def run_txn() -> Any:
+                with raw.transaction():
+                    return work(_pg_exec(raw))
+
+            if lock is None:
+                self._hold_school()
+                try:
+                    result = run_txn()
+                except Exception:
+                    self._drop_school(commit=False)
+                    raise
+                self._drop_school(commit=True)
+                return result
+            with lock:
+                self._hold_school()
+                try:
+                    result = run_txn()
+                except Exception:
+                    self._drop_school(commit=False)
+                    raise
+                self._drop_school(commit=True)
+                return result
+
+        with self.presence._conn() as wrapped:
+            return locked_body(wrapped)
 
     def _hold_school(self) -> None:
         """Open the school write transaction when SchoolDB wired one.

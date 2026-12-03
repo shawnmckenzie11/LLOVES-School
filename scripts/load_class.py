@@ -2,7 +2,7 @@
 """Reproducible live-class load test (MCK-231).
 
 Seeds a private data dir with one MCF3M class of N students in a live run,
-starts gunicorn with the production flags (4 workers x 8 threads, timeout
+starts gunicorn with the production flags (3 workers x 8 threads, timeout
 120, backlog 64; only the bind changes), then drives it for ``--minutes``:
 
 * every student holds the LiveNewsWire SSE stream (25 s holds, reconnect),
@@ -556,7 +556,7 @@ def wrap_cpu_quota_out(
 def pin_cpu_quota(master_pid: int, percent: float) -> str:
     """Move a running gunicorn into ``cpu.max`` and pin it to core 0.
 
-    Boot stays uncapped. Four workers cannot finish ``create_app`` inside a
+    Boot stays uncapped. Three workers cannot finish ``create_app`` inside a
     hard 6.25% share, and this cgroup has no CPU burst. The cap is on
     before any load client starts.
 

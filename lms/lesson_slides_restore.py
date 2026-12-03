@@ -671,7 +671,7 @@ def move_lesson_slides_run(
         lines.append(f"  note: the {tgt_mod} {tgt_slot} deck is a different file: {target_deck}")
 
     if not apply:
-        rows = _relabel_run_rows(
+        rows, _ = _relabel_run_rows(
             school, cid, key, src_mod, src_slot, tgt_mod, tgt_slot, meeting_date, apply=False
         )
         lines.append(_relabel_line(verb, rows))
@@ -685,7 +685,7 @@ def move_lesson_slides_run(
         school.conn.execute("BEGIN IMMEDIATE")
         try:
             # Relabel first so the source slot's earlier run is found without this one.
-            rows = _relabel_run_rows(
+            rows, teacher_session_ids = _relabel_run_rows(
                 school, cid, key, src_mod, src_slot, tgt_mod, tgt_slot, meeting_date, apply=True
             )
             lines.append(_relabel_line(verb, rows))
@@ -746,6 +746,9 @@ def move_lesson_slides_run(
         except Exception:
             school.conn.execute("ROLLBACK")
             raise
+        else:
+            for relabel_sid in teacher_session_ids:
+                school._invalidate_teacher_state_caches_after_raw_write(int(relabel_sid))
     after = diagnose_session(school, sid)
     lines.append(
         f"on_lesson_slides=yes as {tgt_mod} {tgt_slot}"
@@ -814,7 +817,7 @@ def _relabel_run_rows(
     meeting_date: str,
     *,
     apply: bool,
-) -> dict[str, int]:
+) -> tuple[dict[str, int], list[int]]:
     """Count, and on ``apply`` rewrite, every module/slot field of one run.
 
     Does not commit; ``move_lesson_slides_run`` commits once at the end.
@@ -882,6 +885,7 @@ def _relabel_run_rows(
             (cid, run_key),
         ).fetchall()
         counts["live_class_sessions"] = len(sessions)
+        teacher_session_ids: list[int] = []
         if apply:
             for row in sessions:
                 try:
@@ -896,7 +900,8 @@ def _relabel_run_rows(
                     "UPDATE live_class_sessions SET teacher_state_json = ? WHERE id = ?",
                     (json.dumps(state), int(row["id"])),
                 )
-    return counts
+                teacher_session_ids.append(int(row["id"]))
+    return counts, teacher_session_ids
 
 
 def _previous_slot_run_preview(
@@ -917,7 +922,7 @@ def _previous_slot_run_preview(
     with school._lock:
         school.conn.execute("SAVEPOINT move_preview")
     try:
-        _relabel_run_rows(school, class_id, run_key, module, slot, "M0", "C0", "", apply=True)
+        _relabel_run_rows(school, class_id, run_key, module, slot, "M0", "C0", "", apply=True)[0]
         return _previous_slot_run(school, class_id, module, slot, skip_key=run_key)
     finally:
         with school._lock:

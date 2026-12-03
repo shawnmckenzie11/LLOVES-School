@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCK-114: two simultaneous Starts must not open two live sessions.
 
-Production runs four gunicorn workers, each with its own sqlite connection.
+Production runs three gunicorn workers, each with its own sqlite connection.
 A double-click on Run Live Class, or two teacher tabs, can send two Starts
 for one class at once. ``start_live_class_session`` used to check for an
 active session and then insert, with no guard in between, so both workers

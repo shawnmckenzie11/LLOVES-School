@@ -62,9 +62,9 @@ class Mck208DashboardTest(Base):
             self.school, "student_dashboard_payload", wraps=self.school.student_dashboard_payload
         ) as payload, mock.patch.object(
             self.school,
-            "participation_module_change_delta",
-            wraps=self.school.participation_module_change_delta,
-        ) as delta, mock.patch.object(
+            "student_dashboard_module_answered",
+            wraps=self.school.student_dashboard_module_answered,
+        ) as answered, mock.patch.object(
             lesson_slides_explore, "read_run_cells", wraps=lesson_slides_explore.read_run_cells
         ) as cells:
             body = client.get("/api/student/dashboard?live=1").get_json()
@@ -72,12 +72,12 @@ class Mck208DashboardTest(Base):
             self.assertIn("live", body)
             self.assertNotIn("dashboard", body)
             payload.assert_not_called()
-            delta.assert_not_called()
+            answered.assert_not_called()
             cells.assert_not_called()
             full = client.get("/api/student/dashboard").get_json()
             self.assertIn("this_module", full["dashboard"])
             payload.assert_called_once()
-            delta.assert_called_once()
+            answered.assert_called()
         js = (Path(__file__).resolve().parent / "static" / "student-dashboard.js").read_text()
         self.assertIn('fetch("/api/student/dashboard?live=1"', js)
 
@@ -185,7 +185,7 @@ class Mck208DashboardTest(Base):
         m = re.search(r'class="sd-finish-text"[^>]*>([^<]+)<', html)
         self.assertIsNotNone(m, msg="expected a Finish these row")
         row_text = m.group(1).strip()
-        self.assertRegex(row_text, r"^Class 1 · \d+ open$")
+        self.assertRegex(row_text, r"^M1 · Class 1 · \d+ open$")
 
     def test_finish_row_uses_copy_open_label(self) -> None:
         from student_dashboard import COPY_FINISH_OPEN, dashboard_copy
@@ -201,8 +201,8 @@ class Mck208DashboardTest(Base):
         _pin_sign_in(client, self, play=False)
         html = client.get("/student/dashboard").get_data(as_text=True)
         self.assertIn("open", html)
-        self.assertIn("sd-finish-chevron", html)
-        self.assertRegex(html, r"Class \d+ · \d+ open")
+        self.assertIn("sd-finish-count", html)
+        self.assertRegex(html, r"M\d+ · Class \d+ · \d+ open")
 
     def test_dashboard_payload_uses_participation_math(self) -> None:
         payload = self.school.student_dashboard_payload(self.class_id, self.students[0])
@@ -248,7 +248,7 @@ class Mck208StudentDashboardPureTest(unittest.TestCase):
 
         self.assertEqual(COPY_LIVE_STRIP, "Live now \u00b7 Rejoin class")
         self.assertEqual(dashboard_copy()["card_finish"], "Finish these")
-        self.assertEqual(COPY_FINISH_EMPTY, "All caught up.")
+        self.assertEqual(COPY_FINISH_EMPTY, "You're all caught up.")
         self.assertEqual(past_module_summary("M1", 3), "Module 1 \u00b7 Level 3 \u00b7 Complete")
 
 
@@ -391,7 +391,7 @@ class Mck208ShootScenarioHtmlTest(unittest.TestCase):
 
         finish = re.search(r'class="sd-finish-text"[^>]*>([^<]+)<', html)
         self.assertIsNotNone(finish, msg=html[:500])
-        self.assertRegex(finish.group(1).strip(), r"^Class 1 · \d+ open$")
+        self.assertRegex(finish.group(1).strip(), r"^M\d+ · Class \d+ · \d+ open$")
         subtitle = re.search(r'class="sd-subtitle"[^>]*>([^<]+)<', html)
         self.assertIsNotNone(subtitle)
         self.assertRegex(subtitle.group(1).strip(), r"^MCF3M · Module \d+$")

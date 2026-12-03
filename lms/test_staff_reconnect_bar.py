@@ -29,7 +29,10 @@ class StaffReconnectBarTests(unittest.TestCase):
         poll = staff.split("async function pollLiveSessionAttendees(")[1].split(
             "function startStaffNewsWire("
         )[0]
-        self.assertLess(poll.index("await api("), poll.index("settleStaffPollNetwork()"))
+        self.assertIn("fetchStaffLiveState(", poll)
+        self.assertLess(
+            poll.index("fetchStaffLiveState("), poll.index("settleStaffPollNetwork()")
+        )
         self.assertLess(poll.index("settleStaffPollNetwork()"), poll.index("statePainting = true"))
 
 

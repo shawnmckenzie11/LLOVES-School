@@ -4,7 +4,7 @@ Alc hung with ~1000 ESTABLISHED sockets on one gunicorn worker (2 threads,
 timeout 600) so ``/health`` returned zero bytes. Restarting that 1×2
 command re-flooded. A later soft restart of 4×8 with timeout 120 wedged
 ``/health`` again because the listen socket accepted the poll backlog
-before workers served. These tests lock the tip fix: 4 workers, 8 threads,
+before workers served. These tests lock the tip fix: 3 workers, 8 threads,
 timeout 120, a bounded listen backlog, an 8s boot shed for ``/state``,
 gone Meets return ended JSON without a traceback per field, and ``/health``
 does not ping presence.
@@ -17,6 +17,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -45,13 +46,13 @@ from serve_capacity import (  # noqa: E402
 
 
 class ServeCapacityTests(unittest.TestCase):
-    """The image stays 4 workers × 8 threads on the one 1 GB machine."""
+    """The image stays 3 workers × 8 threads on the one 1 GB machine."""
 
-    def test_four_workers_eight_threads_timeout_120(self) -> None:
-        """The alc tourniquet: 4×8 on one machine, worker timeout 120."""
-        self.assertEqual(WORKERS, 4)
+    def test_three_workers_eight_threads_timeout_120(self) -> None:
+        """The alc tourniquet: 3×8 on one machine, worker timeout 120."""
+        self.assertEqual(WORKERS, 3)
         self.assertEqual(THREADS, 8)
-        self.assertEqual(gunicorn_conf.workers, 4)
+        self.assertEqual(gunicorn_conf.workers, 3)
         self.assertEqual(gunicorn_conf.threads, 8)
         self.assertEqual(gunicorn_conf.worker_class, "gthread")
         self.assertLess(POLL_IN_FLIGHT, THREADS)
@@ -69,7 +70,7 @@ class ServeCapacityTests(unittest.TestCase):
         self.assertIn("--keep-alive 0", cap.image_gunicorn_command())
         self.assertLessEqual(gunicorn_conf.backlog, 128)
         command = cap.image_gunicorn_command()
-        self.assertIn("--workers 4", command)
+        self.assertIn("--workers 3", command)
         self.assertIn("--threads 8", command)
         self.assertIn("--timeout 120", command)
         # MCK-231: workers must not recycle mid-class.
@@ -194,6 +195,15 @@ class ServeCapacityTests(unittest.TestCase):
         store = LivePresenceStore.__new__(LivePresenceStore)
         store._ping_at = 0.0
         store._ping_ok = False
+        store._breaker_lock = threading.Lock()
+        store._breaker_open = False
+        store._breaker_open_until = 0.0
+        store._probe_in_flight = False
+        store._probe_owner = None
+        store._probe_lease_until = 0.0
+        store._consecutive_connect_fails = 0
+        store._recent_connect_fail_at = []
+        store._last_connect_fail_at = 0.0
         self.assertEqual(store.cached_label(), "postgres")
         store._note_checkout(ok=False)
         self.assertEqual(store.cached_label(), "postgres-down")

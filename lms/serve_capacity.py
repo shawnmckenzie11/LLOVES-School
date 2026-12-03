@@ -16,7 +16,7 @@ poll clients fill that queue. Fresh launch cuts traffic over after the
 process is serving. Ops recovery under poll load is a fresh launch or an
 image deploy.
 
-Four workers share one machine. They are not a second Fly machine. Each
+Three workers share one machine. They are not a second Fly machine. Each
 worker is its own process, so sqlite writers can wait on ``busy_timeout``,
 and the presence pool (8 connections) is per process.
 
@@ -48,21 +48,21 @@ from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
-# Proven on live alc after 1 worker × 2 threads re-wedged on restart.
-# Four processes on the one 1 GB machine, not a second Fly machine.
-WORKERS = 4
+# Proven on live alc after 1 worker × 2 threads re-wedged on restart (MCK-595: 3×8).
+# Three processes on the one 1 GB machine, not a second Fly machine.
+WORKERS = 3
 # Eight threads per worker. ``/health`` can run while a few ``/state`` polls
-# are slow, and three other workers still accept if one worker wedges.
+# are slow, and the other two workers still accept if one worker wedges.
 THREADS = 8
 # Checked-out Postgres sockets per gunicorn worker for live presence + boards.
 # Must be at least ``THREADS`` so every thread can hold one checkout briefly.
 PRESENCE_POOL_SIZE = THREADS
 # MCK-231: no ``--max-requests``. Recycling every ~1000 requests cost one
-# of four workers every 4-5 minutes during a 30-student class (each recycle
+# of three workers every few minutes during a 30-student class (each recycle
 # drained for up to 25 s, then booted under CPU pressure and shed /state).
 # The per-worker growth it was hiding is fixed at the source; see
 # ``scripts/load_class.py`` for the 60-minute flat-memory bar.
-# Per worker. Not gunicorn's 1000. Four workers × 32 = 128 sockets, not ~1k.
+# Per worker. Not gunicorn's 1000. Three workers × 32 = 96 sockets, not ~1k.
 WORKER_CONNECTIONS = 32
 # MCK-231: 0, not 1. A 1s idle close races pooled clients (the SSE reconnect
 # sleeps 1s; /state polls every 2–4s). gunicorn ignores the app's
@@ -287,7 +287,7 @@ def maybe_arm_worker_warmup(*, testing: bool) -> None:
 def image_gunicorn_command() -> str:
     """Return the gunicorn command the image and Fly process must run.
 
-    The flags match the alc tourniquet (4 workers, 8 threads, timeout 120,
+    The flags match the alc tourniquet (3 workers, 8 threads, timeout 120,
     bind ``0.0.0.0:8080``, chdir ``lms``) and keep the socket bounds on the
     same line so a Deploy cannot drop them.
 

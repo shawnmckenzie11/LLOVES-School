@@ -2399,7 +2399,7 @@ class PostgresBoardSchemaRaceTests(unittest.TestCase):
     def test_concurrent_init_creates_board_flags(self) -> None:
         """Booting board schema together does not fail, and ``board_flags`` exists.
 
-        Production starts four gunicorn workers. ``board_flags`` is created
+        Production starts three gunicorn workers. ``board_flags`` is created
         in the same locked DDL pass as the other board tables, so a cold
         boot cannot collide on ``pg_type``.
         """
