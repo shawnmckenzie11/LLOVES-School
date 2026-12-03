@@ -2665,11 +2665,29 @@ body.student-home.is-celebrating #exit-feedback-skip {
 body.student-home.is-celebrating #student-celebrate > :not(#how-was-class) {
   display: none !important;
 }
+.student-celebrate .how-was-class.is-celebration-thanks-only {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 5.5rem;
+}
+.student-celebrate .how-was-class.is-celebration-thanks-only h2 {
+  width: 100%;
+  text-align: center;
+}
 .student-celebrate .how-was-class .celebration-thanks {
   margin: 0.35rem 0 0;
   font-size: 1rem;
   line-height: 1.45;
   text-align: center;
+  width: 100%;
+}
+.student-live-card[data-live-card-status="closed"] .qboard-change,
+.student-live-card.is-closed .qboard-change,
+[data-qboard-readonly="1"] .qboard-change {
+  display: none !important;
 }
 .student-celebrate .how-was-class .celebration-thanks.is-error {
   color: #fecaca;

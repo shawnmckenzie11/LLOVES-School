@@ -86,6 +86,13 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
         state = routes.split("def student_state():")[1].split("@bp.route", 1)[0]
         self.assertNotIn("session_is_celebrating", state)
 
+
+    def test_closed_board_hides_change_answer(self) -> None:
+        """Closed SYW must not show Change answer on the phone board."""
+        css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
+        self.assertIn('[data-qboard-readonly="1"] .qboard-change', css)
+        self.assertIn("display: none !important", css)
+
     def test_celebrate_fetch_send_status(self) -> None:
         """Card Send posts celebration-done and thanks live inside the card."""
         portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
@@ -230,6 +237,7 @@ class Mck609AcceptanceTests(Base):
         """Answered rows collapse; the lone open question stays on-screen in JS."""
         portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
         self.assertIn("let stackForPill = stackSplit.stack", portal)
+        self.assertIn("const focusRow = stackForPill.find", portal)
         self.assertIn("paintAnsweredStackChrome(stackForPill", portal)
         stack_js = (LMS_DIR / "static" / "student_answered_stack.js").read_text(encoding="utf-8")
         self.assertIn("openMinimizedUnanswered", stack_js)

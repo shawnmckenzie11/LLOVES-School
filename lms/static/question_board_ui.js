@@ -462,8 +462,18 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         );
       }
     }
-    if (data.editing_locked) freezePhone(Boolean(data.read_only));
-    const locked = Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";
+    const liveCard = place.slot.closest(".student-live-card");
+    const closedCard =
+      liveCard instanceof HTMLElement &&
+      (liveCard.dataset.liveCardStatus === "closed" || liveCard.classList.contains("is-closed"));
+    if (closedCard) {
+      place.slot.setAttribute("data-qboard-readonly", "1");
+    }
+    if (data.editing_locked) freezePhone(Boolean(data.read_only) || closedCard);
+    const locked =
+      closedCard ||
+      Boolean(data.read_only) ||
+      place.slot.getAttribute("data-qboard-readonly") === "1";
     if (locked) {
       const readOnly =
         Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";

@@ -4908,11 +4908,6 @@ function paintStudentMinimizedBars(items, sessionItems) {
     host.innerHTML = "";
     return;
   }
-  if (Array.isArray(answeredStackLastItems) && answeredStackLastItems.length) {
-    host.hidden = true;
-    host.innerHTML = "";
-    return;
-  }
   const session = Array.isArray(sessionItems) ? sessionItems : items;
   const rows = (Array.isArray(items) ? items : []).slice().sort(compareQuestionPushOrder);
   host.hidden = rows.length === 0;
@@ -5246,6 +5241,13 @@ function paintLifecycleQuestionStack(payload) {
   for (const item of visible) {
     const id = String(item?.id || "");
     if (item?.students_minimized && id && !studentReopenedMinimized.has(id)) {
+      const content = item?.content || item?.prompt?.payload || {};
+      if (
+        questionBoardMode(content) &&
+        String(item?.status || "") !== "closed"
+      ) {
+        openCards.push(item);
+      }
       minimizedCards.push(item);
     } else openCards.push(item);
   }
@@ -5280,6 +5282,12 @@ function paintLifecycleQuestionStack(payload) {
   });
   const visibleOpen = openCards.filter((item) => !floatingCards.has(liveCardDockKey(item)));
   const focusId = newestOpenQuestionId(visibleOpen);
+  const liveBoardOpen = visibleOpen.some((item) => {
+    const content = item?.content || item?.prompt?.payload || {};
+    return (
+      questionBoardMode(content) && String(item?.status || "") !== "closed"
+    );
+  });
   const stackSplit = partitionAnsweredStack(
     visibleOpen,
     focusId,
@@ -5288,13 +5296,32 @@ function paintLifecycleQuestionStack(payload) {
   );
   let stackForPill = stackSplit.stack;
   let stacked = stackSplit.onScreen;
-  if (
-    !stacked.length &&
-    stackForPill.length === 1 &&
-    String(stackForPill[0]?.status || "") === "closed"
-  ) {
-    stacked = [stackForPill[0]];
-    stackForPill = [];
+  if (liveBoardOpen) {
+    stacked = visibleOpen.filter((item) => !floatingCards.has(liveCardDockKey(item)));
+    const onScreenIds = new Set(stacked.map((item) => String(item?.id || "")));
+    stackForPill = stackForPill.filter((item) => !onScreenIds.has(String(item?.id || "")));
+  } else if (!stacked.length && stackForPill.length) {
+    const hasOpenUnanswered = stackForPill.some(
+      (item) =>
+        String(item?.status || "") !== "closed" &&
+        !hasStoredIndividualAnswer(item)
+    );
+    if (!hasOpenUnanswered) {
+      stacked = stackForPill.slice();
+      stackForPill = [];
+    } else {
+      const focusRow = stackForPill.find((item) => (Number(item.id) || 0) === focusId);
+      if (focusRow) {
+        stacked = [focusRow];
+        stackForPill = stackForPill.filter((item) => item !== focusRow);
+      } else if (
+        stackForPill.length === 1 &&
+        String(stackForPill[0]?.status || "") === "closed"
+      ) {
+        stacked = [stackForPill[0]];
+        stackForPill = [];
+      }
+    }
   }
   paintAnsweredStackChrome(stackForPill, stackSplit.openMinimizedUnanswered, payload);
   const renderLiveCard = (item) => {
@@ -6961,6 +6988,7 @@ function showCelebrationThanksInCard(message) {
   if (!(section instanceof HTMLElement)) return;
   const line = String(message || "").trim() || "Thanks! See you next class.";
   section.hidden = false;
+  section.classList.add("is-celebration-thanks-only");
   section.innerHTML = `<h2>How was class?</h2><p class="celebration-thanks" role="status">${escapeText(line)}</p>`;
   syncCelebrationDone(false);
   const doneForm = document.getElementById("celebration-done");
