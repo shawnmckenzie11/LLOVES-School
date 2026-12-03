@@ -4169,16 +4169,14 @@ class LovesDB:
         if row is None or not str(row["run_key"] or ""):
             return empty
         live_rev = int(row["engagement_rev"] or 0)
-        if slot is not None and slot[1] != live_rev:
-            if not adopt_foreign_engagement_rev(
+        if slot is not None and slot[1] != live_rev and live_rev > int(slot[1]):
+            # Cross-worker bust: never paint a stale tier when SQLite rev moved.
+            adopt_foreign_engagement_rev(
                 self,
                 sid_session,
                 cached_rev=int(slot[1]),
                 live_rev=live_rev,
-            ):
-                stale = slot[5].get(who) if len(slot) > 5 else None
-                if stale is not None:
-                    return stale
+            )
         if (
             slot is not None
             and slot[0] == gen
