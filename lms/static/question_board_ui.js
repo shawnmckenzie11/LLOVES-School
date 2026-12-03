@@ -321,6 +321,67 @@ export function lockSubmittedQuestionBoard(parts, options = {}) {
 /** @type {Map<string, HTMLElement>} */
 const phoneRoots = new Map();
 
+/** Board map keys that already received the one closed or readonly snapshot GET. */
+const closedBoardSnapshotDone = new Set();
+
+/** @type {Map<string, Promise<void>>} */
+const closedBoardSnapshotFlight = new Map();
+
+/**
+ * Whether this slot should hydrate from a one-time readonly snapshot.
+ * @param {HTMLElement} slot
+ * @returns {boolean}
+ */
+function isClosedSnapshotSlot(slot) {
+  return (
+    slot.getAttribute("data-qboard-readonly") === "1" ||
+    (slot.closest(".student-live-card") instanceof HTMLElement &&
+      slot.closest(".student-live-card").dataset.liveCardStatus === "closed")
+  );
+}
+
+/**
+ * One full snapshot GET for a closed or readonly board (poll is not kicked).
+ * @param {string} key phoneRoots map key.
+ * @param {{read: string}} urls
+ * @param {(data: any) => void} applyIncoming
+ * @returns {Promise<void>}
+ */
+async function ensureClosedBoardSnapshotOnce(key, urls, applyIncoming) {
+  if (closedBoardSnapshotDone.has(key)) return;
+  let flight = closedBoardSnapshotFlight.get(key);
+  if (flight) {
+    await flight;
+    return;
+  }
+  flight = (async () => {
+    const res = await fetch(
+      urls.read,
+      studentInit({ credentials: "same-origin", headers: { Accept: "application/json" } })
+    );
+    if (res.status === 429 || res.status === 503 || res.status >= 500) return;
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) return;
+    applyIncoming(data);
+    closedBoardSnapshotDone.add(key);
+  })();
+  closedBoardSnapshotFlight.set(key, flight);
+  try {
+    await flight;
+  } finally {
+    closedBoardSnapshotFlight.delete(key);
+  }
+}
+
+/**
+ * Reset closed-board snapshot memory (unit tests only).
+ */
+export function resetClosedBoardSnapshotCacheForTests() {
+  closedBoardSnapshotDone.clear();
+  closedBoardSnapshotFlight.clear();
+}
+
+
 /**
  * Mount one phone board on the live whiteboard sync path.
  *
@@ -352,6 +413,11 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     }
     const initial = String(slot.getAttribute("data-qboard-initial-feedback") || "");
     if (initial) paintBoardFeedback(slot, initial);
+    if (isClosedSnapshotSlot(slot) && typeof root._applyIncoming === "function" && root._boardUrls) {
+      await ensureClosedBoardSnapshotOnce(key, root._boardUrls, root._applyIncoming);
+    } else {
+      root._poll?.kick?.(true);
+    }
     return;
   }
   if (root && root._poll) {
@@ -462,10 +528,25 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         );
       }
     }
-    if (data.editing_locked) freezePhone(Boolean(data.read_only));
-    const locked = Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";
+    const liveCard = place.slot.closest(".student-live-card");
+    const closedCard =
+      liveCard instanceof HTMLElement &&
+      (liveCard.dataset.liveCardStatus === "closed" || liveCard.classList.contains("is-closed"));
+    if (closedCard) {
+      place.slot.setAttribute("data-qboard-readonly", "1");
+    }
+    if (data.editing_locked) freezePhone(Boolean(data.read_only) || closedCard);
+    const locked =
+      closedCard ||
+      Boolean(data.read_only) ||
+      place.slot.getAttribute("data-qboard-readonly") === "1";
     if (locked) {
-      lockSubmittedQuestionBoard({ board, submit, change, typed: text, tools, root });
+      const readOnly =
+        Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";
+      lockSubmittedQuestionBoard(
+        { board, submit, change, typed: text, tools, root },
+        { allowChange: !readOnly }
+      );
       poll.stop();
     }
     if (root._editingLocked && !root._awaitingChange) {
@@ -503,7 +584,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     tools.querySelectorAll("button").forEach((btn) => {
       if (btn instanceof HTMLButtonElement) btn.disabled = false;
     });
-    typed.readOnly = false;
+    text.readOnly = false;
   }
 
   const queue = createPresenceQueue({
@@ -900,6 +981,12 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   polls.add(poll);
   root._poll = poll;
 
+  root._applyIncoming = applyIncoming;
+  root._boardUrls = urls;
+  if (isClosedSnapshotSlot(slot)) {
+    await ensureClosedBoardSnapshotOnce(key, urls, applyIncoming);
+  }
+
   submit.addEventListener("click", async () => {
     if (root._editingLocked || pictureUploadBlocksControls()) return;
     if (options.lockOnSubmit && typeof board.closeTextEntry === "function") {
@@ -967,10 +1054,17 @@ async function ensurePhoneBoard(slot, key, urls, options) {
 async function ensureStudentBoard(slot) {
   const promptId = String(slot.getAttribute("data-qboard-prompt") || "");
   if (!promptId) return;
+  const card = slot.closest(".student-live-card");
+  if (card instanceof HTMLElement && card.dataset.liveCardStatus === "closed") {
+    slot.setAttribute("data-qboard-readonly", "1");
+  }
   await ensurePhoneBoard(slot, `live:${promptId}`, boardUrls("live", promptId), {
     team: slot.getAttribute("data-qboard-team") === "1",
     lockOnSubmit: true,
   });
+  if (slot.getAttribute("data-qboard-readonly") === "1") {
+    await lockStudentQuestionBoardClosed(promptId);
+  }
 }
 
 /**
@@ -980,6 +1074,53 @@ export function mountStudentQuestionBoards() {
   document.querySelectorAll("[data-qboard-prompt]").forEach((slot) => {
     if (slot instanceof HTMLElement) void ensureStudentBoard(slot);
   });
+}
+
+/**
+ * Lock every mounted student board for a live prompt after the question closes.
+ * Works even when the card was minimized and the poll has stopped.
+ *
+ * @param {string|number} promptId Published prompt id on the lifecycle card.
+ */
+export async function lockStudentQuestionBoardClosed(promptId) {
+  const pid = String(promptId || "").trim();
+  if (!pid) return;
+  document.querySelectorAll(`[data-qboard-prompt="${CSS.escape(pid)}"]`).forEach((slot) => {
+    if (!(slot instanceof HTMLElement)) return;
+    slot.setAttribute("data-qboard-readonly", "1");
+  });
+  const root = phoneRoots.get(`live:${pid}`);
+  if (!(root instanceof HTMLElement)) return;
+  const submit = root.querySelector(".prompt-submit");
+  const change = root.querySelector(".qboard-change");
+  const text = root.querySelector(".qboard-text");
+  const tools = root.querySelector(".live-canvas-stage .qboard-tools, .qboard-tools");
+  freezePhoneFromRoot(
+    root,
+    {
+      board: root._boardApi,
+      submit,
+      change,
+      typed: text,
+      tools,
+      root,
+    },
+    true
+  );
+  const poll = root._poll;
+  if (poll && typeof poll.stop === "function") poll.stop();
+}
+
+/**
+ * Shared freeze path for exported close hooks.
+ * @param {HTMLElement} root
+ * @param {any} parts
+ * @param {boolean} readOnly
+ */
+function freezePhoneFromRoot(root, parts, readOnly) {
+  root._editingLocked = true;
+  root._awaitingChange = !readOnly;
+  lockSubmittedQuestionBoard(parts, { allowChange: !readOnly });
 }
 
 /**

@@ -2124,6 +2124,23 @@ def _ev_draft(db: Any, a: dict[str, Any], r: Any) -> dict[str, Any]:
             "payload": {"field": field, "has_why": bool(str(a.get("why") or "").strip())}}
 
 
+def _is_vote_mc_offer(item: dict[str, Any] | None) -> bool:
+    """True when a published item is the generated vote multiple choice."""
+    if not isinstance(item, dict):
+        return False
+    body = item.get("item") if isinstance(item.get("item"), dict) else {}
+    if not body and item.get("item_json"):
+        try:
+            body = json.loads(item.get("item_json") or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            body = {}
+    try:
+        from vote_build import is_vote_mc
+    except ImportError:
+        from lms.vote_build import is_vote_mc
+    return is_vote_mc(body if isinstance(body, dict) else {})
+
+
 def _board_offer_worth(item: Any) -> int | None:
     """Points a published individual whiteboard poll offers, else None.
 
@@ -2152,9 +2169,12 @@ def _ev_item(db: Any, a: dict[str, Any], r: Any) -> dict[str, Any]:
     ref = (r or {}).get("id") if isinstance(r, dict) else None
     mode = str(a.get("publish_mode") or "").strip() or "individual"
     payload: dict[str, Any] = {"mode": mode[:20]}
-    worth = _board_offer_worth(r)
-    if worth is not None:
-        payload["worth"] = int(worth)
+    if _is_vote_mc_offer(r if isinstance(r, dict) else None):
+        payload["worth"] = 0
+    else:
+        worth = _board_offer_worth(r)
+        if worth is not None:
+            payload["worth"] = int(worth)
     return {"session_id": a["session_id"], "item_ref": ref or a.get("placement_or_item"),
             "payload": payload}
 
@@ -2191,6 +2211,15 @@ def _ev_answer(db: Any, a: dict[str, Any], r: Any) -> dict[str, Any] | None:
             "SELECT live_session_id, kind, payload FROM live_session_prompts WHERE id = ?",
             (int(a["prompt_id"]),),
         ).fetchone()
+        item_row = db.conn.execute(
+            """
+            SELECT item_json FROM live_session_items
+            WHERE prompt_id = ?
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (int(a["prompt_id"]),),
+        ).fetchone()
     if row is None:
         return None
     with db._lock:
@@ -2213,9 +2242,32 @@ def _ev_answer(db: Any, a: dict[str, Any], r: Any) -> dict[str, Any] | None:
     except ImportError:
         from lms.participation_weight import board_poll_worth
 
-    worth = board_poll_worth(str(row["kind"] or ""), row["payload"])
-    if worth is not None:
-        event["payload"] = {"worth": int(worth)}
+    prompt_payload = row["payload"]
+    if isinstance(prompt_payload, str):
+        try:
+            prompt_payload = json.loads(prompt_payload or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            prompt_payload = {}
+    item_payload: dict[str, Any] = {}
+    if item_row is not None:
+        try:
+            parsed = json.loads(item_row["item_json"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            parsed = {}
+        item_payload = parsed if isinstance(parsed, dict) else {}
+    try:
+        from vote_build import is_vote_mc
+    except ImportError:
+        from lms.vote_build import is_vote_mc
+    vote_payload = item_payload or (
+        prompt_payload if isinstance(prompt_payload, dict) else {}
+    )
+    if is_vote_mc(vote_payload):
+        event["payload"] = {"worth": 0}
+    else:
+        worth = board_poll_worth(str(row["kind"] or ""), row["payload"])
+        if worth is not None:
+            event["payload"] = {"worth": int(worth)}
     return event
 
 
@@ -34928,13 +34980,26 @@ class SchoolDB(LovesDB):
         response = dict(response or {})
         response["question_view"] = questions_mode
         try:
-            from vote_build import is_vote_mc, normalize_vote_mc_response
+            from vote_build import (
+                _choice_letter,
+                is_vote_mc,
+                normalize_vote_mc_response,
+            )
         except ImportError:
-            from lms.vote_build import is_vote_mc, normalize_vote_mc_response
+            from lms.vote_build import (
+                _choice_letter,
+                is_vote_mc,
+                normalize_vote_mc_response,
+            )
 
         vote_mc = is_vote_mc(payload)
         if vote_mc:
             response = normalize_vote_mc_response(response, payload)
+            options = list(payload.get("options") or payload.get("choices") or [])
+            letters = list(payload.get("vote_option_letters") or [])
+            vote_letter = _choice_letter(response, options, letters=letters)
+        else:
+            vote_letter = ""
         now = _now()
         body = json.dumps(response or {})
         replay = False
@@ -35012,9 +35077,15 @@ class SchoolDB(LovesDB):
                 )
                 if vote_mc:
                     try:
-                        from vote_build import credit_vote_bonus_on_submit
+                        from vote_build import (
+                            credit_vote_bonus_on_submit,
+                            revoke_vote_bonus_on_submit,
+                        )
                     except ImportError:
-                        from lms.vote_build import credit_vote_bonus_on_submit
+                        from lms.vote_build import (
+                            credit_vote_bonus_on_submit,
+                            revoke_vote_bonus_on_submit,
+                        )
 
                     with self._lock:
                         item_row = self.conn.execute(
@@ -35033,13 +35104,18 @@ class SchoolDB(LovesDB):
                         except (TypeError, ValueError, json.JSONDecodeError):
                             parsed = {}
                         item_dict["item"] = parsed if isinstance(parsed, dict) else {}
-                        credit_vote_bonus_on_submit(
-                            self,
-                            session_id,
-                            int(sid),
-                            item_dict,
-                            answered_at=now,
-                        )
+                        if vote_letter:
+                            credit_vote_bonus_on_submit(
+                                self,
+                                session_id,
+                                int(sid),
+                                item_dict,
+                                answered_at=now,
+                            )
+                        else:
+                            revoke_vote_bonus_on_submit(
+                                self, session_id, int(sid), item_dict
+                            )
                         self.bump_live_card_cache(
                             session_id=int(session_id), tier1=True
                         )

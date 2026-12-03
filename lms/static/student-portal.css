@@ -2635,6 +2635,10 @@ body.student-home.is-waiting-room .student-wait {
   z-index: 30;
   pointer-events: none;
 }
+body.student-home.is-celebrating #student-celebrate {
+  background: #0b1220;
+  pointer-events: auto;
+}
 .student-celebrate .how-was-class {
   pointer-events: auto;
   position: absolute;
@@ -2652,24 +2656,41 @@ body.student-home.is-waiting-room .student-wait {
   margin: 0 0 0.35rem;
   font-size: 1.05rem;
 }
-.student-celebrate .celebration-done {
-  pointer-events: auto;
-  position: absolute;
-  right: 1rem;
-  bottom: 1rem;
-  z-index: 3;
-  margin: 0;
+body.student-home.is-celebrating .celebration-done {
+  display: none !important;
 }
-.student-celebrate .celebration-done button {
-  min-height: 44px;
-  min-width: 6.5rem;
-  padding: 0.55rem 1.2rem;
-  border: 0;
-  border-radius: 999px;
-  background: #f5c518;
-  color: #12202e;
-  font-weight: 800;
-  cursor: pointer;
+body.student-home.is-celebrating #exit-feedback-skip {
+  display: none !important;
+}
+body.student-home.is-celebrating #student-celebrate > :not(#how-was-class) {
+  display: none !important;
+}
+.student-celebrate .how-was-class.is-celebration-thanks-only {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 5.5rem;
+}
+.student-celebrate .how-was-class.is-celebration-thanks-only h2 {
+  width: 100%;
+  text-align: center;
+}
+.student-celebrate .how-was-class .celebration-thanks {
+  margin: 0.35rem 0 0;
+  font-size: 1rem;
+  line-height: 1.45;
+  text-align: center;
+  width: 100%;
+}
+.student-live-card[data-live-card-status="closed"] .qboard-change,
+.student-live-card.is-closed .qboard-change,
+[data-qboard-readonly="1"] .qboard-change {
+  display: none !important;
+}
+.student-celebrate .how-was-class .celebration-thanks.is-error {
+  color: #fecaca;
 }
 .student-celebrate .mood-row {
   display: flex;
@@ -2724,6 +2745,11 @@ body.student-home.is-waiting-room .student-wait {
   30% { opacity: 1; }
   100% { height: var(--h, 48px); opacity: 0.75; }
 }
+body.student-home.is-celebrating #me-board,
+body.student-home.is-celebrating #live-question-stack,
+body.student-home.is-celebrating #student-minimized-host,
+body.student-home.is-celebrating #student-question-dock,
+body.student-home.is-celebrating #class-board,
 body.student-home.is-celebrating .question-frame,
 body.student-home.is-celebrating .student-wait,
 body.student-home.is-celebrating .media-pane,
@@ -2779,6 +2805,102 @@ body.student-home.is-celebrating .student-me .me-stats {
   font-size: 1rem;
   font-weight: 650;
   letter-spacing: 0.02em;
+}
+
+#answered-stack-pill[hidden],
+#answered-stack-panel[hidden],
+#answered-stack-panel-wrap[hidden],
+.me-answered-stack[hidden] {
+  display: none !important;
+}
+
+.me-answered-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.35rem;
+  margin-left: auto;
+}
+
+.answered-stack-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 44px;
+  padding: 0.35rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(8, 18, 32, 0.72);
+  color: #e8eef8;
+  font-weight: 650;
+}
+
+.answered-stack-icon {
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 0.22rem;
+  background: linear-gradient(180deg, #d4dbe8 0 45%, #95a3b8 46% 100%);
+  box-shadow: 0 0.35rem 0 0 #7a879c, 0 0.7rem 0 0 #626f82;
+}
+
+.answered-stack-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #f59e0b;
+  border: 2px solid #0b1320;
+}
+
+.answered-stack-panel-wrap {
+  width: 100%;
+  padding: 0 0.65rem 0.35rem;
+}
+
+.answered-stack-panel {
+  width: min(22rem, calc(100vw - 1.5rem));
+  max-height: min(50vh, 24rem);
+  overflow: auto;
+  border-radius: 0.75rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(6, 12, 22, 0.96);
+  padding: 0.35rem;
+}
+
+.answered-stack-row-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 44px;
+  padding: 0.5rem 0.55rem;
+  text-align: left;
+  color: inherit;
+  background: transparent;
+  border: 0;
+}
+
+.answered-stack-row-title {
+  flex: 1;
+  font-size: 0.92rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.student-celebrate .how-was-class .row-actions button#exit-feedback-send {
+  width: 100%;
+}
+.student-celebrate .celebration-done-status {
+  margin: 0.35rem 0 0;
+  font-size: 0.95rem;
+}
+
+.student-celebrate .celebration-done-status.is-error {
+  color: #fecaca;
 }
 
 .gamification-winner .winner-poll-options {

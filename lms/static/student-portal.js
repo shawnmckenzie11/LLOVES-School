@@ -66,9 +66,16 @@ import {
 } from "/static/live_news_wire.js";
 import {
   kickQuestionBoardPolls,
+  lockStudentQuestionBoardClosed,
   mountStudentQuestionBoards,
   paintBoardFeedback,
 } from "/static/question_board_ui.js";
+import {
+  answeredStackAriaLabel,
+  partitionAnsweredStack,
+  readAnsweredStackExpanded,
+  writeAnsweredStackExpanded,
+} from "/static/student_answered_stack.js";
 import {
   bindWhiteboard,
   boardAuthLost,
@@ -153,6 +160,16 @@ const newQuestionPill = document.getElementById("new-question-pill");
 /** Card id waiting behind the "New question ↓" pill. */
 let pendingNewQuestionId = "";
 const studentQuestionDock = document.getElementById("student-question-dock");
+const answeredStackHost = document.getElementById("me-answered-stack");
+const answeredStackPill = document.getElementById("answered-stack-pill");
+const answeredStackPanel = document.getElementById("answered-stack-panel");
+const answeredStackPanelWrap = document.getElementById("answered-stack-panel-wrap");
+let answeredStackExpandedRowId = "";
+/** @type {any[]|null} */
+let answeredStackLastItems = null;
+let answeredStackUiReady = false;
+/** @type {((item: any, session: any[]) => string) | null} */
+let answeredStackCardRenderer = null;
 const promptFeedback = document.getElementById("prompt-feedback");
 const promptFeedbackLead = document.getElementById("prompt-feedback-lead");
 const promptFeedbackWhy = document.getElementById("prompt-feedback-why");
@@ -896,8 +913,23 @@ function paintEngagementChip(next, epochData) {
   if (epochData) noteEngagementEpoch(epochData);
 }
 
+/**
+ * True when End Class left only the How-was-class celebration UI.
+ * @param {any} payload
+ * @returns {boolean}
+ */
+function studentCelebrateOnly(payload) {
+  return Boolean(payload?.celebrate);
+}
+
 function paintMe(payload) {
   if (!meEl) return;
+  if (studentCelebrateOnly(payload)) {
+    meEl.hidden = true;
+    if (answeredStackHost) answeredStackHost.hidden = true;
+    return;
+  }
+  meEl.hidden = false;
   const me = payload.me || {};
   if (meAvatarEl) {
     meAvatarEl.hidden = !paintAvatar(meAvatarEl, me.character);
@@ -929,6 +961,11 @@ function paintMe(payload) {
 function paintMyTeam(payload) {
   const list = document.getElementById("me-team-list");
   if (!list) return;
+  if (studentCelebrateOnly(payload)) {
+    list.hidden = true;
+    list.innerHTML = "";
+    return;
+  }
   const team = payload && payload.my_team;
   const members = team && Array.isArray(team.members) ? team.members : [];
   if (!members.length) {
@@ -1160,6 +1197,11 @@ function namedScoreboardTeams(payload) {
  */
 function paintBoard(payload) {
   if (!boardEl) return;
+  if (studentCelebrateOnly(payload)) {
+    boardEl.hidden = true;
+    boardEl.innerHTML = "";
+    return;
+  }
   const visible = Boolean((payload?.teacher_state || {}).scoreboard_visible);
   const teams = visible ? namedScoreboardTeams(payload) : [];
   if (!teams.length) {
@@ -2168,6 +2210,11 @@ async function loadStudentSoloLabels() {
 function paintStudentCanvas(payload) {
   const node = document.getElementById("student-canvas");
   if (node !== studentCanvas) return;
+  if (studentCelebrateOnly(payload)) {
+    const pane = document.getElementById("canvas-pane");
+    if (pane instanceof HTMLElement) pane.hidden = true;
+    return;
+  }
   const classMode = syncClassBoard(payload);
   const proj = studentProjection(payload);
   if (typeof bindStudentCanvas.setAlign === "function") {
@@ -2943,6 +2990,11 @@ let lastStudentMedia = null;
  * @param {any} payload
  */
 function paintMedia(payload) {
+  if (studentCelebrateOnly(payload)) {
+    if (mediaPane instanceof HTMLElement) mediaPane.hidden = true;
+    if (mediaChip) mediaChip.hidden = true;
+    return;
+  }
   if (!mediaFeature) return;
   const proj = applyTeacherProjection(payload);
   const artifactLive = stateMachineMediaLive(payload);
@@ -4133,6 +4185,11 @@ function minimizeLiveQuestion(key) {
  */
 function paintQuestionDock(items, payload) {
   if (!studentQuestionDock) return;
+  if (studentCelebrateOnly(payload)) {
+    studentQuestionDock.hidden = true;
+    studentQuestionDock.innerHTML = "";
+    return;
+  }
   const proj = studentProjection(payload);
   const surfaces = [];
   if (proj.media && dockedLiveCardKeys.has("surface:media")) {
@@ -4885,6 +4942,11 @@ function minimizedBarHtml(item, qLabel) {
 function paintStudentMinimizedBars(items, sessionItems) {
   const host = document.getElementById("student-minimized-host");
   if (!host) return;
+  if (studentCelebrateOnly(lastStudentPayload)) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
   const session = Array.isArray(sessionItems) ? sessionItems : items;
   const rows = (Array.isArray(items) ? items : []).slice().sort(compareQuestionPushOrder);
   host.hidden = rows.length === 0;
@@ -5019,8 +5081,134 @@ function armHeldLifecycleStackPaint() {
   }
 }
 
+/**
+ * Ensure pill / panel listeners exist once.
+ */
+function ensureAnsweredStackUi() {
+  if (answeredStackUiReady) return;
+  answeredStackUiReady = true;
+  answeredStackPill?.addEventListener("click", () => {
+    if (!(answeredStackPill instanceof HTMLButtonElement)) return;
+    const open = answeredStackPill.getAttribute("aria-expanded") !== "true";
+    writeAnsweredStackExpanded(open);
+    paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
+  });
+  answeredStackPanel?.addEventListener("click", (event) => {
+    const row = event.target instanceof Element ? event.target.closest("[data-answered-stack-row]") : null;
+    if (!(row instanceof HTMLElement)) return;
+  const toggle = event.target instanceof Element
+      ? event.target.closest("[data-answered-stack-toggle]")
+      : null;
+    if (!(toggle instanceof HTMLElement)) return;
+    const id = row.getAttribute("data-answered-stack-row") || "";
+    answeredStackExpandedRowId = answeredStackExpandedRowId === id ? "" : id;
+    if (lastStudentPayload) {
+      paintLifecycleQuestionStack(lastStudentPayload);
+    } else {
+      paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
+    }
+  });
+  document.addEventListener("click", (event) => {
+    if (!(answeredStackPill instanceof HTMLButtonElement)) return;
+    if (answeredStackPill.getAttribute("aria-expanded") !== "true") return;
+    const target = event.target;
+    if (target instanceof Node && answeredStackHost?.contains(target)) return;
+    writeAnsweredStackExpanded(false);
+    paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
+  });
+}
+
+/**
+ * Paint the answered / minimized stack pill and inline panel (MCK-609).
+ * @param {any[]} stackItems Newest-first rows behind the pill.
+ * @param {boolean} openMinimizedUnanswered Amber dot when a minimized row is still open.
+ * @param {any} payload Live student snapshot.
+ */
+function paintAnsweredStackChrome(stackItems, openMinimizedUnanswered, payload) {
+  ensureAnsweredStackUi();
+  if (!(answeredStackHost instanceof HTMLElement) || !(answeredStackPill instanceof HTMLButtonElement)) {
+    return;
+  }
+  if (studentCelebrateOnly(payload)) {
+    writeAnsweredStackExpanded(false);
+    answeredStackExpandedRowId = "";
+    answeredStackHost.hidden = true;
+    answeredStackPill.hidden = true;
+    answeredStackPanel.hidden = true;
+    if (answeredStackPanelWrap instanceof HTMLElement) answeredStackPanelWrap.hidden = true;
+    answeredStackLastItems = null;
+    return;
+  }
+  const items = Array.isArray(stackItems) ? stackItems : [];
+  answeredStackLastItems = items.slice().reverse();
+  const count = answeredStackLastItems.length;
+  answeredStackHost.hidden = count === 0;
+  answeredStackPill.hidden = count === 0;
+  if (!count) {
+    answeredStackPanel.hidden = true;
+    answeredStackPill.setAttribute("aria-expanded", "false");
+    return;
+  }
+  const expanded = readAnsweredStackExpanded();
+  answeredStackPill.setAttribute("aria-expanded", expanded ? "true" : "false");
+  answeredStackPill.setAttribute("aria-label", answeredStackAriaLabel(count, expanded));
+  answeredStackPill.innerHTML = `<span class="answered-stack-icon" aria-hidden="true"></span><span class="answered-stack-count">${count}</span><span class="answered-stack-chevron" aria-hidden="true">${expanded ? "▾" : "▸"}</span>${openMinimizedUnanswered ? '<span class="answered-stack-dot" title="Still open. You can still answer." aria-label="Still open. You can still answer."></span>' : ""}`;
+  if (answeredStackPanelWrap instanceof HTMLElement) {
+    answeredStackPanelWrap.hidden = !expanded;
+  }
+  answeredStackPanel.hidden = !expanded;
+  if (!expanded) {
+    answeredStackPanel.innerHTML = "";
+    answeredStackExpandedRowId = "";
+    return;
+  }
+  const session = answeredStackLastItems;
+  answeredStackPanel.innerHTML = session
+    .map((item) => {
+      const content = item?.content || item?.prompt?.payload || {};
+      const qLabel = questionPushLabel(item, session);
+      const title = String(content.text || content.prompt || content.question || "Question").trim() || "Question";
+      const group =
+        item.response_mode === "group_consensus" || item.response_mode === "group_submit";
+      const rowOpen = String(item?.status || "") !== "closed" && !item?.my_response;
+      const expandedRow = String(item?.id || "") === answeredStackExpandedRowId;
+      return `<div class="answered-stack-row${expandedRow ? " is-expanded" : ""}" data-answered-stack-row="${escapeText(item?.id || "")}">
+        <button type="button" class="answered-stack-row-head" data-answered-stack-toggle>
+          <span class="answered-stack-row-q">${escapeText(qLabel)}</span>
+          ${group ? '<span class="answered-stack-group" aria-hidden="true">👥</span>' : ""}
+          <span class="answered-stack-row-title">${escapeText(title)}</span>
+          ${rowOpen ? '<span class="answered-stack-row-open">Open</span>' : ""}
+        </button>
+        <div class="answered-stack-row-body"${expandedRow ? "" : " hidden"}></div>
+      </div>`;
+    })
+    .join("");
+  if (answeredStackCardRenderer && answeredStackExpandedRowId) {
+    const item = session.find(
+      (row) => String(row?.id || "") === String(answeredStackExpandedRowId || "")
+    );
+    const row = answeredStackPanel.querySelector(
+      `[data-answered-stack-row="${CSS.escape(answeredStackExpandedRowId)}"]`
+    );
+    const body = row instanceof HTMLElement
+      ? row.querySelector(".answered-stack-row-body")
+      : null;
+    if (item && body instanceof HTMLElement) {
+      body.hidden = false;
+      body.innerHTML = answeredStackCardRenderer(item, session);
+      void renderLiveQuestionMath(body);
+      mountStudentQuestionBoards();
+    }
+  }
+}
+
 function paintLifecycleQuestionStack(payload) {
   if (!liveQuestionStack) return;
+  if (studentCelebrateOnly(payload)) {
+    liveQuestionStack.hidden = true;
+    paintAnsweredStackChrome([], false, payload);
+    return;
+  }
   // MCK-533: do not rebuild under a stroke; one paint of the latest
   // payload runs after pointerup / pointercancel.
   if (studentBoardStrokeIsDown()) {
@@ -5092,6 +5280,13 @@ function paintLifecycleQuestionStack(payload) {
   for (const item of visible) {
     const id = String(item?.id || "");
     if (item?.students_minimized && id && !studentReopenedMinimized.has(id)) {
+      const content = item?.content || item?.prompt?.payload || {};
+      if (
+        questionBoardMode(content) &&
+        String(item?.status || "") !== "closed"
+      ) {
+        openCards.push(item);
+      }
       minimizedCards.push(item);
     } else openCards.push(item);
   }
@@ -5124,8 +5319,50 @@ function paintLifecycleQuestionStack(payload) {
       floatingCards.delete(key);
     }
   });
-  const stacked = openCards.filter((item) => !floatingCards.has(liveCardDockKey(item)));
-  const focusId = newestOpenQuestionId(stacked);
+  const visibleOpen = openCards.filter((item) => !floatingCards.has(liveCardDockKey(item)));
+  const focusId = newestOpenQuestionId(visibleOpen);
+  const liveBoardOpen = visibleOpen.some((item) => {
+    const content = item?.content || item?.prompt?.payload || {};
+    return (
+      questionBoardMode(content) && String(item?.status || "") !== "closed"
+    );
+  });
+  const stackSplit = partitionAnsweredStack(
+    visibleOpen,
+    focusId,
+    hasStoredIndividualAnswer,
+    studentReopenedMinimized
+  );
+  let stackForPill = stackSplit.stack;
+  let stacked = stackSplit.onScreen;
+  if (liveBoardOpen) {
+    stacked = visibleOpen.filter((item) => !floatingCards.has(liveCardDockKey(item)));
+    const onScreenIds = new Set(stacked.map((item) => String(item?.id || "")));
+    stackForPill = stackForPill.filter((item) => !onScreenIds.has(String(item?.id || "")));
+  } else if (!stacked.length && stackForPill.length) {
+    const hasOpenUnanswered = stackForPill.some(
+      (item) =>
+        String(item?.status || "") !== "closed" &&
+        !hasStoredIndividualAnswer(item)
+    );
+    if (!hasOpenUnanswered) {
+      stacked = stackForPill.slice();
+      stackForPill = [];
+    } else {
+      const focusRow = stackForPill.find((item) => (Number(item.id) || 0) === focusId);
+      if (focusRow) {
+        stacked = [focusRow];
+        stackForPill = stackForPill.filter((item) => item !== focusRow);
+      } else if (
+        stackForPill.length === 1 &&
+        String(stackForPill[0]?.status || "") === "closed"
+      ) {
+        stacked = [stackForPill[0]];
+        stackForPill = [];
+      }
+    }
+  }
+  paintAnsweredStackChrome(stackForPill, stackSplit.openMinimizedUnanswered, payload);
   const renderLiveCard = (item) => {
       const content = item.content || item.prompt?.payload || {};
       const status = String(item.status || "active");
@@ -5220,6 +5457,8 @@ function paintLifecycleQuestionStack(payload) {
                 });
       const dockKey = liveCardDockKey(item);
       const badge = studentLiveCardBadge(item);
+      const boardClosed = questionBoardMode(content) && status === "closed";
+      const displayBadge = boardClosed ? "Closed" : badge;
       const shown =
         badge === "Saved"
           ? "saved"
@@ -5239,7 +5478,7 @@ function paintLifecycleQuestionStack(payload) {
       )}" data-live-prompt-id="${Number(item.prompt?.id) || 0}" data-live-card-status="${escapeText(shown)}" data-live-card-key="${escapeText(dockKey)}" data-q-label="${escapeText(qLabel)}">
         <div class="student-pane-bar">
           <span class="student-live-qnum">${escapeText(qLabel)}</span>
-          <span class="student-live-card-status">${badge}</span>
+          <span class="student-live-card-status">${escapeText(displayBadge)}</span>
           ${minimizeControl}
         </div>
         ${liveQuestionHeadHtml(content, item.prompt?.kind, formatQuestionHtml)}
@@ -5251,6 +5490,7 @@ function paintLifecycleQuestionStack(payload) {
         ${results}
       </article>`;
   };
+  answeredStackCardRenderer = (item, sessionAll) => renderLiveCard(item);
   const previousIds = [...liveQuestionStackBody.querySelectorAll("[data-live-card-id]")].map((card) =>
     card.getAttribute("data-live-card-id") || ""
   );
@@ -5279,6 +5519,20 @@ function paintLifecycleQuestionStack(payload) {
   });
   // After the card HTML, so a lifted card is not replaced out from under the board.
   mountStudentQuestionBoards();
+  const lockClosedQuestionBoards = () => {
+    for (const item of all) {
+      if (String(item?.status || "") !== "closed") continue;
+      const content = item?.content || item?.prompt?.payload || {};
+      if (!questionBoardMode(content)) continue;
+      const promptId = Number(item?.prompt?.id) || 0;
+      if (promptId) void lockStudentQuestionBoardClosed(promptId);
+    }
+  };
+  lockClosedQuestionBoards();
+  window.requestAnimationFrame(() => {
+    lockClosedQuestionBoards();
+    window.setTimeout(lockClosedQuestionBoards, 0);
+  });
   // MCK-533: restore place by the anchor card's screen top, not raw scrollTop.
   liveQuestionStackBody.style.paddingTop = "";
   const pinLifecycleStackAnchor = () => {
@@ -6735,16 +6989,22 @@ function ensureCelebrationVisitToken(form) {
   form.appendChild(celebrationVisitTokenInput());
 }
 
+/**
+ * Hidden POST target for celebration sign-out (no visible chrome).
+ * @param {boolean} show
+ */
 function syncCelebrationDone(show) {
   const host = document.getElementById("student-celebrate");
   if (!(host instanceof HTMLElement)) return;
   const existing = document.getElementById("celebration-done");
   if (!show) {
-    if (existing) existing.remove();
+    if (existing instanceof HTMLElement) {
+      existing.hidden = true;
+    }
     return;
   }
-  if (existing instanceof HTMLElement) {
-    existing.hidden = false;
+  if (existing instanceof HTMLFormElement) {
+    existing.hidden = true;
     ensureCelebrationVisitToken(existing);
     return;
   }
@@ -6752,13 +7012,26 @@ function syncCelebrationDone(show) {
   form.id = "celebration-done";
   form.className = "celebration-done";
   form.method = "post";
+  form.hidden = true;
   form.action = host.getAttribute("data-done-action") || "/student/celebration-done";
   form.appendChild(celebrationVisitTokenInput());
-  const button = document.createElement("button");
-  button.type = "submit";
-  button.textContent = "Done";
-  form.appendChild(button);
   host.appendChild(form);
+}
+
+/**
+ * Replace the How-was-class card with the farewell line only.
+ * @param {string} message
+ */
+function showCelebrationThanksInCard(message) {
+  const section = document.getElementById("how-was-class");
+  if (!(section instanceof HTMLElement)) return;
+  const line = String(message || "").trim() || "Thanks! See you next class.";
+  section.hidden = false;
+  section.classList.add("is-celebration-thanks-only");
+  section.innerHTML = `<h2>How was class?</h2><p class="celebration-thanks" role="status">${escapeText(line)}</p>`;
+  syncCelebrationDone(false);
+  const doneForm = document.getElementById("celebration-done");
+  if (doneForm instanceof HTMLElement) doneForm.hidden = true;
 }
 
 /**
@@ -6797,9 +7070,24 @@ function paintCelebrate(payload) {
   host.hidden = false;
   document.body.classList.toggle("is-celebrating", ended);
   document.body.classList.toggle("is-summary-winner", showSummaryWinner);
+  const feedbackPending = Boolean(payload.exit_feedback && payload.exit_feedback.pending);
   if (form) {
-    form.hidden = !Boolean(payload.exit_feedback && payload.exit_feedback.pending);
+    form.hidden = !ended && !feedbackPending;
     form.dataset.token = (payload.exit_feedback && payload.exit_feedback.token) || "";
+    const moodRow = form.querySelector(".mood-row");
+    const comment = document.getElementById("exit-comment");
+    const skipBtn = document.getElementById("exit-feedback-skip");
+    const sendFeedback = document.getElementById("exit-feedback-send");
+    const showFields = ended || feedbackPending;
+    if (moodRow instanceof HTMLElement) moodRow.hidden = !showFields;
+    if (comment instanceof HTMLElement) comment.hidden = !showFields;
+    if (skipBtn instanceof HTMLElement) skipBtn.hidden = !feedbackPending || ended;
+    if (sendFeedback instanceof HTMLElement) {
+      sendFeedback.hidden = !showFields;
+      if (ended && sendFeedback instanceof HTMLButtonElement) {
+        sendFeedback.textContent = "Send";
+      }
+    }
   }
   syncCelebrationDone(ended);
   if (ended) {
@@ -6876,10 +7164,87 @@ async function submitExitFeedback(opts = {}) {
   }
 }
 
+/**
+ * Optional exit feedback, then POST celebration-done (one card Send).
+ * @returns {Promise<void>}
+ */
+async function submitCelebrationSend() {
+  const hwc = document.getElementById("how-was-class");
+  if (!(hwc instanceof HTMLElement)) return;
+  const token = String(hwc.dataset.token || "").trim();
+  if (token) {
+    const picked = hwc.querySelector('input[name="exit-mood"]:checked');
+    const comment = document.getElementById("exit-comment");
+    const body = {
+      token,
+      mood: picked && "value" in picked ? picked.value : "",
+      comment: comment && "value" in comment ? comment.value : "",
+      skip: !picked ? "1" : "",
+    };
+    try {
+      await fetch(
+        "/api/student/exit-feedback",
+        visitFetchInit({
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(body),
+        })
+      );
+    } catch (_err) {
+      /* sign-out still runs */
+    }
+  }
+  const host = document.getElementById("student-celebrate");
+  let doneForm = document.getElementById("celebration-done");
+  if (!(doneForm instanceof HTMLFormElement)) {
+    syncCelebrationDone(true);
+    doneForm = document.getElementById("celebration-done");
+  }
+  if (!(doneForm instanceof HTMLFormElement)) return;
+  clearAllDockedQuestionKeys();
+  ensureCelebrationVisitToken(doneForm);
+  const thanks = "Thanks! See you next class.";
+  try {
+    const res = await fetch(doneForm.action, {
+      method: "POST",
+      credentials: "same-origin",
+      body: new FormData(doneForm),
+      redirect: "manual",
+    });
+    if (res.status === 302 || res.type === "opaqueredirect") {
+      showCelebrationThanksInCard(thanks);
+      const target = res.headers.get("Location") || "/";
+      window.setTimeout(() => {
+        window.location.assign(target);
+      }, 450);
+      return;
+    }
+    if (res.ok) {
+      showCelebrationThanksInCard(thanks);
+      return;
+    }
+    const line = await res.text();
+    showCelebrationThanksInCard(
+      line.trim() || "Could not sign you out. Try again."
+    );
+    const thanksEl = hwc.querySelector(".celebration-thanks");
+    if (thanksEl instanceof HTMLElement) {
+      thanksEl.classList.add("is-error");
+    }
+  } catch (_err) {
+    showCelebrationThanksInCard("Could not sign you out. Try again.");
+    const thanksEl = hwc.querySelector(".celebration-thanks");
+    if (thanksEl instanceof HTMLElement) {
+      thanksEl.classList.add("is-error");
+    }
+  }
+}
+
 document.addEventListener("submit", (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement) || form.id !== "celebration-done") return;
-  clearAllDockedQuestionKeys();
+  event.preventDefault();
 });
 document.addEventListener("click", (event) => {
   const target = event.target;
@@ -6895,6 +7260,10 @@ document.addEventListener("click", (event) => {
 });
 
 document.getElementById("exit-feedback-send")?.addEventListener("click", () => {
+  if (document.body.classList.contains("is-celebrating")) {
+    void submitCelebrationSend();
+    return;
+  }
   submitExitFeedback();
 });
 document.getElementById("exit-feedback-skip")?.addEventListener("click", () => {
@@ -7356,7 +7725,16 @@ function applyResultsView(event) {
       applyResultsViewToTally(item.results, reveal, answer);
     }
   }
-  if (isClosed) promoteStudentItemToClosed(lastStudentPayload, itemId);
+  if (isClosed) {
+    promoteStudentItemToClosed(lastStudentPayload, itemId);
+    const rows = [
+      ...(lastStudentPayload.active_questions || []),
+      ...(lastStudentPayload.closed_results || []),
+    ];
+    const closedItem = rows.find((row) => String(row?.id || "") === itemId);
+    const promptId = Number(closedItem?.prompt?.id) || 0;
+    if (promptId) void lockStudentQuestionBoardClosed(promptId);
+  }
   paintLifecycleQuestionStack(lastStudentPayload);
   liveTiming.noteResultsView(event);
 }
@@ -7823,6 +8201,43 @@ async function tick() {
     applyTeacherProjection(data);
     studentNewsWire?.noteSeq(lastStateSeq);
     applyLayout(data);
+    paintCelebrate(data);
+    if (data.celebrate) {
+      paintAnsweredStackChrome([], false, data);
+      if (liveQuestionStack instanceof HTMLElement) {
+        liveQuestionStack.hidden = true;
+        if (liveQuestionStackBody instanceof HTMLElement) {
+          liveQuestionStackBody.innerHTML = "";
+        }
+      }
+      if (studentQuestionDock instanceof HTMLElement) {
+        studentQuestionDock.hidden = true;
+        studentQuestionDock.innerHTML = "";
+      }
+      const minimized = document.getElementById("student-minimized-host");
+      if (minimized instanceof HTMLElement) {
+        minimized.hidden = true;
+        minimized.innerHTML = "";
+      }
+      if (promptShell instanceof HTMLElement) {
+        promptShell.hidden = true;
+        promptShell.innerHTML = "";
+      }
+      if (questionFrame instanceof HTMLElement) questionFrame.hidden = true;
+      for (const paneId of ["media-pane", "canvas-pane", "slides-pane", "game-show-welcome"]) {
+        const pane = document.getElementById(paneId);
+        if (pane instanceof HTMLElement) pane.hidden = true;
+      }
+      if (data.prefetch_ch) void maybeRefreshLivePrefetch(String(data.prefetch_ch));
+      if (data.status === "ended" || data.celebrate) {
+        document.documentElement.dataset.liveClearCache = "1";
+        void clearLiveQuestionHttpCache();
+      }
+      maybeNoteLivePortalProbe();
+      noteStudentPollRtt(pollRttMs);
+      markStudentLiveFrameFresh();
+      setStudentReconnectBanner(false);
+    } else {
     paintGameShowWelcome(data);
     paintStudentCanvas(data);
     paintWhiteboardReopenCue(data);
@@ -7831,7 +8246,6 @@ async function tick() {
     paintMyTeam(data);
     paintBoard(data);
     maybeScorePops(data);
-    paintCelebrate(data);
     paintGamificationWinner(data);
     paintRoundBanner(data);
     paintMedia(data);
@@ -7846,13 +8260,7 @@ async function tick() {
       : "";
     const seqChanged = lastStateSeq !== prevSeq;
     const summarySig = studentSummarySig(data);
-    if (data.celebrate) {
-      if (promptShell) {
-        promptShell.hidden = true;
-        promptShell.innerHTML = "";
-      }
-      hideFeedbackPanel();
-    } else if (
+    if (
       seqChanged ||
       promptId !== lastPromptId ||
       meetSig !== lastMeetSig ||
@@ -7877,6 +8285,7 @@ async function tick() {
     noteStudentPollRtt(pollRttMs);
       markStudentLiveFrameFresh();
       setStudentReconnectBanner(false);
+    }
   } catch (_err) {
     if (statePainting) window.llovesSentryReport?.(_err, "student-state-paint");
     setStudentReconnectBanner(true);
