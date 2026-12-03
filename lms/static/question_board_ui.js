@@ -321,6 +321,67 @@ export function lockSubmittedQuestionBoard(parts, options = {}) {
 /** @type {Map<string, HTMLElement>} */
 const phoneRoots = new Map();
 
+/** Board map keys that already received the one closed or readonly snapshot GET. */
+const closedBoardSnapshotDone = new Set();
+
+/** @type {Map<string, Promise<void>>} */
+const closedBoardSnapshotFlight = new Map();
+
+/**
+ * Whether this slot should hydrate from a one-time readonly snapshot.
+ * @param {HTMLElement} slot
+ * @returns {boolean}
+ */
+function isClosedSnapshotSlot(slot) {
+  return (
+    slot.getAttribute("data-qboard-readonly") === "1" ||
+    (slot.closest(".student-live-card") instanceof HTMLElement &&
+      slot.closest(".student-live-card").dataset.liveCardStatus === "closed")
+  );
+}
+
+/**
+ * One full snapshot GET for a closed or readonly board (poll is not kicked).
+ * @param {string} key phoneRoots map key.
+ * @param {{read: string}} urls
+ * @param {(data: any) => void} applyIncoming
+ * @returns {Promise<void>}
+ */
+async function ensureClosedBoardSnapshotOnce(key, urls, applyIncoming) {
+  if (closedBoardSnapshotDone.has(key)) return;
+  let flight = closedBoardSnapshotFlight.get(key);
+  if (flight) {
+    await flight;
+    return;
+  }
+  flight = (async () => {
+    const res = await fetch(
+      urls.read,
+      studentInit({ credentials: "same-origin", headers: { Accept: "application/json" } })
+    );
+    if (res.status === 429 || res.status === 503 || res.status >= 500) return;
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) return;
+    applyIncoming(data);
+    closedBoardSnapshotDone.add(key);
+  })();
+  closedBoardSnapshotFlight.set(key, flight);
+  try {
+    await flight;
+  } finally {
+    closedBoardSnapshotFlight.delete(key);
+  }
+}
+
+/**
+ * Reset closed-board snapshot memory (unit tests only).
+ */
+export function resetClosedBoardSnapshotCacheForTests() {
+  closedBoardSnapshotDone.clear();
+  closedBoardSnapshotFlight.clear();
+}
+
+
 /**
  * Mount one phone board on the live whiteboard sync path.
  *
@@ -352,8 +413,8 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     }
     const initial = String(slot.getAttribute("data-qboard-initial-feedback") || "");
     if (initial) paintBoardFeedback(slot, initial);
-    if (typeof root._pullBoardSnapshot === "function") {
-      void root._pullBoardSnapshot(true);
+    if (isClosedSnapshotSlot(slot) && typeof root._applyIncoming === "function" && root._boardUrls) {
+      await ensureClosedBoardSnapshotOnce(key, root._boardUrls, root._applyIncoming);
     } else {
       root._poll?.kick?.(true);
     }
@@ -920,31 +981,10 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   polls.add(poll);
   root._poll = poll;
 
-  /**
-   * Pull one board snapshot (readonly closed cards may stop the poll before the first tick).
-   * @param {boolean} [force]
-   * @returns {Promise<void>}
-   */
-  root._pullBoardSnapshot = async (force = false) => {
-    if (force) poll.kick(true);
-    const query = since ? `?since=${since}` : "";
-    const res = await fetch(
-      urls.read + query,
-      studentInit({ credentials: "same-origin", headers: { Accept: "application/json" } })
-    );
-    if (res.status === 429 || res.status === 503 || res.status >= 500) return;
-    const data = await res.json().catch(() => null);
-    if (!res.ok || !data) return;
-    applyIncoming(data);
-  };
-  const closedSnapshot =
-    slot.getAttribute("data-qboard-readonly") === "1" ||
-    (slot.closest(".student-live-card") instanceof HTMLElement &&
-      slot.closest(".student-live-card").dataset.liveCardStatus === "closed");
-  if (closedSnapshot) {
-    await root._pullBoardSnapshot(true);
-  } else {
-    void root._pullBoardSnapshot(true);
+  root._applyIncoming = applyIncoming;
+  root._boardUrls = urls;
+  if (isClosedSnapshotSlot(slot)) {
+    await ensureClosedBoardSnapshotOnce(key, urls, applyIncoming);
   }
 
   submit.addEventListener("click", async () => {
@@ -1051,9 +1091,6 @@ export async function lockStudentQuestionBoardClosed(promptId) {
   });
   const root = phoneRoots.get(`live:${pid}`);
   if (!(root instanceof HTMLElement)) return;
-  if (typeof root._pullBoardSnapshot === "function") {
-    await root._pullBoardSnapshot(true);
-  }
   const submit = root.querySelector(".prompt-submit");
   const change = root.querySelector(".qboard-change");
   const text = root.querySelector(".qboard-text");

@@ -65,6 +65,19 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
         self.assertIn(">Send</button>", html)
         self.assertNotIn(">Done</button>", html)
 
+    def test_closed_board_snapshot_get_count(self) -> None:
+        """Closed mounts dedupe to one question-board GET; open boards add none."""
+        node = LMS_DIR / "static" / "question_board_closed_snapshot_mck609.test.mjs"
+        result = subprocess.run(
+            ["node", str(node)],
+            cwd=str(node.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("ok", result.stdout)
+
     def test_answered_stack_hidden_css(self) -> None:
         """[hidden] on stack chrome wins over flex display rules."""
         css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
@@ -77,7 +90,8 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
         """Close tick locks boards; thawPhone uses the text field."""
         ui = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
         self.assertIn("export async function lockStudentQuestionBoardClosed", ui)
-        self.assertIn("_pullBoardSnapshot", ui)
+        self.assertIn("ensureClosedBoardSnapshotOnce", ui)
+        self.assertIn("closedBoardSnapshotDone", ui)
         thaw = ui.split("function thawPhone(")[1].split("const queue = createPresenceQueue")[0]
         self.assertIn("allowChange: !readOnly", ui)
         self.assertIn("text.readOnly = false", thaw)
