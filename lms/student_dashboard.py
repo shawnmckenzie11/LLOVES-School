@@ -20,7 +20,7 @@ COPY_CARD_PAST = "Past modules"
 COPY_DOT_DONE = "Done"
 COPY_DOT_MISSED = "Missed"
 COPY_DOT_UPCOMING = "Coming up"
-COPY_FINISH_EMPTY = "All caught up."
+COPY_FINISH_EMPTY = "You're all caught up."
 COPY_FINISH_OPEN = "open"
 COPY_PAST_ROW = "Module {n} \u00b7 Level {level} \u00b7 Complete"
 COPY_PHASE2 = "+1 level from group work"
@@ -89,6 +89,18 @@ def finish_these_row_text(live_slot: str, open_count: int, *, open_word: str = C
     """Finish-these row without chevron, e.g. ``Class 1 · 4 open``."""
     label = slot_class_label(live_slot)
     return f"{label} · {int(open_count)} {open_word}"
+
+
+def finish_these_open_count_label(open_count: int, *, open_word: str = COPY_FINISH_OPEN) -> str:
+    """Right-aligned open count, e.g. ``1 open`` or ``2 open``."""
+    count = int(open_count)
+    return f"{count} {open_word}"
+
+
+def finish_these_primary_label(live_module: str, live_slot: str) -> str:
+    """Primary Finish These line, e.g. ``M6 · Class 1``."""
+    mod = str(live_module or "").strip().upper()
+    return f"{mod} · {slot_class_label(live_slot)}"
 
 
 

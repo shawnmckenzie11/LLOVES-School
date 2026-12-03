@@ -211,6 +211,50 @@ def manual_close_stamp(*, now: datetime | None = None) -> str:
     return current.replace(microsecond=0).isoformat(timespec="seconds")
 
 
+def finish_these_row_label(
+    live_module: str, live_slot: str, open_count: int, *, open_word: str = "open"
+) -> str:
+    """Dashboard row label ``M6 · Class 1 · 1 open`` (module · class · count)."""
+    mod = str(live_module or "").strip().upper()
+    slot_label = slot_class_label(live_slot)
+    count = int(open_count)
+    return f"{mod} · {slot_label} · {count} {open_word}"
+
+
+def finish_closes_line(school: Any, link: dict[str, Any]) -> str:
+    """Muted deadline copy, e.g. ``Closes Fri, Dec 4``."""
+    stored = str(link.get("open_until") or "").strip()
+    if stored:
+        labeled = format_class_date(stored)
+        if labeled:
+            return f"Closes {labeled}"
+    ended = school.ended_at_for_participation_run(
+        int(link["class_id"]), str(link.get("run_key") or "")
+    )
+    if not ended:
+        return ""
+    close = close_instant_iso(ended, catchup_open_days())
+    labeled = format_class_date(close)
+    return f"Closes {labeled}" if labeled else ""
+
+
+def link_close_sort_instant(school: Any, link: dict[str, Any]) -> datetime:
+    """Toronto close instant for sorting Finish These soonest-first."""
+    stored = str(link.get("open_until") or "").strip()
+    if stored:
+        close = parse_class_instant(stored)
+        if close is not None:
+            return close
+    ended = school.ended_at_for_participation_run(
+        int(link["class_id"]), str(link.get("run_key") or "")
+    )
+    if ended:
+        close = parse_class_instant(close_instant_iso(ended, catchup_open_days()))
+        if close is not None:
+            return close
+    return datetime.max.replace(tzinfo=TORONTO)
+
+
 def class_row_label(
     live_module: str, live_slot: str, ended_at: str
 ) -> str:
