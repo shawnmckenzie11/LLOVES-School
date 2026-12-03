@@ -8197,6 +8197,12 @@ async function tick() {
       return;
     }
     const prevSeq = lastStateSeq;
+    if (data.live_run_key) {
+      document.documentElement.dataset.liveRunKey = String(data.live_run_key);
+    }
+    if (data.live_session_id) {
+      document.documentElement.dataset.liveSessionId = String(data.live_session_id);
+    }
     lastStudentPayload = data;
     applyTeacherProjection(data);
     studentNewsWire?.noteSeq(lastStateSeq);

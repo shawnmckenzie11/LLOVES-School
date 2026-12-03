@@ -1,0 +1,104 @@
+/**
+ * Minimal student ``/state`` poller hooks for MCK-607 client tests.
+ */
+
+import { STUDENT_STATE_FETCH_MS } from "./student_engagement_epoch.js";
+
+/**
+ * One tab's student state fetch loop with retry abort and backoff.
+ *
+ * @param {{fetchState: (signal: AbortSignal) => Promise<Response>, onJson: (data: unknown) => void, noteBusy: (retryAfterMs?: number) => void, getBackoffMs: () => number}} deps
+ */
+export function createStudentStatePoller(deps) {
+  let inFlight = false;
+  let reissueQueued = false;
+  /** @type {AbortController | null} */
+  let abort = null;
+  let timer = 0;
+  let backoffMs = 0;
+
+  /**
+   * @param {number} [retryAfterMs]
+   */
+  function noteBusy(retryAfterMs = 0) {
+    const next = Math.max(backoffMs, Number(retryAfterMs) || 0, 800);
+    backoffMs = next;
+    deps.noteBusy(next);
+  }
+
+  async function runOnce() {
+    if (inFlight) return Promise.resolve();
+    inFlight = true;
+    abort = typeof AbortController === "function" ? new AbortController() : null;
+    let abortTimer = 0;
+    if (abort) {
+      abortTimer = setTimeout(() => {
+        try {
+          abort?.abort();
+        } catch (_err) {
+          /* finished */
+        }
+      }, STUDENT_STATE_FETCH_MS);
+    }
+  try {
+      const res = await deps.fetchState(abort?.signal);
+      if (abort?.signal?.aborted) {
+        noteBusy(0);
+        return;
+      }
+      if (!res.ok) {
+        noteBusy(0);
+        return;
+      }
+      const data = await res.json();
+      deps.onJson(data);
+      backoffMs = 0;
+    } catch (_err) {
+      if (abort?.signal?.aborted) noteBusy(0);
+    } finally {
+      if (abortTimer) clearTimeout(abortTimer);
+      abort = null;
+      inFlight = false;
+      if (reissueQueued) {
+        reissueQueued = false;
+        void runOnce();
+      }
+    }
+  }
+
+  /**
+   * Retry while a poll is in flight: abort it and send exactly one replacement.
+   */
+  function reissueOnce() {
+    if (inFlight && abort) {
+      reissueQueued = true;
+      try {
+        abort.abort();
+      } catch (_err) {
+        /* noop */
+      }
+      return;
+    }
+    if (timer) {
+      clearTimeout(timer);
+      timer = 0;
+    }
+    void runOnce();
+  }
+
+  function getBackoffMs() {
+    return Math.max(backoffMs, deps.getBackoffMs());
+  }
+
+  return {
+    runOnce,
+    reissueOnce,
+    get inFlight() {
+      return inFlight;
+    },
+    getBackoffMs,
+    setBackoffMs(value) {
+      backoffMs = Math.max(0, Number(value) || 0);
+    },
+  };
+}

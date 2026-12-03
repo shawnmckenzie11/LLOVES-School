@@ -7387,6 +7387,89 @@ def shoot_mck503(base: str, state_path: Path, out_dir: Path, path: Path) -> list
     return written
 
 
+
+
+def shoot_mck607(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
+    """MCK-607: student MC submit then chip 1/1 after one /state poll (phone)."""
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    school = _mck208_school(path)
+    class_id = shawn_class_id(path)
+    teacher = school.get_user_by_email(SHAWN_EMAIL)
+    if teacher is None:
+        raise SystemExit("Staff user missing. Run with --seed first.")
+    _mck208_end_active_live(school, class_id)
+    live = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+    session_id = int(live["id"])
+    school.set_live_session_teacher_state(
+        session_id,
+        live_module="M1",
+        live_slot="C2",
+        stage="round",
+        page_number=4,
+        page_id="round_1",
+        class_set=True,
+    )
+    maple = school.game.find_student_by_codename(class_id, "Maple")
+    if maple is None:
+        raise SystemExit("Maple student missing from demo class")
+    maple_id = int(maple["id"])
+    school.join_live_class_session(session_id, maple_id, codename="Maple")
+    placement = school.add_staff_question_to_class_playlist(
+        class_id,
+        "M1",
+        "C2",
+        question_type="mc",
+        text="MCK-607 chip",
+        page_number=3,
+        stage="round",
+        options=["A", "B", "C", "D"],
+        correct_index=0,
+    )
+    school.ensure_live_session_items(session_id)
+    item = next(
+        row
+        for row in school.list_live_session_items(session_id)
+        if str(row.get("item_id") or "") == str(placement.get("item_id") or "")
+    )
+    published = school.publish_live_session_item(
+        session_id, int(item["id"]), publish_mode="individual"
+    )
+    prompt = school._prompt_for_live_item(published)
+    if prompt is None:
+        raise SystemExit("published mc missing prompt")
+    attendees = school.list_live_session_attendees(session_id)
+    visit = str(next(row["visit_token"] for row in attendees if row.get("codename") == "Maple"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        phone = browser.new_context(viewport={"width": 390, "height": 844})
+        page = phone.new_page()
+        page.goto(f"{origin}/student/s/{visit}", wait_until="domcontentloaded")
+        _mck215_reach_live_home(page)
+        _mask_demo_identity(page)
+        before = out_dir / "mck607-mc-before-390.png"
+        page.screenshot(path=str(before), full_page=True)
+        written.append(before)
+        choice = page.locator("[data-live-choice]").first
+        choice.click()
+        page.locator('[data-live-submit="individual"]').click()
+        page.wait_for_timeout(500)
+        # One poll cycle: engagement chip should read 1/1.
+        page.wait_for_function(
+            "() => { const el = document.getElementById('me-engagement'); return el && /1\/1/.test(el.textContent || ''); }",
+            timeout=15000,
+        )
+        after = out_dir / "mck607-chip-after-poll-390.png"
+        page.screenshot(path=str(after), full_page=True)
+        written.append(after)
+        phone.close()
+        browser.close()
+    return written
+
+
 def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
     """MCK-609: student phone stack pill, closed SYW, and End celebration.
 
@@ -9214,6 +9297,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck499",
             "mck500",
             "mck503",
+            "mck607",
             "mck609",
             "mck504",
             "mck526",
@@ -9380,6 +9464,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck500(args.base, state, out, path))
         if args.scenario == "mck503":
             written.extend(shoot_mck503(args.base, state, out, path))
+        if args.scenario == "mck607":
+            written.extend(shoot_mck607(args.base, state, out, path))
         if args.scenario == "mck609":
             written.extend(shoot_mck609(args.base, state, out, path))
         if args.scenario == "mck496":

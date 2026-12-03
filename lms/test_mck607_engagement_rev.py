@@ -407,6 +407,43 @@ class Mck607VoteBonusCrossWorkerTests(VotePickerFixture):
         worker_b.close()
 
 
+class Mck607ClientNodeTests(unittest.TestCase):
+    """Node client tests for retry, timeout, and epoch guard."""
+
+    def test_student_engagement_mck607_mjs(self) -> None:
+        node = LMS_DIR / "static" / "student_engagement_mck607.test.mjs"
+        import subprocess
+
+        result = subprocess.run(
+            ["node", str(node)],
+            cwd=str(node.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("ok", result.stdout)
+
+
+class Mck607GunicornReproTests(unittest.TestCase):
+    """Three-worker gunicorn table repro."""
+
+    def test_gunicorn_chip_repro_script(self) -> None:
+        import subprocess
+
+        script = REPO / "scripts" / "mck607_gunicorn_chip_repro.py"
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("gunicorn chip repro passed", result.stdout)
+
+
 class Mck607PollStampPartitionTests(unittest.TestCase):
     """Source-level partition between stamp and live card cache."""
 

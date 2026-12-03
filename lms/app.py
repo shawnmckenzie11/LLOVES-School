@@ -1887,6 +1887,7 @@ def _register_request_hooks(app: Flask) -> None:
     app.before_request(_mark_live_state_started)
     app.after_request(_close_live_poll_connection)
     app.after_request(_flush_engagement_rev_bumps)
+    app.after_request(_lloves_worker_pid)
     app.context_processor(_help_menu_context)
 
 
@@ -1941,6 +1942,17 @@ def _flush_engagement_rev_bumps(response: Response) -> Response:
         logger.debug("engagement_rev flush failed", exc_info=True)
     return response
 
+
+
+
+def _lloves_worker_pid(response: Response) -> Response:
+    """Expose gunicorn worker pid on student ``/state`` (MCK-607 repro)."""
+    try:
+        if is_live_state_poll(request.path):
+            response.headers["X-Lloves-Worker-Pid"] = str(os.getpid())
+    except Exception:  # noqa: BLE001
+        pass
+    return response
 
 def _close_live_poll_connection(response):
     """Drop keepalive on live ``/state`` so idle tabs cannot pile up sockets.
