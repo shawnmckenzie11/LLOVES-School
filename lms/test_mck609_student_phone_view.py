@@ -87,12 +87,17 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
         self.assertNotIn("session_is_celebrating", state)
 
     def test_celebrate_fetch_send_status(self) -> None:
-        """Celebration Done is fetched client-side with inline status."""
+        """Card Send posts celebration-done and thanks live inside the card."""
         portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
-        block = portal.split('form.id !== "celebration-done"')[1].split("document.addEventListener")[0]
+        block = portal.split("async function submitCelebrationSend()")[1].split(
+            'document.addEventListener("submit"'
+        )[0]
         self.assertIn("Thanks! See you next class.", block)
-        self.assertIn("fetch(form.action", block)
-        self.assertIn("[data-celebration-status]", block)
+        self.assertIn("showCelebrationThanksInCard", block)
+        self.assertIn("fetch(doneForm.action", block)
+        html = (LMS_DIR / "templates" / "student" / "home.html").read_text(encoding="utf-8")
+        celebrate = html.split('id="celebration-done"')[1].split("</form>")[0]
+        self.assertNotIn("<button", celebrate)
 
     def test_stack_pill_metadata(self) -> None:
         """Pill uses sessionStorage, aria labels, and stack count."""
@@ -224,8 +229,8 @@ class Mck609AcceptanceTests(Base):
     def test_stack_partition_excludes_active_open(self) -> None:
         """Answered rows collapse; the lone open question stays on-screen in JS."""
         portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
-        self.assertIn("const stacked = stackSplit.onScreen", portal)
-        self.assertIn("paintAnsweredStackChrome(stackSplit.stack", portal)
+        self.assertIn("let stackForPill = stackSplit.stack", portal)
+        self.assertIn("paintAnsweredStackChrome(stackForPill", portal)
         stack_js = (LMS_DIR / "static" / "student_answered_stack.js").read_text(encoding="utf-8")
         self.assertIn("openMinimizedUnanswered", stack_js)
 

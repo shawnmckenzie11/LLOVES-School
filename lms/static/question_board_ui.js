@@ -465,7 +465,12 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     if (data.editing_locked) freezePhone(Boolean(data.read_only));
     const locked = Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";
     if (locked) {
-      lockSubmittedQuestionBoard({ board, submit, change, typed: text, tools, root });
+      const readOnly =
+        Boolean(data.read_only) || place.slot.getAttribute("data-qboard-readonly") === "1";
+      lockSubmittedQuestionBoard(
+        { board, submit, change, typed: text, tools, root },
+        { allowChange: !readOnly }
+      );
       poll.stop();
     }
     if (root._editingLocked && !root._awaitingChange) {
@@ -967,10 +972,17 @@ async function ensurePhoneBoard(slot, key, urls, options) {
 async function ensureStudentBoard(slot) {
   const promptId = String(slot.getAttribute("data-qboard-prompt") || "");
   if (!promptId) return;
+  const card = slot.closest(".student-live-card");
+  if (card instanceof HTMLElement && card.dataset.liveCardStatus === "closed") {
+    slot.setAttribute("data-qboard-readonly", "1");
+  }
   await ensurePhoneBoard(slot, `live:${promptId}`, boardUrls("live", promptId), {
     team: slot.getAttribute("data-qboard-team") === "1",
     lockOnSubmit: true,
   });
+  if (slot.getAttribute("data-qboard-readonly") === "1") {
+    lockStudentQuestionBoardClosed(promptId);
+  }
 }
 
 /**

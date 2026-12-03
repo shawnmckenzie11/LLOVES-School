@@ -7388,7 +7388,11 @@ def shoot_mck503(base: str, state_path: Path, out_dir: Path, path: Path) -> list
 
 
 def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
-    """MCK-609: student phone stack pill, closed SYW, and End celebration."""
+    """MCK-609: student phone stack pill, closed SYW, and End celebration.
+
+    Uses the same sqlite as the running dev server (``db_path()``, default
+  ``lms/data/lloves.sqlite``). Do not point ``LLOVES_DB`` at a different file.
+    """
     from playwright.sync_api import sync_playwright
 
     origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
@@ -7498,14 +7502,14 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
             }"""
         )
         end_before = out_dir / "mck609-end-celebrate-before-send-390.png"
-        page.locator("#student-celebrate").screenshot(path=str(end_before))
+        page.locator("#how-was-class").screenshot(path=str(end_before))
         written.append(end_before)
-        page.locator("#celebration-done button[type='submit']").click()
-        page.locator(".celebration-done-status", has_text="Thanks").wait_for(
+        page.locator("#exit-feedback-send").click()
+        page.locator(".celebration-thanks", has_text="Thanks").wait_for(
             state="visible", timeout=20000
         )
         end_after = out_dir / "mck609-end-celebrate-after-send-390.png"
-        page.locator("#student-celebrate").screenshot(path=str(end_after))
+        page.locator("#how-was-class").screenshot(path=str(end_after))
         written.append(end_after)
         phone.close()
 
@@ -7623,26 +7627,26 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         syw_student = phone3.new_page()
         syw_student.goto(f"{origin}/student/s/{visit3}", wait_until="domcontentloaded")
         _mck215_reach_live_home(syw_student)
-        syw_student.wait_for_function(
-            "() => document.body.innerText.includes('Closed board')",
-            timeout=30000,
-        )
+        syw_student.wait_for_selector("#live-question-stack, #answered-stack-pill", timeout=30000)
         if syw_student.locator('button:has-text("Change")').count() > 0:
             raise SystemExit("closed SYW still shows Change (MCK-609)")
         syw = out_dir / "mck609-closed-show-your-work-390.png"
-        main = syw_student.locator("#live-question-stack-body .student-live-card").first
-        if main.count() and main.is_visible():
-            main.screenshot(path=str(syw))
+        main = syw_student.locator("#live-question-stack-body .student-live-card")
+        if main.count() and main.first.is_visible():
+            main.first.screenshot(path=str(syw))
         else:
             pill = syw_student.locator("#answered-stack-pill")
             pill.wait_for(state="visible", timeout=30000)
             pill.click()
-            syw_student.locator("#answered-stack-panel .answered-stack-row-head").first.click()
+            syw_student.locator("#answered-stack-panel").wait_for(state="visible", timeout=10000)
+            row_head = syw_student.locator("#answered-stack-panel .answered-stack-row-head").first
+            row_head.click()
             card = syw_student.locator("#answered-stack-panel .student-live-card").first
-            if card.count() and card.is_visible():
+            try:
+                card.wait_for(state="visible", timeout=15000)
                 card.screenshot(path=str(syw))
-            else:
-                syw_student.locator("#answered-stack-panel").screenshot(path=str(syw))
+            except Exception:
+                row_head.screenshot(path=str(syw))
         written.append(syw)
         phone3.close()
         browser.close()

@@ -5068,7 +5068,11 @@ function ensureAnsweredStackUi() {
     if (!(toggle instanceof HTMLElement)) return;
     const id = row.getAttribute("data-answered-stack-row") || "";
     answeredStackExpandedRowId = answeredStackExpandedRowId === id ? "" : id;
-    paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
+    if (lastStudentPayload) {
+      paintLifecycleQuestionStack(lastStudentPayload);
+    } else {
+      paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
+    }
   });
   document.addEventListener("click", (event) => {
     if (!(answeredStackPill instanceof HTMLButtonElement)) return;
@@ -5147,7 +5151,7 @@ function paintAnsweredStackChrome(stackItems, openMinimizedUnanswered, payload) 
     .join("");
   if (answeredStackCardRenderer && answeredStackExpandedRowId) {
     const item = session.find(
-      (row) => String(row?.id || "") === answeredStackExpandedRowId
+      (row) => String(row?.id || "") === String(answeredStackExpandedRowId || "")
     );
     const row = answeredStackPanel.querySelector(
       `[data-answered-stack-row="${CSS.escape(answeredStackExpandedRowId)}"]`
@@ -5282,8 +5286,17 @@ function paintLifecycleQuestionStack(payload) {
     hasStoredIndividualAnswer,
     studentReopenedMinimized
   );
-  paintAnsweredStackChrome(stackSplit.stack, stackSplit.openMinimizedUnanswered, payload);
-  const stacked = stackSplit.onScreen;
+  let stackForPill = stackSplit.stack;
+  let stacked = stackSplit.onScreen;
+  if (
+    !stacked.length &&
+    stackForPill.length === 1 &&
+    String(stackForPill[0]?.status || "") === "closed"
+  ) {
+    stacked = [stackForPill[0]];
+    stackForPill = [];
+  }
+  paintAnsweredStackChrome(stackForPill, stackSplit.openMinimizedUnanswered, payload);
   const renderLiveCard = (item) => {
       const content = item.content || item.prompt?.payload || {};
       const status = String(item.status || "active");
@@ -5440,13 +5453,20 @@ function paintLifecycleQuestionStack(payload) {
   });
   // After the card HTML, so a lifted card is not replaced out from under the board.
   mountStudentQuestionBoards();
-  for (const item of all) {
-    if (String(item?.status || "") !== "closed") continue;
-    const content = item?.content || item?.prompt?.payload || {};
-    if (!questionBoardMode(content)) continue;
-    const promptId = Number(item?.prompt?.id) || 0;
-    if (promptId) lockStudentQuestionBoardClosed(promptId);
-  }
+  const lockClosedQuestionBoards = () => {
+    for (const item of all) {
+      if (String(item?.status || "") !== "closed") continue;
+      const content = item?.content || item?.prompt?.payload || {};
+      if (!questionBoardMode(content)) continue;
+      const promptId = Number(item?.prompt?.id) || 0;
+      if (promptId) lockStudentQuestionBoardClosed(promptId);
+    }
+  };
+  lockClosedQuestionBoards();
+  window.requestAnimationFrame(() => {
+    lockClosedQuestionBoards();
+    window.setTimeout(lockClosedQuestionBoards, 0);
+  });
   // MCK-533: restore place by the anchor card's screen top, not raw scrollTop.
   liveQuestionStackBody.style.paddingTop = "";
   const pinLifecycleStackAnchor = () => {
@@ -6903,16 +6923,22 @@ function ensureCelebrationVisitToken(form) {
   form.appendChild(celebrationVisitTokenInput());
 }
 
+/**
+ * Hidden POST target for celebration sign-out (no visible chrome).
+ * @param {boolean} show
+ */
 function syncCelebrationDone(show) {
   const host = document.getElementById("student-celebrate");
   if (!(host instanceof HTMLElement)) return;
   const existing = document.getElementById("celebration-done");
   if (!show) {
-    if (existing) existing.remove();
+    if (existing instanceof HTMLElement) {
+      existing.hidden = true;
+    }
     return;
   }
-  if (existing instanceof HTMLElement) {
-    existing.hidden = false;
+  if (existing instanceof HTMLFormElement) {
+    existing.hidden = true;
     ensureCelebrationVisitToken(existing);
     return;
   }
@@ -6920,19 +6946,25 @@ function syncCelebrationDone(show) {
   form.id = "celebration-done";
   form.className = "celebration-done";
   form.method = "post";
+  form.hidden = true;
   form.action = host.getAttribute("data-done-action") || "/student/celebration-done";
   form.appendChild(celebrationVisitTokenInput());
-  const status = document.createElement("p");
-  status.className = "celebration-done-status";
-  status.dataset.celebrationStatus = "1";
-  status.hidden = true;
-  status.setAttribute("role", "status");
-  form.appendChild(status);
-  const button = document.createElement("button");
-  button.type = "submit";
-  button.textContent = "Send";
-  form.appendChild(button);
   host.appendChild(form);
+}
+
+/**
+ * Replace the How-was-class card with the farewell line only.
+ * @param {string} message
+ */
+function showCelebrationThanksInCard(message) {
+  const section = document.getElementById("how-was-class");
+  if (!(section instanceof HTMLElement)) return;
+  const line = String(message || "").trim() || "Thanks! See you next class.";
+  section.hidden = false;
+  section.innerHTML = `<h2>How was class?</h2><p class="celebration-thanks" role="status">${escapeText(line)}</p>`;
+  syncCelebrationDone(false);
+  const doneForm = document.getElementById("celebration-done");
+  if (doneForm instanceof HTMLElement) doneForm.hidden = true;
 }
 
 /**
@@ -6980,10 +7012,15 @@ function paintCelebrate(payload) {
     const skipBtn = document.getElementById("exit-feedback-skip");
     const sendFeedback = document.getElementById("exit-feedback-send");
     const showFields = ended || feedbackPending;
-    if (moodRow instanceof HTMLElement) moodRow.hidden = !showFields || !feedbackPending;
-    if (comment instanceof HTMLElement) comment.hidden = !showFields || !feedbackPending;
-    if (skipBtn instanceof HTMLElement) skipBtn.hidden = !showFields || !feedbackPending;
-    if (sendFeedback instanceof HTMLElement) sendFeedback.hidden = !feedbackPending;
+    if (moodRow instanceof HTMLElement) moodRow.hidden = !showFields;
+    if (comment instanceof HTMLElement) comment.hidden = !showFields;
+    if (skipBtn instanceof HTMLElement) skipBtn.hidden = !feedbackPending || ended;
+    if (sendFeedback instanceof HTMLElement) {
+      sendFeedback.hidden = !showFields;
+      if (ended && sendFeedback instanceof HTMLButtonElement) {
+        sendFeedback.textContent = "Send";
+      }
+    }
   }
   syncCelebrationDone(ended);
   if (ended) {
@@ -7060,46 +7097,87 @@ async function submitExitFeedback(opts = {}) {
   }
 }
 
+/**
+ * Optional exit feedback, then POST celebration-done (one card Send).
+ * @returns {Promise<void>}
+ */
+async function submitCelebrationSend() {
+  const hwc = document.getElementById("how-was-class");
+  if (!(hwc instanceof HTMLElement)) return;
+  const token = String(hwc.dataset.token || "").trim();
+  if (token) {
+    const picked = hwc.querySelector('input[name="exit-mood"]:checked');
+    const comment = document.getElementById("exit-comment");
+    const body = {
+      token,
+      mood: picked && "value" in picked ? picked.value : "",
+      comment: comment && "value" in comment ? comment.value : "",
+      skip: !picked ? "1" : "",
+    };
+    try {
+      await fetch(
+        "/api/student/exit-feedback",
+        visitFetchInit({
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(body),
+        })
+      );
+    } catch (_err) {
+      /* sign-out still runs */
+    }
+  }
+  const host = document.getElementById("student-celebrate");
+  let doneForm = document.getElementById("celebration-done");
+  if (!(doneForm instanceof HTMLFormElement)) {
+    syncCelebrationDone(true);
+    doneForm = document.getElementById("celebration-done");
+  }
+  if (!(doneForm instanceof HTMLFormElement)) return;
+  clearAllDockedQuestionKeys();
+  ensureCelebrationVisitToken(doneForm);
+  const thanks = "Thanks! See you next class.";
+  try {
+    const res = await fetch(doneForm.action, {
+      method: "POST",
+      credentials: "same-origin",
+      body: new FormData(doneForm),
+      redirect: "manual",
+    });
+    if (res.status === 302 || res.type === "opaqueredirect") {
+      showCelebrationThanksInCard(thanks);
+      const target = res.headers.get("Location") || "/";
+      window.setTimeout(() => {
+        window.location.assign(target);
+      }, 450);
+      return;
+    }
+    if (res.ok) {
+      showCelebrationThanksInCard(thanks);
+      return;
+    }
+    const line = await res.text();
+    showCelebrationThanksInCard(
+      line.trim() || "Could not sign you out. Try again."
+    );
+    const thanksEl = hwc.querySelector(".celebration-thanks");
+    if (thanksEl instanceof HTMLElement) {
+      thanksEl.classList.add("is-error");
+    }
+  } catch (_err) {
+    showCelebrationThanksInCard("Could not sign you out. Try again.");
+    const thanksEl = hwc.querySelector(".celebration-thanks");
+    if (thanksEl instanceof HTMLElement) {
+      thanksEl.classList.add("is-error");
+    }
+  }
+}
+
 document.addEventListener("submit", (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement) || form.id !== "celebration-done") return;
   event.preventDefault();
-  clearAllDockedQuestionKeys();
-  const status = form.querySelector("[data-celebration-status]");
-  const showCelebrationStatus = (message, isError) => {
-    if (!(status instanceof HTMLElement)) return;
-    status.textContent = message;
-    status.hidden = false;
-    status.classList.toggle("is-error", Boolean(isError));
-  };
-  ensureCelebrationVisitToken(form);
-  const body = new FormData(form);
-  fetch(form.action, {
-    method: "POST",
-    credentials: "same-origin",
-    body,
-    redirect: "manual",
-  })
-    .then((res) => {
-      if (res.status === 302 || res.type === "opaqueredirect") {
-        showCelebrationStatus("Thanks! See you next class.", false);
-        const target = res.headers.get("Location") || "/";
-        window.setTimeout(() => {
-          window.location.assign(target);
-        }, 450);
-        return;
-      }
-      if (res.ok) {
-        showCelebrationStatus("Thanks! See you next class.", false);
-        return;
-      }
-      return res.text().then((line) => {
-        showCelebrationStatus(line.trim() || "Could not sign you out. Try again.", true);
-      });
-    })
-    .catch(() => {
-      showCelebrationStatus("Could not sign you out. Try again.", true);
-    });
 });
 document.addEventListener("click", (event) => {
   const target = event.target;
@@ -7115,6 +7193,10 @@ document.addEventListener("click", (event) => {
 });
 
 document.getElementById("exit-feedback-send")?.addEventListener("click", () => {
+  if (document.body.classList.contains("is-celebrating")) {
+    void submitCelebrationSend();
+    return;
+  }
   submitExitFeedback();
 });
 document.getElementById("exit-feedback-skip")?.addEventListener("click", () => {

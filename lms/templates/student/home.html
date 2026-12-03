@@ -177,10 +177,8 @@
       </div>
     </section>
     {% if payload.celebrate %}
-    <form id="celebration-done" class="celebration-done" method="post" action="{{ url_for('student_celebration_done') }}">
+    <form id="celebration-done" class="celebration-done" method="post" action="{{ url_for('student_celebration_done') }}" hidden>
       <input type="hidden" name="visit_token" value="{{ visit_token or '' }}">
-      <p class="celebration-done-status" data-celebration-status hidden role="status"></p>
-      <button type="submit">Send</button>
     </form>
     {% endif %}
   </div>
