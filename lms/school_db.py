@@ -2710,6 +2710,9 @@ class LovesDB:
         self._lock = threading.RLock()
         self._sweep_at: dict[int, float] = {}
         self._live_state_attendee_reuse_local = threading.local()
+        self._stamp_digest_local = threading.local()
+        self._stamp_digest_conns: list[sqlite3.Connection] = []
+        self._stamp_digest_conns_lock = threading.Lock()
         self.presence = None
         self.hot_sqlite_writes = 0
         self._live_database_url = live_database_url
@@ -2852,8 +2855,58 @@ class LovesDB:
         if presence is not None:
             presence.close()
             self.presence = None
+        with self._stamp_digest_conns_lock:
+            digest_conns = list(self._stamp_digest_conns)
+            self._stamp_digest_conns.clear()
+        for digest_conn in digest_conns:
+            try:
+                digest_conn.close()
+            except sqlite3.Error:
+                pass
         with self._lock:
             self.conn.close()
+
+    def _stamp_digest_conn(self) -> sqlite3.Connection:
+        """Return this thread's own connection for ``lloves_md5`` statements.
+
+        ``lloves_md5`` is a Python function, so SQLite calls back into
+        Python from inside ``sqlite3_step``. That callback needs the GIL
+        while the step holds the connection mutex. On the shared
+        ``self.conn`` another thread can hold the GIL and wait on that
+        same mutex (binding a parameter or reading a column), and the
+        whole worker freezes: no request, SSE seat, heartbeat or SIGTERM
+        runs again. A connection no other thread touches cannot be in
+        that wait. Reads see the last commit, like ``self.conn`` in
+        autocommit. Inside an open transaction, or on a database with no
+        file, the shared connection is used so the read sees this thread's
+        writes.
+        """
+        raw = str(self.db_path)
+        if self.conn.in_transaction or raw == ":memory:" or raw.startswith("file:"):
+            return self.conn
+        conn = getattr(self._stamp_digest_local, "conn", None)
+        if conn is not None:
+            return conn
+        try:
+            from sentry_db_trace import school_sqlite_connection_factory
+        except ImportError:
+            from lms.sentry_db_trace import school_sqlite_connection_factory
+
+        conn = sqlite3.connect(
+            raw,
+            check_same_thread=False,
+            timeout=SQLITE_BUSY_TIMEOUT_MS / 1000,
+            isolation_level=None,
+            factory=school_sqlite_connection_factory(),
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA query_only = ON")
+        _register_stamp_digest(conn)
+        self._stamp_digest_local.conn = conn
+        with self._stamp_digest_conns_lock:
+            self._stamp_digest_conns.append(conn)
+        return conn
 
     def _attach_live_presence(self) -> None:
         """Attach Postgres when a live-presence URL is configured.
@@ -57175,7 +57228,7 @@ class SchoolDB(LovesDB):
                 (sid, student),
             ).fetchone()
             if member is not None:
-                row = self.conn.execute(
+                row = self._stamp_digest_conn().execute(
                     """
                     SELECT COALESCE((
                         SELECT GROUP_CONCAT(
@@ -57338,9 +57391,9 @@ class SchoolDB(LovesDB):
             if student_id not in (None, ""):
                 response_sql += " AND r.student_id = ?"
                 params = (sid, int(student_id))
-            responses = self.conn.execute(response_sql, params).fetchone()
+            responses = self._stamp_digest_conn().execute(response_sql, params).fetchone()
             feedback = self._stamp_feedback_digests(sid, student_id)
-            prompt_row = self.conn.execute(
+            prompt_row = self._stamp_digest_conn().execute(
                 """
                 SELECT COALESCE(GROUP_CONCAT(
                     id || ':' ||
@@ -57424,7 +57477,7 @@ class SchoolDB(LovesDB):
             """
             params.extend((int(student_id), int(session_id), int(student_id)))
         sql += " ORDER BY c.run_key, c.board_key"
-        return list(self.conn.execute(sql, params))
+        return list(self._stamp_digest_conn().execute(sql, params))
 
     def _live_tally_poll_stamp(
         self, session_id: int, student_id: int | None
@@ -57583,7 +57636,7 @@ class SchoolDB(LovesDB):
                 "SELECT status FROM live_class_sessions WHERE id = ?",
                 (int(session_id),),
             ).fetchone()
-            row = self.conn.execute(
+            row = self._stamp_digest_conn().execute(
                 """
                 SELECT
                   COALESCE((
