@@ -260,7 +260,8 @@ class LiveTimingServerTests(unittest.TestCase):
             "live.state.build.base",
             "live.state.build.card",
             "live.state.build.media_teacher",
-            "live.state.build.groups_meta",
+            "live.state.build.shared",
+            "live.state.build.shared_merge",
             "live.state.build.engagement",
             "live.state.serialize",
         ):

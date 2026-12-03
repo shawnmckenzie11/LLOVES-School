@@ -6513,10 +6513,17 @@ class GameShowDB:
     ) -> None:
         """Drop in-flight student ``game_state`` memo entries after a write."""
         try:
-            from student_live_build_cache import invalidate_game_state
+            from student_live_build_cache import (
+                invalidate_game_state,
+                note_student_shared_cache_write,
+            )
         except ImportError:
-            from lms.student_live_build_cache import invalidate_game_state
+            from lms.student_live_build_cache import (
+                invalidate_game_state,
+                note_student_shared_cache_write,
+            )
         invalidate_game_state(int(class_id), game_id)
+        note_student_shared_cache_write(class_id=int(class_id))
 
     def _return_game_state(
         self, class_id: int, game_id: int | None = None

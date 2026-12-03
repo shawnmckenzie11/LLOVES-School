@@ -304,7 +304,7 @@ Server spans (project `lloves-lms`, transactions below, spans named `live.*`):
 
 | Transaction | Spans | Attributes on the transaction |
 |-------------|-------|-------------------------------|
-| `student_state` | `live.state.auth`, `live.state.unchanged_check`, `live.state.tally_stamp`, `live.state.tally_patch`, `live.state.stamp`, `live.state.build` (with `.base`, `.card`, `.media_teacher`, `.groups_meta`, `.engagement`), `live.state.serialize` | `state.kind` (`full`, `unchanged`, `patch`), `state.bytes`, `state.active_items` |
+| `student_state` | `live.state.auth`, `live.state.unchanged_check`, `live.state.tally_stamp`, `live.state.tally_patch`, `live.state.stamp`, `live.state.build` (with `.base`, `.card`, `.media_teacher`, `.shared`, `.shared_merge`, `.boards`, `.engagement`), `live.state.serialize` | `state.kind` (`full`, `unchanged`, `patch`), `state.bytes`, `state.active_items` |
 | `api_publish_live_item` | `live.publish.write`, `live.publish.card`, `live.publish.emit`, `live.publish.respond` | `publish.write_ms`, `publish.card_ms`, `publish.has_card` |
 | `api_student_live_prompt_response` | `live.submit.facing`, `live.submit.write`, `live.submit.tally`, `live.submit.emit` | `submit.path`, `submit.replay` |
 | `serve_live_question_image` | `live.image.access`, `live.image.send` | `image.status`, `image.bytes`, `image.slide_page` |

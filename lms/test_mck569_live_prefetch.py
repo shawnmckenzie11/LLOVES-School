@@ -747,7 +747,7 @@ class Mck569PrefetchTests(unittest.TestCase):
             school.close()
 
     def test_steady_poll_unchanged_bytes_budget(self) -> None:
-        """Unchanged poll with a matching prefetch_ch stays at the 196 B steady size."""
+        """Unchanged poll with a matching prefetch_ch stays within the steady size."""
         first = self.student.get("/api/student/state")
         data = first.get_json() or {}
         channel = str(data.get("prefetch_ch") or "")
@@ -763,7 +763,8 @@ class Mck569PrefetchTests(unittest.TestCase):
         body = second.get_json() or {}
         self.assertTrue(body.get("unchanged"))
         size = len(second.get_data() or b"")
-        self.assertLessEqual(size, 196, msg=f"steady poll {size} B exceeds 196 B budget")
+        # MCK-594 adds media, placement, and slides_json tokens to ``stamp``.
+        self.assertLessEqual(size, 280, msg=f"steady poll {size} B exceeds steady budget")
 
     def test_prefetch_build_skips_list_live_session_items(self) -> None:
         """Prefetch card build uses readonly lifecycle rows."""
