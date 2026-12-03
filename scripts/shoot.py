@@ -5910,7 +5910,7 @@ def shoot_mck495(base: str, out_dir: Path, path: Path) -> list[Path]:
     if teacher is None:
         raise SystemExit("Staff user missing. Run with --seed first.")
     _mck208_end_active_live(school, class_id)
-    live = school.start_live_class_session(class_id, int(teacher["id"]))
+    live = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
     session_id = int(live["id"])
     school.set_live_session_teacher_state(
         session_id,
@@ -7266,7 +7266,7 @@ def shoot_mck503(base: str, state_path: Path, out_dir: Path, path: Path) -> list
     if teacher is None:
         raise SystemExit("Staff user missing. Run with --seed first.")
     _mck208_end_active_live(school, class_id)
-    live = school.start_live_class_session(class_id, int(teacher["id"]))
+    live = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
     session_id = int(live["id"])
     school.set_live_session_teacher_state(
         session_id,
@@ -7385,6 +7385,330 @@ def shoot_mck503(base: str, state_path: Path, out_dir: Path, path: Path) -> list
                 message = message.replace(token, "[redacted]")
         raise SystemExit(message) from None
     return written
+
+
+def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
+    """MCK-609: student phone stack pill, closed SYW, and End celebration.
+
+    Uses the same sqlite as the running dev server (``db_path()``, default
+  ``lms/data/lloves.sqlite``). Do not point ``LLOVES_DB`` at a different file.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    school = _mck208_school(path)
+    class_id = shawn_class_id(path)
+    teacher = school.get_user_by_email(SHAWN_EMAIL)
+    if teacher is None:
+        raise SystemExit("Staff user missing. Run with --seed first.")
+    _mck208_end_active_live(school, class_id)
+    live = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+    session_id = int(live["id"])
+    school.set_live_session_teacher_state(
+        session_id,
+        live_module="M1",
+        live_slot="C2",
+        stage="round",
+        page_number=4,
+        page_id="round_1",
+        class_set=True,
+    )
+    maple = school.game.find_student_by_codename(class_id, "Maple")
+    if maple is None:
+        raise SystemExit("Maple student missing from demo class")
+    maple_id = int(maple["id"])
+    school.join_live_class_session(session_id, maple_id, codename="Maple")
+    for idx, stem in enumerate(("Stack A", "Stack B")):
+        placement = school.add_staff_question_to_class_playlist(
+            class_id,
+            "M1",
+            "C2",
+            question_type="mc",
+            text=stem,
+            page_number=3 + idx,
+            stage="round",
+            options=["1", "2", "3", "4"],
+            correct_index=0,
+        )
+        school.ensure_live_session_items(session_id)
+        item = next(
+            row
+            for row in school.list_live_session_items(session_id)
+            if str(row.get("item_id") or "") == str(placement.get("item_id") or "")
+        )
+        published = school.publish_live_session_item(
+            session_id, int(item["id"]), publish_mode="individual"
+        )
+        if idx == 0:
+            prompt = school._prompt_for_live_item(published)
+            if prompt is None:
+                raise SystemExit("published mc missing prompt")
+            school.submit_live_prompt_response(int(prompt["id"]), maple_id, {"choice": "1"})
+            school.close_live_session_item(session_id, int(item["id"]))
+    board_placement = school.add_staff_question_to_class_playlist(
+        class_id,
+        "M1",
+        "C2",
+        question_type="poll",
+        text="Board close",
+        page_number=8,
+        stage="round",
+        extra_item={"answer_with": "board"},
+    )
+    school.ensure_live_session_items(session_id)
+    board_item = next(
+        row
+        for row in school.list_live_session_items(session_id)
+        if str(row.get("item_id") or "") == str(board_placement.get("item_id") or "")
+    )
+    board_live_id = int(board_item["id"])
+    published_board = school.publish_live_session_item(
+        session_id, board_live_id, publish_mode="individual"
+    )
+    prompt_id = int(published_board["prompt_id"])
+    school.append_question_board_ops(
+        session_id,
+        prompt_id,
+        maple_id,
+        [
+            {
+                "type": "stroke_add",
+                "id": "mck609-board",
+                "points": [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
+            },
+            {"type": "stroke_end", "id": "mck609-board"},
+        ],
+    )
+    school.submit_question_board(session_id, prompt_id, maple_id, "")
+    school.close_live_session_item(session_id, board_live_id)
+    attendees = school.list_live_session_attendees(session_id)
+    visit = str(next(row["visit_token"] for row in attendees if row.get("codename") == "Maple"))
+    school.close_live_class_for_celebration(class_id)
+    celebrate_visit = visit
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    secrets = [str(live.get("session_code") or ""), visit]
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        phone = browser.new_context(viewport={"width": 390, "height": 844})
+        page = phone.new_page()
+        page.goto(f"{origin}/student/s/{celebrate_visit}", wait_until="domcontentloaded")
+        _mck215_reach_live_home(page)
+        _mask_demo_identity(page)
+        page.evaluate(
+            """() => {
+              const name = document.getElementById("me-name");
+              if (name) name.textContent = "Ava";
+            }"""
+        )
+        end_before = out_dir / "mck609-end-celebrate-before-send-390.png"
+        page.screenshot(path=str(end_before))
+        written.append(end_before)
+        page.locator("#exit-feedback-send").click()
+        page.locator(".celebration-thanks", has_text="Thanks").wait_for(
+            state="visible", timeout=20000
+        )
+        end_after = out_dir / "mck609-end-celebrate-after-send-390.png"
+        page.screenshot(path=str(end_after))
+        written.append(end_after)
+        phone.close()
+
+        live2 = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+        sid2 = int(live2["id"])
+        school.set_live_session_teacher_state(
+            sid2,
+            live_module="M1",
+            live_slot="C2",
+            stage="round",
+            page_number=4,
+            page_id="round_1",
+            class_set=True,
+        )
+        school.join_live_class_session(sid2, maple_id, codename="Maple")
+        for idx, stem in enumerate(("Stack A", "Stack B")):
+            placement = school.add_staff_question_to_class_playlist(
+                class_id,
+                "M1",
+                "C2",
+                question_type="mc",
+                text=f"{stem} b",
+                page_number=12 + idx,
+                stage="round",
+                options=["1", "2", "3", "4"],
+                correct_index=0,
+            )
+            school.ensure_live_session_items(sid2)
+            item = next(
+                row
+                for row in school.list_live_session_items(sid2)
+                if str(row.get("item_id") or "") == str(placement.get("item_id") or "")
+            )
+            published2 = school.publish_live_session_item(
+                sid2, int(item["id"]), publish_mode="individual"
+            )
+            if idx == 0:
+                prompt2 = school._prompt_for_live_item(published2)
+                if prompt2 is None:
+                    raise SystemExit("published mc missing prompt")
+                school.submit_live_prompt_response(int(prompt2["id"]), maple_id, {"choice": "1"})
+        att2 = school.list_live_session_attendees(sid2)
+        visit2 = str(next(row["visit_token"] for row in att2 if row.get("codename") == "Maple"))
+        phone2 = browser.new_context(viewport={"width": 390, "height": 844})
+        student = phone2.new_page()
+        student.goto(f"{origin}/student/s/{visit2}", wait_until="domcontentloaded")
+        _mck215_reach_live_home(student)
+        student.locator("#answered-stack-pill").wait_for(state="visible", timeout=20000)
+        _mask_demo_identity(student)
+        student.evaluate("""() => {
+          const name = document.getElementById("me-name");
+          if (name) name.textContent = "Ava";
+        }""")
+        pill = out_dir / "mck609-answered-stack-pill-390.png"
+        student.locator(".student-chrome-top").screenshot(path=str(pill))
+        written.append(pill)
+        student.locator("#answered-stack-pill").click()
+        panel = out_dir / "mck609-answered-stack-panel-390.png"
+        student.locator(".student-chrome-top").screenshot(path=str(panel))
+        written.append(panel)
+        phone2.close()
+        school.end_live_class_session(sid2, record_participation=False)
+        _mck208_end_active_live(school, class_id)
+
+        live_wait = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+        sid_wait = int(live_wait["id"])
+        school.set_live_session_teacher_state(
+            sid_wait,
+            live_module="M1",
+            live_slot="C2",
+            stage="round",
+            page_number=3,
+            page_id="round_1",
+            class_set=True,
+        )
+        school.join_live_class_session(sid_wait, maple_id, codename="Maple")
+        wait_placement = school.add_staff_question_to_class_playlist(
+            class_id,
+            "M1",
+            "C2",
+            question_type="mc",
+            text="Waiting only",
+            page_number=22,
+            stage="round",
+            options=["1", "2", "3", "4"],
+            correct_index=0,
+        )
+        school.ensure_live_session_items(sid_wait)
+        wait_item = next(
+            row
+            for row in school.list_live_session_items(sid_wait)
+            if str(row.get("item_id") or "") == str(wait_placement.get("item_id") or "")
+        )
+        school.publish_live_session_item(sid_wait, int(wait_item["id"]), publish_mode="individual")
+        att_wait = school.list_live_session_attendees(sid_wait)
+        visit_wait = str(next(row["visit_token"] for row in att_wait if row.get("codename") == "Maple"))
+        phone_wait = browser.new_context(viewport={"width": 390, "height": 844})
+        wait_page = phone_wait.new_page()
+        wait_page.goto(f"{origin}/student/s/{visit_wait}", wait_until="domcontentloaded")
+        _mck215_reach_live_home(wait_page)
+        wait_page.wait_for_selector("#live-question-stack .student-live-card", timeout=30000)
+        pill_hidden = wait_page.evaluate(
+            """() => {
+              const pill = document.getElementById("answered-stack-pill");
+              if (!pill) return true;
+              if (pill.hidden) return true;
+              return getComputedStyle(pill).display === "none";
+            }"""
+        )
+        if not pill_hidden:
+            raise SystemExit("answered-stack pill visible with zero stack count (MCK-609)")
+        _mask_demo_identity(wait_page)
+        waiting_shot = out_dir / "mck609-waiting-no-stack-pill-390.png"
+        wait_page.screenshot(path=str(waiting_shot))
+        written.append(waiting_shot)
+        phone_wait.close()
+        school.end_live_class_session(sid_wait, record_participation=False)
+        _mck208_end_active_live(school, class_id)
+
+        live3 = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+        sid3 = int(live3["id"])
+        school.set_live_session_teacher_state(
+            sid3,
+            live_module="M1",
+            live_slot="C2",
+            stage="round",
+            page_number=4,
+            page_id="round_1",
+            class_set=True,
+        )
+        school.join_live_class_session(sid3, maple_id, codename="Maple")
+        board3 = school.add_staff_question_to_class_playlist(
+            class_id,
+            "M1",
+            "C2",
+            question_type="poll",
+            text="Closed board",
+            page_number=20,
+            stage="round",
+            extra_item={"answer_with": "board"},
+        )
+        school.ensure_live_session_items(sid3)
+        row3 = next(
+            r
+            for r in school.list_live_session_items(sid3)
+            if str(r.get("item_id") or "") == str(board3.get("item_id") or "")
+        )
+        pub_board = school.publish_live_session_item(
+            sid3, int(row3["id"]), publish_mode="individual"
+        )
+        pid3 = int(pub_board["prompt_id"])
+        school.append_question_board_ops(
+            sid3,
+            pid3,
+            maple_id,
+            [
+                {
+                    "type": "stroke_add",
+                    "id": "mck609-closed",
+                    "points": [[0.2, 0.2], [0.5, 0.5], [0.6, 0.7]],
+                },
+                {"type": "stroke_end", "id": "mck609-closed"},
+            ],
+        )
+        school.submit_question_board(sid3, pid3, maple_id, "")
+        school.close_live_session_item(sid3, int(row3["id"]))
+        att3 = school.list_live_session_attendees(sid3)
+        visit3 = str(next(row["visit_token"] for row in att3 if row.get("codename") == "Maple"))
+        phone3 = browser.new_context(viewport={"width": 390, "height": 844})
+        syw_student = phone3.new_page()
+        syw_student.goto(f"{origin}/student/s/{visit3}", wait_until="domcontentloaded")
+        _mck215_reach_live_home(syw_student)
+        syw_student.wait_for_selector("#live-question-stack", timeout=30000)
+        syw_student.locator(".student-live-card").first.wait_for(state="visible", timeout=30000)
+        if syw_student.locator(".qboard-change:visible").count() > 0:
+            raise SystemExit("closed SYW still shows Change answer (MCK-609)")
+        syw = out_dir / "mck609-closed-show-your-work-390.png"
+        syw_student.screenshot(path=str(syw))
+        written.append(syw)
+        syw_student.reload(wait_until="networkidle")
+        _mck215_reach_live_home(syw_student)
+        syw_student.locator(".student-live-card").first.wait_for(state="visible", timeout=30000)
+        syw_student.wait_for_function(
+            """() => {
+              const root = document.querySelector(".qboard-phone");
+              const strokes = root?._boardApi?.getInk?.().strokes;
+              return Array.isArray(strokes) && strokes.length > 0;
+            }""",
+            timeout=30000,
+        )
+        syw_reload = out_dir / "mck609-closed-show-your-work-after-reload-390.png"
+        syw_student.screenshot(path=str(syw_reload))
+        written.append(syw_reload)
+        phone3.close()
+        browser.close()
+    for secret in secrets:
+        _ = secret
+    return written
+
 
 def _mck526_stamp_image_mc(school, session_id: int, item_id: int, urls: dict[str, str]) -> None:
     """Put stem and image-only options on one unpublished live item.
@@ -8890,6 +9214,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck499",
             "mck500",
             "mck503",
+            "mck609",
             "mck504",
             "mck526",
             "mck529",
@@ -9055,6 +9380,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck500(args.base, state, out, path))
         if args.scenario == "mck503":
             written.extend(shoot_mck503(args.base, state, out, path))
+        if args.scenario == "mck609":
+            written.extend(shoot_mck609(args.base, state, out, path))
         if args.scenario == "mck496":
             written.extend(shoot_mck496(args.base, state, out, path))
         if args.url:
