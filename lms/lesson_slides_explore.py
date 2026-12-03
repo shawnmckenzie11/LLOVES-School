@@ -782,8 +782,20 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
             )
         if student_changed:
             report = run_report_participation_totals(school, class_id, run_key, sid)
-            part_n = float((report[0] if report else 0) or 0) + cell_delta
-            part_of = int((report[1] if report else (chip[1] if chip else 0)) or 0)
+            if report is not None:
+                part_n = float(report[0]) + cell_delta
+                part_of = int(report[1])
+            elif chip is not None:
+                earned, offered = chip
+                part_n = earned + cell_delta
+                part_of = offered
+            else:
+                part_n = part_of = 0.0
+                for q in qs:
+                    cell = cells[(sid, q["question_key"])]
+                    if q["weight"] > 0:
+                        part_of += q["weight"]
+                        part_n += q["weight"] * int(cell["adjusted"]["participated"])
         elif chip is not None:
             earned, offered = chip
             if run_credit:
