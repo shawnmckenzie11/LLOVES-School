@@ -1009,7 +1009,7 @@ function bindEditor() {
     if (!(field instanceof HTMLInputElement)) return;
     let value = Number(field.value);
     if (!Number.isFinite(value)) value = 0.25;
-    value = Math.min(1, Math.max(0, Math.round(value / 0.05) * 0.05));
+    value = Math.min(3, Math.max(0, Math.round(value / 0.05) * 0.05));
     value = Number(value.toFixed(2));
     field.value = String(value);
     if (field.id === "live-add-q-vote-bonus-win") winBonus = value;

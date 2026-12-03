@@ -1257,7 +1257,7 @@ class EndAlwaysSavesTests(Base):
         """
         home = client.get("/student/home")
         html = home.get_data(as_text=True)
-        self.assertIn(">Done<", html)
+        self.assertIn(">Send<", html)
         self.assertIn('id="celebration-done"', html)
         self.assertIn('name="visit_token"', html)
         self.assertIn("no-store", home.headers.get("Cache-Control") or "")
@@ -1268,7 +1268,7 @@ class EndAlwaysSavesTests(Base):
             )
             self.assertEqual(skipped.status_code, 200)
             still = client.get("/student/home").get_data(as_text=True)
-            self.assertIn(">Done<", still)
+            self.assertIn(">Send<", still)
         before = self._saved_rows(session_id)
         blocked = client.post(
             "/student/celebration-done",
@@ -1276,7 +1276,7 @@ class EndAlwaysSavesTests(Base):
             follow_redirects=False,
         )
         self.assertEqual(blocked.status_code, 403)
-        self.assertIn(">Done<", client.get("/student/home").get_data(as_text=True))
+        self.assertIn(">Send<", client.get("/student/home").get_data(as_text=True))
         done = client.post("/student/celebration-done", follow_redirects=False)
         self.assertEqual(done.status_code, 302)
         self.assertEqual(done.headers.get("Location"), "/")
@@ -1292,7 +1292,7 @@ class EndAlwaysSavesTests(Base):
         student = self._open_signed_in(sid, int(self.students[0]))
         html = student.get("/student/home").get_data(as_text=True)
         self.assertNotIn('id="celebration-done"', html)
-        self.assertNotIn(">Done<", html)
+        self.assertNotIn('class="celebration-done"', html)
         token = self._visit_token(sid, int(self.students[0]))
         refused = student.post(
             "/student/celebration-done", follow_redirects=False
@@ -1456,7 +1456,7 @@ class EndAlwaysSavesTests(Base):
         viewer = self.app.test_client()
         page = viewer.get("/student/home", query_string={"v": token})
         self.assertEqual(page.status_code, 200)
-        self.assertIn(">Done<", page.get_data(as_text=True))
+        self.assertIn(">Send<", page.get_data(as_text=True))
         self.assertIn("no-store", page.headers.get("Cache-Control") or "")
         client = self.app.test_client()
         before = self._saved_rows(sid)
