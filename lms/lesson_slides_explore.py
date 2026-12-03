@@ -422,6 +422,92 @@ def _run_open_for_changes(school: Any, class_id: int, run_key: str) -> None:
         raise ExploreError("This class was discarded.", 409)
 
 
+def _parse_tier1_parts(text: str) -> tuple[float, int]:
+    """Split an ``earned/offered`` chip label into numeric parts.
+
+    Args:
+        text: Tier-1 fraction, such as ``1.25/7``.
+
+    Returns:
+        Earned points (float) and offered denominator (int).
+    """
+    raw = str(text or "0/0")
+    if "/" not in raw:
+        return 0.0, 0
+    left, right = raw.split("/", 1)
+    try:
+        earned = float(left)
+        offered = int(float(right))
+    except ValueError:
+        return 0.0, 0
+    return earned, offered
+
+
+def run_chip_participation_totals(
+    school: Any, class_id: int, run_key: str, student_id: int
+) -> tuple[float, int] | None:
+    """Match the in-class tier-1 chip for one ended run, when a session exists.
+
+    Uses the same ``_live_student_card`` path as the student phone, including
+    vote bonuses and board credit steps. Returns ``None`` when this run was
+    seeded without a live session row (Explore fixtures keep the weighted grid).
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        run_key: Participation run key.
+        student_id: Roster id.
+
+    Returns:
+        ``(earned, offered)`` or ``None``.
+    """
+    with school._lock:
+        row = school.conn.execute(
+            """
+            SELECT id FROM live_class_sessions
+            WHERE class_id = ? AND run_key = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (int(class_id), str(run_key)),
+        ).fetchone()
+    if row is None:
+        return None
+    card = school._live_student_card(int(class_id), int(row["id"]), int(student_id))
+    return _parse_tier1_parts(str(card.get("tier1") or "0/0"))
+
+
+def run_graded_cell_participation_delta(
+    cells: dict[tuple[int, str], dict[str, Any]],
+    questions: list[dict[str, Any]],
+    student_id: int,
+) -> float:
+    """Weighted delta from teacher Explore edits on graded question cells.
+
+    Cell edits apply on top of the chip base without rewriting stored answers.
+
+    Args:
+        cells: ``read_run_cells`` output for the run.
+        questions: ``run_questions`` list for the graded grid.
+        student_id: Roster id.
+
+    Returns:
+        Points added or removed versus the automatic participated score.
+    """
+    sid = int(student_id)
+    delta = 0.0
+    for question in questions:
+        weight = int(question.get("weight") or 0)
+        if weight <= 0:
+            continue
+        cell = cells.get((sid, str(question.get("question_key") or "")))
+        if cell is None:
+            continue
+        raw_part = 1 if cell["raw"]["participated"] else 0
+        adj_part = 1 if cell["adjusted"]["participated"] else 0
+        delta += weight * (adj_part - raw_part)
+    return delta
+
+
 def run_students(school: Any, class_id: int, run_key: str) -> list[dict[str, Any]]:
     """Students in the grid: present or answered, minus test students, sorted by name."""
     from participation_real_students import exclude_participation_answer_student_ids
@@ -463,13 +549,11 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
     for student in students:
         sid = student["student_id"]
         out_cells: list[dict[str, Any]] = []
-        part_n = part_of = score_n = score_of = 0
+        score_n = score_of = 0
+        chip = run_chip_participation_totals(school, class_id, run_key, sid)
         for q in qs:
             cell = cells[(sid, q["question_key"])]
             adj = cell["adjusted"]
-            if q["weight"] > 0:
-                part_of += q["weight"]
-                part_n += q["weight"] * int(adj["participated"])
             if adj["correct"] is not None:
                 score_of += 1
                 score_n += int(bool(adj["correct"]))
@@ -490,6 +574,18 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                     "board_key": board,
                 }
             )
+        if chip is not None:
+            earned, offered = chip
+            cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
+            part_n = earned + cell_delta
+            part_of = offered
+        else:
+            part_n = part_of = 0.0
+            for q in qs:
+                cell = cells[(sid, q["question_key"])]
+                if q["weight"] > 0:
+                    part_of += q["weight"]
+                    part_n += q["weight"] * int(cell["adjusted"]["participated"])
         rows.append(
             {
                 **student,
