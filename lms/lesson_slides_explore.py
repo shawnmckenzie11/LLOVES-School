@@ -628,7 +628,7 @@ def run_chip_participation_totals(
     """Match the in-class tier-1 chip for one ended run, when a session exists.
 
     Uses the same ``_live_student_card`` path as the student phone, including
-    vote bonuses and board credit steps. When more than one session row shares
+    vote bonuses (not module board-poll credit). When more than one session row shares
     the run key, keeps the tier-1 row with the highest offered count, then the
     highest earned count. Returns ``None`` when this run was seeded without a
     live session row (Explore fixtures keep the weighted grid).
@@ -736,9 +736,6 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
         sid = student["student_id"]
         out_cells: list[dict[str, Any]] = []
         score_n = score_of = 0
-        chip = run_chip_participation_totals(school, class_id, run_key, sid)
-        if chip is None:
-            chip = run_report_participation_totals(school, class_id, run_key, sid)
         for q in qs:
             cell = cells[(sid, q["question_key"])]
             adj = cell["adjusted"]
@@ -763,11 +760,6 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                 }
             )
         cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
-        student_changed = any(
-            cells.get((sid, q["question_key"]), {}).get("changed")
-            for q in qs
-            if not q.get("record_only")
-        )
         mod, slot = _run_module_slot(school, int(class_id), str(run_key))
         try:
             from board_poll_score import module_adjustment
@@ -780,15 +772,18 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                     school, int(class_id), mod, sid, slot_runs={slot: str(run_key)}
                 )
             )
-        if student_changed:
+        chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
+        if chip_totals is not None:
+            earned, offered = chip_totals
+            # Chip tier-1 already includes vote bonuses; board poll credit stays
+            # course-column only and is added per run via ``run_credit``.
+            part_n = float(earned) + cell_delta + float(run_credit)
+            part_of = int(offered)
+        else:
             report = run_report_participation_totals(school, class_id, run_key, sid)
             if report is not None:
                 part_n = float(report[0]) + cell_delta
                 part_of = int(report[1])
-            elif chip is not None:
-                earned, offered = chip
-                part_n = earned + cell_delta
-                part_of = offered
             else:
                 part_n = part_of = 0.0
                 for q in qs:
@@ -796,21 +791,7 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                     if q["weight"] > 0:
                         part_of += q["weight"]
                         part_n += q["weight"] * int(cell["adjusted"]["participated"])
-        elif chip is not None:
-            earned, offered = chip
-            if run_credit:
-                report = run_report_participation_totals(school, class_id, run_key, sid)
-                part_n = float((report[0] if report else earned) or 0) + cell_delta
-            else:
-                part_n = earned + cell_delta
-            part_of = offered
-        else:
-            part_n = part_of = 0.0
-            for q in qs:
-                cell = cells[(sid, q["question_key"])]
-                if q["weight"] > 0:
-                    part_of += q["weight"]
-                    part_n += q["weight"] * int(cell["adjusted"]["participated"])
+        part_n = max(0.0, float(part_n))
         rows.append(
             {
                 **student,

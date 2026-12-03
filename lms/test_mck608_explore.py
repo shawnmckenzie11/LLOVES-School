@@ -110,20 +110,84 @@ class Mck608ExploreTests(VotePickerFixture):
         self.assertEqual(int(row["participation"]["of"]), chip_of)
 
     def test_teacher_cell_edit_adjusts_chip_based_total(self) -> None:
-        """Graded Explore edits add weighted delta on top of the chip numerator."""
-        cells = {
-            (1, "item:a"): {
-                "raw": {"participated": True, "correct": True},
-                "adjusted": {"participated": False, "correct": False},
-            }
-        }
-        questions = [{"question_key": "item:a", "weight": 2}]
-        delta = explore.run_graded_cell_participation_delta(cells, questions, 1)
-        self.assertEqual(delta, -2.0)
-        chip_earned, chip_offered = 1.25, 1
-        total_n = chip_earned + delta
-        self.assertAlmostEqual(total_n, -0.75)
+        """One Explore edit moves n by the weighted delta on chip; weekly matches."""
+        from board_poll_score import wipe_removed_question
 
+        self._use_real_session()
+        teacher = self.school.get_user_by_email("fixture-staff@example.com")
+        teacher_id = int(teacher["id"])
+        self._add(
+            {
+                "type": "mc",
+                "text": "2+2",
+                "options": ["1", "2", "3", "4"],
+                "correct_index": 3,
+            }
+        )
+        mc_prompt, mc_live = self._publish("2+2")
+        self.school.submit_live_prompt_response(mc_prompt, self.ids[0], {"choice": "D"})
+        self.school.close_live_session_item(self.session_id, mc_live)
+        self._add(
+            {
+                "type": "mc",
+                "text": "3+3 skip",
+                "options": ["5", "6", "7", "8"],
+                "correct_index": 1,
+            }
+        )
+        self._publish("3+3 skip")
+        built = self._build_colour_vote(texts=["blue", "red"], keep=["blue", "red"])
+        letters = {
+            row["text"].casefold(): "AB"[i] for i, row in enumerate(built["options"])
+        }
+        self.school.submit_live_prompt_response(
+            built["vote_prompt"], self.ids[0], {"choice": letters["blue"]}
+        )
+        self.school.close_live_session_item(self.session_id, built["vote_live_id"])
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        key = self._run_key()
+        sid = self.ids[0]
+        mod = "M1"
+        payload = explore.explore_payload(self.school, self.class_id, key)
+        row = next(s for s in payload["students"] if s["student_id"] == sid)
+        card = self.school._live_student_card(self.class_id, self.session_id, sid)
+        chip_n, chip_of = explore._parse_tier1_parts(str(card.get("tier1") or "0/0"))
+        weekly_before = float(
+            self.school.participation_student_module_answered(self.class_id, mod, sid)
+        )
+        self.assertAlmostEqual(float(row["participation"]["n"]), chip_n, places=2)
+        self.assertEqual(int(row["participation"]["of"]), chip_of)
+        mc_key = next(
+            q["question_key"]
+            for q in payload["questions"]
+            if q.get("editable") and q.get("has_correct") and q["stem"].startswith("2+2")
+        )
+        explore.set_cell_change(
+            self.school,
+            self.class_id,
+            key,
+            mc_key,
+            sid,
+            participated=False,
+            correct=False,
+            changed_by=teacher_id,
+        )
+        payload2 = explore.explore_payload(self.school, self.class_id, key)
+        row2 = next(s for s in payload2["students"] if s["student_id"] == sid)
+        qs = explore.run_questions(self.school, self.class_id, key)
+        cells = explore.read_run_cells(
+            self.school, self.class_id, key, student_ids=[sid], questions=qs
+        )
+        delta = explore.run_graded_cell_participation_delta(cells, qs, sid)
+        self.assertLess(delta, 0.0)
+        expected_n = max(0.0, chip_n + delta)
+        weekly_after = float(
+            self.school.participation_student_module_answered(self.class_id, mod, sid)
+        )
+        self.assertAlmostEqual(float(row2["participation"]["n"]), expected_n, places=2)
+        self.assertEqual(int(row2["participation"]["of"]), chip_of)
+        self.assertAlmostEqual(weekly_after - weekly_before, delta, places=2)
+        
 
 
     def test_explore_parity_weekly_report_and_module_card(self) -> None:
@@ -188,6 +252,9 @@ class Mck608ExploreTests(VotePickerFixture):
         skip_key = next(q["question_key"] for q in payload["questions"] if q["stem"].startswith("3+3"))
         skip_cell = next(c for c in row["cells"] if c["question_key"] == skip_key)
         self.assertFalse(skip_cell["participated"])
+        weekly_before = float(
+            self.school.participation_student_module_answered(self.class_id, mod, sid)
+        )
         mc_key = next(
             q["question_key"]
             for q in payload["questions"]
@@ -211,24 +278,15 @@ class Mck608ExploreTests(VotePickerFixture):
             self.school, self.class_id, key, student_ids=[sid], questions=qs
         )
         delta = explore.run_graded_cell_participation_delta(cells, qs, sid)
-        self.assertAlmostEqual(float(row2["participation"]["n"]), weekly_n2, places=2)
-        report = explore.run_report_participation_totals(self.school, self.class_id, key, sid)
-        report_n = float((report[0] if report else 0) or 0)
-        self.assertAlmostEqual(float(row2["participation"]["n"]), report_n + delta, places=2)
-        weekly_o = int(
-            self.school.participation_module_offered(
-                self.class_id, mod, include_individual=True, include_group=False
-            )
-        )
-        self.assertEqual(int(row2["participation"]["of"]), weekly_o)
+        self.assertAlmostEqual(float(row2["participation"]["n"]), max(0.0, chip_n + delta), places=2)
+        self.assertAlmostEqual(weekly_n2 - weekly_before, delta, places=2)
+        self.assertEqual(int(row2["participation"]["of"]), chip_of)
         report = self.school.class_participation(self.class_id)
         rep_row = next(s for s in report["students"] if s["student_id"] == sid)
         rep_cell = rep_row["modules"][mod]
         module_card = self.school.student_module_participation(self.class_id, sid, mod)
-        self.assertAlmostEqual(float(row2["participation"]["n"]), float(rep_cell["answered"]), places=2)
-        self.assertAlmostEqual(float(row2["participation"]["n"]), float(module_card["answered"]), places=2)
-        self.assertEqual(int(row2["participation"]["of"]), weekly_o)
-        self.assertEqual(int(row2["participation"]["of"]), int(rep_cell["offered"]))
+        self.assertAlmostEqual(float(rep_cell["answered"]), weekly_n2, places=2)
+        self.assertAlmostEqual(float(module_card["answered"]), weekly_n2, places=2)
         with self.school._lock:
             before = self.school.conn.execute(
                 "SELECT COUNT(*) AS n FROM participation_record_items WHERE class_id = ? AND run_key = ?",
@@ -344,15 +402,29 @@ class Mck608ExploreTests(VotePickerFixture):
         row = next(s for s in payload["students"] if s["student_id"] == sid)
         card = self.school._live_student_card(self.class_id, self.session_id, sid)
         chip_n, _ = explore._parse_tier1_parts(str(card.get("tier1") or "0/0"))
-        report = explore.run_report_participation_totals(self.school, self.class_id, key, sid)
-        report_n = float((report[0] if report else 0) or 0)
-        self.assertAlmostEqual(float(row["participation"]["n"]), report_n, places=2)
-        self.assertNotEqual(float(row["participation"]["n"]), chip_n)
+        with self.school._lock:
+            slot_row = self.school.conn.execute(
+                "SELECT live_slot FROM participation_items WHERE class_id = ? AND run_key = ? LIMIT 1",
+                (self.class_id, key),
+            ).fetchone()
+        live_slot = str(slot_row["live_slot"] or "").strip().upper()
+        run_credit = float(
+            module_adjustment(
+                self.school,
+                self.class_id,
+                mod,
+                sid,
+                slot_runs={live_slot: key},
+            )
+        )
+        self.assertGreater(run_credit, 0)
+        self.assertAlmostEqual(
+            float(row["participation"]["n"]), chip_n + run_credit, places=2
+        )
         weekly = float(self.school.participation_student_module_answered(self.class_id, mod, sid))
-        credit = float(module_adjustment(self.school, self.class_id, mod, sid))
-        self.assertGreater(credit, 0)
-        self.assertGreater(weekly, float(row["participation"]["n"]))
-        self.assertAlmostEqual(weekly - float(row["participation"]["n"]), credit, places=2)
+        credit_all = float(module_adjustment(self.school, self.class_id, mod, sid))
+        self.assertEqual(credit_all, run_credit)
+        self.assertGreaterEqual(weekly, credit_all)
 
     def test_run_chip_combines_every_live_session_row(self) -> None:
         """A newer empty session row must not hide an older session's chip."""
