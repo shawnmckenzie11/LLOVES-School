@@ -7459,7 +7459,7 @@ def shoot_mck607(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         page.wait_for_timeout(500)
         # One poll cycle: engagement chip should read 1/1.
         page.wait_for_function(
-            "() => { const el = document.getElementById('me-engagement'); return el && /1\/1/.test(el.textContent || ''); }",
+            r"() => { const el = document.getElementById('me-engagement'); return el && /1\/1/.test(el.textContent || ''); }",
             timeout=15000,
         )
         after = out_dir / "mck607-chip-after-poll-390.png"
