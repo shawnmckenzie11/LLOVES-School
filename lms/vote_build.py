@@ -9,6 +9,7 @@ options are A, B, C with no names and no answer key.
 from __future__ import annotations
 
 import base64
+import logging
 import binascii
 import hashlib
 import json
@@ -28,7 +29,7 @@ VOTE_MIN = 2
 BONUS_DEFAULT = 0.25
 BONUS_STEP = 0.05
 BONUS_MIN = 0.0
-BONUS_MAX = 1.0
+BONUS_MAX = 3.0
 TEACHER_VOTE_FIELDS = (
     "vote_bonus",
     "win_bonus",
@@ -44,6 +45,8 @@ WIN_BONUS_KEY_SUFFIX = "~win_bonus"
 PARTICIPATION_GRADE_KEY = "participation_grade"
 _CHOICE_ALPHA = string.ascii_uppercase
 
+_logger = logging.getLogger(__name__)
+
 _DATA_URL = re.compile(
     r"^data:image/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=\s]+)$",
     re.IGNORECASE,
@@ -51,28 +54,50 @@ _DATA_URL = re.compile(
 
 
 def parse_bonus(raw: Any, *, default: float = BONUS_DEFAULT) -> float:
-    """Read one bonus value, snap it to 0.05, and keep it in 0..1.
+    """Read one bonus value, snap it to 0.05, and clamp it to 0..BONUS_MAX.
 
     Args:
         raw: Posted number or blank.
         default: Used when the field is omitted or empty.
 
     Returns:
-        A value in 0..1 on the 0.05 grid.
+        A value in 0..BONUS_MAX on the 0.05 grid.
 
     Raises:
-        ValueError: The value is not a number or is outside 0..1.
+        ValueError: The value is not a number or is below zero.
     """
     if raw in (None, ""):
         return float(default)
     try:
         value = float(raw)
     except (TypeError, ValueError) as exc:
-        raise ValueError("bonus must be a number from 0 to 1") from exc
-    if value < BONUS_MIN or value > BONUS_MAX:
-        raise ValueError("bonus must be a number from 0 to 1")
+        raise ValueError(f"bonus must be a number from 0 to {BONUS_MAX:g}") from exc
+    if value < BONUS_MIN:
+        raise ValueError(f"bonus must be a number from 0 to {BONUS_MAX:g}")
+    if value > BONUS_MAX:
+        _logger.warning(
+            "vote bonus above cap (max %s); clamping",
+            BONUS_MAX,
+        )
     snapped = round(value / BONUS_STEP) * BONUS_STEP
     return round(min(BONUS_MAX, max(BONUS_MIN, snapped)), 2)
+
+
+def _stored_bonus_value(raw: Any, *, label: str, default: float = BONUS_DEFAULT) -> float:
+    """Read one stored bonus, clamping out-of-range values without raising."""
+    if raw in (None, ""):
+        return float(default)
+    try:
+        numeric = float(raw)
+    except (TypeError, ValueError):
+        return parse_bonus(raw, default=default)
+    if numeric > BONUS_MAX:
+        _logger.warning(
+            "stored %s bonus above cap (max %s); clamping",
+            label,
+            BONUS_MAX,
+        )
+    return parse_bonus(raw, default=default)
 
 
 def parse_bonuses(body: dict[str, Any]) -> dict[str, float] | None:
@@ -103,8 +128,12 @@ def stored_bonuses(payload: Any) -> dict[str, float]:
     """
     data = payload if isinstance(payload, dict) else {}
     return {
-        "vote_bonus": parse_bonus(data.get("vote_bonus"), default=BONUS_DEFAULT),
-        "win_bonus": parse_bonus(data.get("win_bonus"), default=BONUS_DEFAULT),
+        "vote_bonus": _stored_bonus_value(
+            data.get("vote_bonus"), label="vote", default=BONUS_DEFAULT
+        ),
+        "win_bonus": _stored_bonus_value(
+            data.get("win_bonus"), label="win", default=BONUS_DEFAULT
+        ),
     }
 
 
@@ -902,6 +931,40 @@ def _option_authors(sources: list[Any], letter: str) -> list[int]:
     return out
 
 
+def revoke_vote_bonus_on_submit(
+    school: Any,
+    session_id: int,
+    student_id: int,
+    item: dict[str, Any],
+) -> None:
+    """Remove the submit-time voting bonus when a student clears their vote."""
+    payload = _item_payload(item)
+    if not is_vote_mc(payload):
+        return
+    base_key = participation_item_key(item)
+    if not base_key:
+        return
+    try:
+        class_id, run_key, _module = _session_run_and_module(
+            school, int(session_id), item
+        )
+    except KeyError:
+        return
+    if not run_key:
+        return
+    vote_key = bonus_question_key(base_key, VOTE_BONUS_SOURCE)
+    with school._lock:
+        school.conn.execute(
+            """
+            DELETE FROM participation_answers
+            WHERE class_id = ? AND run_key = ? AND question_key = ?
+              AND student_id = ? AND source = ?
+            """,
+            (class_id, run_key, vote_key, int(student_id), VOTE_BONUS_SOURCE),
+        )
+        school.conn.commit()
+
+
 def credit_vote_bonus_on_submit(
     school: Any,
     session_id: int,
@@ -911,7 +974,7 @@ def credit_vote_bonus_on_submit(
     answered_at: str,
 ) -> None:
     """Write the voting bonus row when a student submits a vote MC (idempotent)."""
-    payload = _item_payload(item)
+    payload = _vote_mc_award_payload(school, int(session_id), item)
     if not is_vote_mc(payload):
         return
     bonuses = stored_bonuses(payload)
@@ -931,27 +994,110 @@ def credit_vote_bonus_on_submit(
     vote_key = bonus_question_key(base_key, VOTE_BONUS_SOURCE)
     when = str(answered_at or "").strip() or _stamp()
     with school._lock:
-        school.conn.execute(
-            """
-            INSERT OR IGNORE INTO participation_answers (
-                class_id, run_key, live_module, question_key,
-                student_id, source, answer_json, answered_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                class_id,
-                run_key,
-                module,
-                vote_key,
-                int(student_id),
-                VOTE_BONUS_SOURCE,
-                json.dumps(
-                    {"points": bonuses["vote_bonus"], "kind": VOTE_BONUS_SOURCE}
-                ),
-                when,
-            ),
+        _upsert_vote_bonus_row(
+            school.conn,
+            class_id=class_id,
+            run_key=run_key,
+            module=module,
+            vote_key=vote_key,
+            student_id=int(student_id),
+            when=when,
+            points=bonuses["vote_bonus"],
         )
         school.conn.commit()
+
+
+def _vote_mc_award_payload(
+    school: Any, session_id: int, item: dict[str, Any]
+) -> dict[str, Any]:
+    """Teacher vote payload for awarding bonuses, including option author ids."""
+    payload = dict(_item_payload(item))
+    live_item_id = item.get("id")
+    if live_item_id not in (None, ""):
+        with school._lock:
+            row = school.conn.execute(
+                """
+                SELECT item_json FROM live_session_items
+                WHERE live_session_id = ? AND id = ?
+                """,
+                (int(session_id), int(live_item_id)),
+            ).fetchone()
+        if row is not None:
+            try:
+                stored = json.loads(row["item_json"] or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                stored = {}
+            if isinstance(stored, dict):
+                for key in (
+                    "vote_option_sources",
+                    "vote_option_letters",
+                    "vote_bonus",
+                    "win_bonus",
+                    "options",
+                    "choices",
+                ):
+                    if key in stored and stored[key] not in (None, "", []):
+                        payload[key] = stored[key]
+    prompt_id = item.get("prompt_id")
+    if prompt_id not in (None, "") and not list(payload.get("vote_option_sources") or []):
+        with school._lock:
+            row = school.conn.execute(
+                "SELECT payload FROM live_session_prompts WHERE id = ?",
+                (int(prompt_id),),
+            ).fetchone()
+        if row is not None:
+            try:
+                prompt = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                prompt = {}
+            if isinstance(prompt, dict):
+                for key in (
+                    "vote_option_sources",
+                    "vote_option_letters",
+                    "vote_bonus",
+                    "win_bonus",
+                    "options",
+                    "choices",
+                ):
+                    if key in prompt and prompt[key] not in (None, "", []):
+                        payload[key] = prompt[key]
+    return payload
+
+
+def _upsert_vote_bonus_row(
+    conn: Any,
+    *,
+    class_id: int,
+    run_key: str,
+    module: str,
+    vote_key: str,
+    student_id: int,
+    when: str,
+    points: float,
+) -> None:
+    """Write one vote-bonus row, updating points when it already exists."""
+    conn.execute(
+        """
+        INSERT INTO participation_answers (
+            class_id, run_key, live_module, question_key,
+            student_id, source, answer_json, answered_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(class_id, run_key, question_key, student_id) DO UPDATE SET
+            source = excluded.source,
+            answer_json = excluded.answer_json,
+            answered_at = excluded.answered_at
+        """,
+        (
+            int(class_id),
+            run_key,
+            module,
+            vote_key,
+            int(student_id),
+            VOTE_BONUS_SOURCE,
+            json.dumps({"points": float(points), "kind": VOTE_BONUS_SOURCE}),
+            when,
+        ),
+    )
 
 
 def _session_run_and_module(
@@ -982,7 +1128,7 @@ def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> No
         session_id: ``live_class_sessions.id``.
         item: Lifecycle row, including ``item`` payload and ``prompt_id``.
     """
-    payload = _item_payload(item)
+    payload = _vote_mc_award_payload(school, int(session_id), item)
     if not is_vote_mc(payload):
         return
     prompt_id = item.get("prompt_id")
@@ -1048,25 +1194,15 @@ def award_vote_bonuses(school: Any, session_id: int, item: dict[str, Any]) -> No
         try:
             if bonuses["vote_bonus"] > 0:
                 for student_id, _letter, when in voters:
-                    school.conn.execute(
-                        """
-                        INSERT OR IGNORE INTO participation_answers (
-                            class_id, run_key, live_module, question_key,
-                            student_id, source, answer_json, answered_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            class_id,
-                            run_key,
-                            module,
-                            vote_key,
-                            student_id,
-                            VOTE_BONUS_SOURCE,
-                            json.dumps(
-                                {"points": bonuses["vote_bonus"], "kind": VOTE_BONUS_SOURCE}
-                            ),
-                            when,
-                        ),
+                    _upsert_vote_bonus_row(
+                        school.conn,
+                        class_id=class_id,
+                        run_key=run_key,
+                        module=module,
+                        vote_key=vote_key,
+                        student_id=student_id,
+                        when=when,
+                        points=bonuses["vote_bonus"],
                     )
             school.conn.execute(
                 """
