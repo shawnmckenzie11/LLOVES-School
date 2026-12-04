@@ -3423,6 +3423,14 @@ class GameShowDB:
                 self.add_student(class_id, codename=name, sort=sort)
         return self.dashboard(class_id, sort)
 
+    def _has_table(self, name: str) -> bool:
+        """Return True when ``name`` is a table in this SQLite file."""
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone()
+        return row is not None
+
     def delete_student(self, class_id: int, student_id: int, sort: str = "last") -> dict[str, Any]:
         """Remove a roster row unless they are on a live game team.
 
@@ -3452,13 +3460,14 @@ class GameShowDB:
             ).fetchone()
             if live:
                 raise ValueError("Cannot remove a student who is on a live game team")
-            self.conn.execute(
-                """
-                DELETE FROM participation_record_answers
-                WHERE class_id = ? AND student_id = ?
-                """,
-                (int(class_id), int(student_id)),
-            )
+            if self._has_table("participation_record_answers"):
+                self.conn.execute(
+                    """
+                    DELETE FROM participation_record_answers
+                    WHERE class_id = ? AND student_id = ?
+                    """,
+                    (int(class_id), int(student_id)),
+                )
             self.conn.execute("DELETE FROM students WHERE id = ?", (student_id,))
             self.conn.commit()
         return self.dashboard(class_id, sort)

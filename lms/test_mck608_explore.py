@@ -468,5 +468,49 @@ class Mck608ExploreTests(VotePickerFixture):
         self.assertAlmostEqual(combined[0], single[0], places=2)
         self.assertEqual(combined[1], single[1])
 
+
+class Mck608StandaloneGameShowDeleteTests(unittest.TestCase):
+    """GameShowDB.delete_student must not require LMS record tables."""
+
+    def test_delete_student_without_record_tables(self) -> None:
+        """Standalone game-show DB has no participation_record_* tables."""
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        from paths import MGS_DIR
+
+        if str(MGS_DIR) not in sys.path:
+            sys.path.insert(0, str(MGS_DIR))
+        from db import GameShowDB
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data_dir = Path(tmp.name)
+        game = GameShowDB(data_dir / "app.sqlite", data_dir)
+        self.addCleanup(game.close)
+        tables = {
+            str(row[0])
+            for row in game.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        self.assertNotIn("participation_record_answers", tables)
+        self.assertNotIn("participation_record_items", tables)
+        cls = game.create_class(
+            year="2026/27",
+            semester="Semester 1",
+            course_code="MCF3M",
+            days_preset="M/W/F",
+            time_label="2:00pm",
+            codenames=["Ada"],
+        )
+        class_id = int(cls["id"])
+        dash = game.dashboard(class_id)
+        student_id = int(dash["students"][0]["id"])
+        dash = game.delete_student(class_id, student_id)
+        self.assertEqual(len(dash["students"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
