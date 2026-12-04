@@ -3110,6 +3110,14 @@ def discard_catchup_boards(school: Any, class_id: int, link_run_key: str) -> Non
             """,
             (int(class_id), token),
         )
+        school.conn.execute(
+            """
+            DELETE FROM participation_record_answers
+            WHERE class_id = ? AND run_key = ? AND source = 'catchup'
+              AND answer_json LIKE '%~cu~q%'
+            """,
+            (int(class_id), token),
+        )
 
 
 def submit_catchup_board(

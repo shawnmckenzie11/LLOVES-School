@@ -867,6 +867,35 @@ CREATE TABLE IF NOT EXISTS participation_answers (
 );
 CREATE INDEX IF NOT EXISTS idx_participation_answers_module
     ON participation_answers(class_id, live_module, student_id);
+-- MCK-608: record-only participation (vote MC) — not counted in graded denominators.
+CREATE TABLE IF NOT EXISTS participation_record_items (
+    id INTEGER PRIMARY KEY,
+    class_id INTEGER NOT NULL,
+    run_key TEXT NOT NULL,
+    live_module TEXT NOT NULL DEFAULT '',
+    live_slot TEXT NOT NULL DEFAULT '',
+    question_key TEXT NOT NULL,
+    item_json TEXT NOT NULL DEFAULT '{}',
+    prompt_kind TEXT NOT NULL DEFAULT '',
+    offered_at TEXT NOT NULL,
+    UNIQUE(class_id, run_key, question_key)
+);
+CREATE INDEX IF NOT EXISTS idx_participation_record_items_module
+    ON participation_record_items(class_id, live_module);
+CREATE TABLE IF NOT EXISTS participation_record_answers (
+    id INTEGER PRIMARY KEY,
+    class_id INTEGER NOT NULL,
+    run_key TEXT NOT NULL,
+    live_module TEXT NOT NULL DEFAULT '',
+    question_key TEXT NOT NULL,
+    student_id INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'live',
+    answer_json TEXT NOT NULL DEFAULT '{}',
+    answered_at TEXT NOT NULL,
+    UNIQUE(class_id, run_key, question_key, student_id)
+);
+CREATE INDEX IF NOT EXISTS idx_participation_record_answers_module
+    ON participation_record_answers(class_id, live_module, student_id);
 CREATE TABLE IF NOT EXISTS participation_module_marks (
     class_id INTEGER NOT NULL,
     live_module TEXT NOT NULL,
@@ -4119,7 +4148,7 @@ class LovesDB:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT run_key, status FROM live_class_sessions
+                SELECT run_key, status, ended_at FROM live_class_sessions
                 WHERE id = ? AND class_id = ?
                 """,
                 (sid_session, cid),
@@ -4129,6 +4158,7 @@ class LovesDB:
             return empty
         run_key = str(row["run_key"])
         active = str(row["status"] or "") == "active"
+        ended_at = str(row["ended_at"] or "").strip()
         events = self.list_engagement_events(cid, live_session=sid_session, run_key=run_key)
         student_ids: list[int] = []
         team_for: dict[int, int | None] = {}
@@ -4179,7 +4209,9 @@ class LovesDB:
         for sid in student_ids:
             tier = shift_fraction(
                 tier1_engagement_display(rollup_rows, sid),
-                live_card_bonus(self, sid_session, sid, events, run_key=run_key)
+                live_card_bonus(
+                    self, sid_session, sid, events, run_key=run_key, ended_at=ended_at
+                )
                 + vote_bonus_adjustment(
                     self,
                     cid,
@@ -9021,6 +9053,8 @@ class LovesDB:
             "celebration_award_periods",
             "participation_items",
             "participation_answers",
+            "participation_record_items",
+            "participation_record_answers",
             "participation_cell_changes",
             "participation_module_marks",
             "participation_module_settings",
@@ -45151,6 +45185,96 @@ class SchoolDB(LovesDB):
 
     # --- MCK-198: individual participation + catch-up --------------------
 
+    def _capture_participation_record_votes_unlocked(
+        self,
+        session_id: int,
+        *,
+        class_id: int,
+        run_key: str,
+        module: str,
+        slot: str,
+        now: str,
+    ) -> None:
+        """Persist vote multiple-choice rows for Explore review only (MCK-608).
+
+        Vote items are excluded from ``participation_items`` so they do not
+        enter ``_participation_counts``. Record rows mirror the graded tables
+        without affecting denominators.
+
+        Caller holds ``self._lock`` during End.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            class_id: Game-show ``classes.id``.
+            run_key: Run being captured.
+            module: Teacher module label at End.
+            slot: Class slot at End.
+            now: ISO timestamp for missing ``published_at``.
+        """
+        sid = int(session_id)
+        cid = int(class_id)
+        key = str(run_key or "")
+        mod = str(module or "")
+        sl = str(slot or "")
+        vote_kind = (
+            "COALESCE("
+            "json_type("
+            "CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')"
+            " AND json_valid(pr.payload)"
+            " THEN json_extract(pr.payload, '$.vote_source')"
+            " WHEN json_valid(i.item_json)"
+            " THEN json_extract(i.item_json, '$.vote_source')"
+            " END"
+            "),"
+            "'null'"
+            ") = 'object'"
+        )
+        self.conn.execute(
+            """
+            INSERT OR IGNORE INTO participation_record_items (
+                class_id, run_key, live_module, live_slot, question_key, item_json,
+                prompt_kind, offered_at
+            )
+            SELECT ?, ?, ?, ?, 'item:' || i.placement_key,
+                   CASE WHEN TRIM(COALESCE(pr.payload, '')) NOT IN ('', '{}')
+                        THEN pr.payload ELSE i.item_json END,
+                   COALESCE(pr.kind, ''), COALESCE(i.published_at, ?)
+            FROM live_session_items i
+            LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
+            WHERE i.live_session_id = ? AND i.published_at IS NOT NULL
+              AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
+              AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
+              AND """
+            + vote_kind
+            + """
+            """,
+            (cid, key, mod, sl, now, sid),
+        )
+        self.conn.execute(
+            """
+            INSERT OR IGNORE INTO participation_record_answers (
+                class_id, run_key, live_module, question_key, student_id, source,
+                answer_json, answered_at
+            )
+            SELECT ?, ?, ?, 'item:' || i.placement_key, r.student_id, 'live',
+                   CASE WHEN json_valid(r.response_json)
+                        THEN COALESCE(NULLIF(TRIM(r.response_json), ''), '{}')
+                        ELSE '{}'
+                   END,
+                   r.updated_at
+            FROM live_session_responses r
+            INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
+            LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
+            WHERE i.live_session_id = ? AND r.student_id IS NOT NULL
+              AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
+              AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
+              AND """
+            + vote_kind
+            + """
+            """,
+            (cid, key, mod, sid),
+        )
+
     def _capture_participation_unlocked(
         self, session_id: int, *, live_run: bool = True, replace_saved: bool = False
     ) -> None:
@@ -45301,6 +45425,14 @@ class SchoolDB(LovesDB):
                 from lms.vote_build import award_session_vote_bonuses
 
             award_session_vote_bonuses(self, sid)
+            self._capture_participation_record_votes_unlocked(
+                sid,
+                class_id=class_id,
+                run_key=run_key,
+                module=module,
+                slot=slot,
+                now=now,
+            )
             self._upsert_participation_run_kind_unlocked(
                 class_id,
                 run_key,
@@ -45411,6 +45543,14 @@ class SchoolDB(LovesDB):
             from lms.vote_build import award_session_vote_bonuses
 
         award_session_vote_bonuses(self, sid)
+        self._capture_participation_record_votes_unlocked(
+            sid,
+            class_id=class_id,
+            run_key=run_key,
+            module=module,
+            slot=slot,
+            now=now,
+        )
         offered = self.conn.execute(
             "SELECT 1 FROM participation_items WHERE class_id = ? AND run_key = ? LIMIT 1",
             (class_id, run_key),
@@ -53274,6 +53414,22 @@ class SchoolDB(LovesDB):
                 """,
                 key_params,
             )
+            self.conn.execute(
+                f"""
+                DELETE FROM participation_record_answers
+                WHERE class_id = ? AND run_key IN ({key_ph})
+                  AND source IN ('vote_bonus', 'win_bonus')
+                """,
+                key_params,
+            )
+            for table in ("participation_record_answers", "participation_record_items"):
+                self.conn.execute(
+                    f"""
+                    DELETE FROM {table}
+                    WHERE class_id = ? AND run_key IN ({key_ph})
+                    """,
+                    key_params,
+                )
         self.conn.execute(
             f"""
             DELETE FROM catchup_links
@@ -55367,6 +55523,8 @@ class SchoolDB(LovesDB):
         counts["session_ids"] = session_ids
         for table in (
             "participation_answers",
+            "participation_record_answers",
+            "participation_record_items",
             "participation_cell_changes",
             "participation_runs",
             "group_engagement",
@@ -56175,6 +56333,8 @@ class SchoolDB(LovesDB):
             )
             for table in (
                 "participation_answers",
+                "participation_record_answers",
+                "participation_record_items",
                 "participation_cell_changes",
                 "participation_items",
                 "participation_runs",
@@ -56302,6 +56462,8 @@ class SchoolDB(LovesDB):
         if key:
             for table in (
                 "participation_answers",
+                "participation_record_answers",
+                "participation_record_items",
                 "participation_items",
                 "participation_runs",
                 "catchup_links",
