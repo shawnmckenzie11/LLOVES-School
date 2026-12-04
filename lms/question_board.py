@@ -3191,6 +3191,7 @@ def submit_catchup_board(
         copy,
         typed_text=typed,
         answer_with=mode,
+        include_board_image=False,
     ):
         raise QuestionBoardError(EMPTY_LINE, 400)
     strokes = copy.get("strokes") or []
@@ -3359,6 +3360,7 @@ def submit_group_catchup_board(
         copy,
         typed_text=typed,
         answer_with=mode,
+        include_board_image=False,
     ):
         raise QuestionBoardError(EMPTY_LINE, 400)
     now = _now_stamp(school)

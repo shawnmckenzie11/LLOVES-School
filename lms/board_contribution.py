@@ -135,10 +135,11 @@ def board_rows_meet_submit_requirements(
     *,
     typed_text: str = "",
     answer_with: str = "",
+    include_board_image: bool = True,
 ) -> bool:
     """True when a board (and optional typed text) may be submitted.
 
-    Strokes, labels, and solo pictures come from ``compact_saved_copy``.
+    Strokes, labels, and optional solo pictures come from ``compact_saved_copy``.
     Equations are taken from the fold because the compact copy omits them.
 
     Args:
@@ -148,6 +149,7 @@ def board_rows_meet_submit_requirements(
         compact_copy: Output of ``compact_saved_copy`` for the same rows and seq.
         typed_text: Typed answer text.
         answer_with: Question ``answer_with`` mode (``board`` needs ink).
+        include_board_image: When false, pictures do not count (catch-up/main parity).
     """
     from board_ops import fold_one_board
 
@@ -155,7 +157,11 @@ def board_rows_meet_submit_requirements(
     strokes = compact_copy.get("strokes") or []
     labels = compact_copy.get("texts") or []
     board_image = compact_copy.get("board_image")
-    has_image = isinstance(board_image, dict) and str(board_image.get("url") or "").strip()
+    has_image = (
+        include_board_image
+        and isinstance(board_image, dict)
+        and str(board_image.get("url") or "").strip()
+    )
     limit = int(board_seq)
     kept: list[dict[str, Any]] = []
     for row in rows:

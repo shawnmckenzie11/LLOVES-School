@@ -939,5 +939,96 @@ class QuestionBoardFollowupTests(unittest.TestCase):
         )
 
 
+
+    def test_catchup_picture_only_submit_returns_empty(self) -> None:
+        """Catch-up submit ignores pictures for the empty check (main parity)."""
+        import io
+
+        from question_board import EMPTY_LINE
+        from test_mck573_574 import _tiny_jpeg
+
+        prompt_id, _item_id = self._add("Catchup picture only")
+        phone = self.app.test_client()
+        attendee = self.school.get_live_session_attendee(self.session_id, self.ids[1])
+        phone.environ_base["HTTP_X_STUDENT_VISIT_TOKEN"] = str(attendee["visit_token"])
+        uploaded = phone.post(
+            f"/api/student/question-board/{prompt_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.get_json())
+        url = str((uploaded.get_json() or {}).get("image_url") or "")
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _stroke("live-ink")
+        )
+        self.school.submit_question_board(self.session_id, prompt_id, self.ids[0], "")
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        with self.school._lock:
+            live = self.school.conn.execute(
+                """
+                SELECT question_key FROM participation_answers
+                WHERE class_id = ? AND student_id = ? AND source = 'live'
+                """,
+                (self.class_id, self.ids[0]),
+            ).fetchone()
+            part = self.school.conn.execute(
+                """
+                SELECT id FROM participation_items
+                WHERE class_id = ? AND question_key = ?
+                """,
+                (self.class_id, live["question_key"]),
+            ).fetchone()
+            link = self.school.conn.execute(
+                "SELECT token, run_key FROM catchup_links WHERE class_id = ?",
+                (self.class_id,),
+            ).fetchone()
+            self.school.conn.execute(
+                """
+                UPDATE participation_runs
+                SET is_real = 1, discarded = 0, teacher_kind_set = 1
+                WHERE class_id = ? AND run_key = ?
+                """,
+                (self.class_id, str(link["run_key"])),
+            )
+            self.school.conn.commit()
+        run_key = f"{link['run_key']}~cu~q{int(part['id'])}"
+        self.school.boards.append_ops(
+            run_key,
+            f"solo:{self.ids[1]}",
+            owner=str(self.ids[1]),
+            ops=[
+                {
+                    "type": "board_image_set",
+                    "id": "board-image",
+                    "url": url,
+                    "x": 0.1,
+                    "y": 0.1,
+                    "w": 0.3,
+                    "h": 0.2,
+                }
+            ],
+        )
+        from catchup_session import establish_catchup_identity
+
+        stamp = self.school.catchup_pin_stamp(self.class_id, self.ids[1])
+        with phone.session_transaction() as sess:
+            establish_catchup_identity(sess, self.school, self.class_id, self.ids[1], stamp)
+        submitted = phone.post(
+            f"/api/catchup/{link['token']}/questions/{int(part['id'])}/board/submit",
+            json={"text": ""},
+        )
+        self.assertEqual(submitted.status_code, 400, submitted.get_json())
+        self.assertEqual((submitted.get_json() or {}).get("error"), EMPTY_LINE)
+        with self.school._lock:
+            row = self.school.conn.execute(
+                """
+                SELECT id FROM participation_answers
+                WHERE class_id = ? AND student_id = ? AND source = 'catchup'
+                """,
+                (self.class_id, self.ids[1]),
+            ).fetchone()
+        self.assertIsNone(row)
+
+
 if __name__ == "__main__":
     unittest.main()

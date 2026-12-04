@@ -826,10 +826,15 @@ def _fold_board(
                 board_image = row_image
             continue
         if kind == "board_image_remove":
-            if board_image is not None and (
-                not who or str(board_image.get("owner") or "") == who
-            ):
-                board_image = None
+            if board_image is not None:
+                remove_id = str(op.get("id") or "board-image").strip()[:80] or "board-image"
+                image_id = str(board_image.get("id") or "board-image").strip()[:80] or "board-image"
+                if remove_id == image_id and (
+                    who == "teacher"
+                    or not who
+                    or str(board_image.get("owner") or "") == who
+                ):
+                    board_image = None
             continue
         if kind not in {"stroke_add", "pts_append", "stroke_end"} or not sid:
             continue
