@@ -5,6 +5,22 @@
 import { STUDENT_STATE_FETCH_MS } from "./student_engagement_epoch.js";
 
 /**
+ * Abort one in-flight ``/state`` after the shared fetch cap.
+ * @param {AbortController | null} controller
+ * @returns {number} timer id, or 0
+ */
+export function armStudentStateAbort(controller) {
+  if (!controller) return 0;
+  return setTimeout(() => {
+    try {
+      controller.abort();
+    } catch (_err) {
+      /* finished */
+    }
+  }, STUDENT_STATE_FETCH_MS);
+}
+
+/**
  * One tab's student state fetch loop with retry abort and backoff.
  *
  * @param {{fetchState: (signal: AbortSignal) => Promise<Response>, onJson: (data: unknown) => void, noteBusy: (retryAfterMs?: number) => void, getBackoffMs: () => number}} deps
@@ -30,16 +46,7 @@ export function createStudentStatePoller(deps) {
     if (inFlight) return Promise.resolve();
     inFlight = true;
     abort = typeof AbortController === "function" ? new AbortController() : null;
-    let abortTimer = 0;
-    if (abort) {
-      abortTimer = setTimeout(() => {
-        try {
-          abort?.abort();
-        } catch (_err) {
-          /* finished */
-        }
-      }, STUDENT_STATE_FETCH_MS);
-    }
+    const abortTimer = armStudentStateAbort(abort);
   try {
       const res = await deps.fetchState(abort?.signal);
       if (abort?.signal?.aborted) {

@@ -9,14 +9,62 @@ import { createStudentStatePoller } from "./student_state_poll_mck607.js";
 assert.equal(STUDENT_STATE_FETCH_MS, 10000);
 
 const guard = createEngagementEpochGuard();
-guard.noteEngagementEpoch({ me: { engagement_epoch: "3|0.5", engagement_rev: 3 } });
-assert.equal(guard.engagementEpochAdvances({ me: { engagement_epoch: "3|0.5" } }), false);
+guard.noteEngagementEpoch({
+  live_session_id: 10,
+  live_run_key: "run-a",
+  me: { engagement_epoch: "5|1/1", engagement_rev: 5 },
+});
 assert.equal(
-  guard.engagementEpochAdvances({ me: { engagement_epoch: "2|0.25", engagement_rev: 2 } }),
+  guard.engagementEpochAdvances({
+    live_session_id: 10,
+    live_run_key: "run-a",
+    me: { engagement_epoch: "5|1/1" },
+  }),
+  false
+);
+// Stale older-rev reply on the same session must not paint.
+assert.equal(
+  guard.engagementEpochAdvances({
+    live_session_id: 10,
+    live_run_key: "run-a",
+    me: { engagement_epoch: "4|0/1", engagement_rev: 4 },
+  }),
+  false
+);
+// Same rev, different tier1 (server correction) still paints.
+assert.equal(
+  guard.engagementEpochAdvances({
+    live_session_id: 10,
+    live_run_key: "run-a",
+    me: { engagement_epoch: "5|0/1", engagement_rev: 5 },
+  }),
   true
 );
-guard.noteEngagementEpoch({ me: { engagement_epoch: "2|0.25", engagement_rev: 2 } });
-assert.equal(guard.snapshot().epoch, "2|0.25");
+// Higher rev with a lower tier1 (cleared vote) paints.
+assert.equal(
+  guard.engagementEpochAdvances({
+    live_session_id: 10,
+    live_run_key: "run-a",
+    me: { engagement_epoch: "6|0/1", engagement_rev: 6 },
+  }),
+  true
+);
+// A new session (or rerun) at rev 1 is not blocked by the old higher rev.
+assert.equal(
+  guard.engagementEpochAdvances({
+    live_session_id: 11,
+    live_run_key: "run-b",
+    me: { engagement_epoch: "1|0/0", engagement_rev: 1 },
+  }),
+  true
+);
+guard.noteEngagementEpoch({
+  live_session_id: 11,
+  live_run_key: "run-b",
+  me: { engagement_epoch: "1|0/0", engagement_rev: 1 },
+});
+assert.equal(guard.snapshot().epoch, "1|0/0");
+assert.equal(guard.snapshot().rev, 1);
 
 let fetches = 0;
 let aborts = 0;

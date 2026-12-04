@@ -71,6 +71,11 @@ import {
   paintBoardFeedback,
 } from "/static/question_board_ui.js";
 import {
+  createEngagementEpochGuard,
+  STUDENT_STATE_FETCH_MS,
+} from "/static/student_engagement_epoch.js";
+import { armStudentStateAbort } from "/static/student_state_poll_mck607.js";
+import {
   answeredStackAriaLabel,
   partitionAnsweredStack,
   readAnsweredStackExpanded,
@@ -625,13 +630,18 @@ const liveSubmitInFlight = new Set();
 /** @type {number} */
 let lastStateSeq = -1;
 let lastPollStamp = "";
-/** @type {number} */
-let lastEngagementRev = -1;
-/** @type {string} */
-let lastEngagementEpoch = "";
+const engagementGuard = createEngagementEpochGuard();
+function engagementEpochAdvances(data) {
+  return engagementGuard.engagementEpochAdvances(data);
+}
+function noteEngagementEpoch(data) {
+  engagementGuard.noteEngagementEpoch(data);
+}
+function adoptPolledEngagementRev(data) {
+  engagementGuard.adoptPolledRev(data);
+}
 /** @type {AbortController | null} */
 let studentStateAbort = null;
-const STUDENT_STATE_FETCH_MS = 10000;
 let lastPrefetchCh = "";
 let lastTallyTouch = "";
 let lastSlideRev = null;
@@ -864,33 +874,6 @@ function flashEngagementBonus(delta) {
  * Paint the engagement chip, flashing a bonus when the numerator gains a fraction.
  * @param {unknown} next
  */
-/**
- * True when the server epoch is newer than the last painted chip.
- * @param {{engagement_epoch?: string, engagement_rev?: number, me?: {engagement_epoch?: string, engagement_rev?: number}}} data
- * @returns {boolean}
- */
-function engagementEpochAdvances(data) {
-  const epoch = String(
-    data?.me?.engagement_epoch || data?.engagement_epoch || ""
-  ).trim();
-  if (!epoch) return true;
-  if (!lastEngagementEpoch) return true;
-  return epoch !== lastEngagementEpoch;
-}
-
-/**
- * Remember the engagement guard the server last painted.
- * @param {{engagement_epoch?: string, engagement_rev?: number, me?: {engagement_epoch?: string, engagement_rev?: number}}} data
- */
-function noteEngagementEpoch(data) {
-  const epoch = String(
-    data?.me?.engagement_epoch || data?.engagement_epoch || ""
-  ).trim();
-  if (epoch) lastEngagementEpoch = epoch;
-  const rev = Number(data?.me?.engagement_rev ?? data?.engagement_rev);
-  if (Number.isFinite(rev)) lastEngagementRev = rev;
-}
-
 function paintEngagementChip(next, epochData) {
   if (!meEngagementEl) return;
   if (epochData && !engagementEpochAdvances(epochData)) return;
@@ -924,13 +907,20 @@ function studentCelebrateOnly(payload) {
 
 function paintMe(payload) {
   if (!meEl) return;
+  const me = payload.me || {};
+  if (engagementEpochAdvances(payload)) {
+    paintEngagementChip(me.engagement || "0/0", payload);
+    if (meGroupEngagementEl && !studentCelebrateOnly(payload)) {
+      meGroupEngagementEl.textContent = String(me.group_engagement || "0/0");
+    }
+    noteEngagementEpoch(payload);
+  }
   if (studentCelebrateOnly(payload)) {
     meEl.hidden = true;
     if (answeredStackHost) answeredStackHost.hidden = true;
     return;
   }
   meEl.hidden = false;
-  const me = payload.me || {};
   if (meAvatarEl) {
     meAvatarEl.hidden = !paintAvatar(meAvatarEl, me.character);
   }
@@ -941,13 +931,6 @@ function paintMe(payload) {
     meChipEl.hidden = !chip;
     if (chip) meChipEl.title = "Meet window only";
     else meChipEl.removeAttribute("title");
-  }
-  if (engagementEpochAdvances(payload)) {
-    paintEngagementChip(me.engagement || "0/0", payload);
-    if (meGroupEngagementEl) {
-      meGroupEngagementEl.textContent = String(me.group_engagement || "0/0");
-    }
-    noteEngagementEpoch(payload);
   }
   if (meRankEl) meRankEl.hidden = true;
   setTabTitle(String(me.codename || ""));
@@ -8057,23 +8040,14 @@ async function tick() {
     if (lastPrefetchCh) params.set("prefetch_ch", lastPrefetchCh);
     if (lastTallyTouch) params.set("tally_touch", lastTallyTouch);
     if (lastSlideRev != null) params.set("slide_rev", String(lastSlideRev));
-    if (lastEngagementRev >= 0) params.set("engagement_rev", String(lastEngagementRev));
+    if (engagementGuard.snapshot().rev >= 0) params.set("engagement_rev", String(engagementGuard.snapshot().rev));
     const qs = params.toString() ? `?${params}` : "";
     const pollSentAt = Date.now();
     studentStateAbort = typeof AbortController === "function" ? new AbortController() : null;
     const fetchInit = visitFetchInit(
       studentStateAbort ? { signal: studentStateAbort.signal } : {}
     );
-    let abortTimer = 0;
-    if (studentStateAbort) {
-      abortTimer = window.setTimeout(() => {
-        try {
-          studentStateAbort?.abort();
-        } catch (_err) {
-          /* noop */
-        }
-      }, STUDENT_STATE_FETCH_MS);
-    }
+    const abortTimer = armStudentStateAbort(studentStateAbort);
     let res;
     try {
       res = await fetch(`/api/student/state${qs}`, fetchInit);
@@ -8123,7 +8097,7 @@ async function tick() {
     if (data.unchanged) {
       studentNewsTries = 0;
       if (data.stamp) lastPollStamp = String(data.stamp);
-      if (data.engagement_rev != null) lastEngagementRev = Number(data.engagement_rev);
+      if (data.engagement_rev != null) adoptPolledEngagementRev(data);
       if (data.prefetch_ch) void maybeRefreshLivePrefetch(String(data.prefetch_ch));
       if (data.state_seq != null) lastStateSeq = Number(data.state_seq);
       const nextTally = data.tally_touch ? String(data.tally_touch) : lastTallyTouch;
@@ -8156,6 +8130,8 @@ async function tick() {
           group_engagement: data.me.group_engagement,
           engagement_rev: data.engagement_rev,
           engagement_epoch: data.me.engagement_epoch || data.engagement_epoch,
+          live_session_id: data.live_session_id,
+          live_run_key: data.live_run_key,
         });
       }
       studentNewsWire?.noteSeq(lastStateSeq);
@@ -8165,7 +8141,7 @@ async function tick() {
       return;
     }
     if (data.stamp) lastPollStamp = String(data.stamp);
-    if (data.engagement_rev != null) lastEngagementRev = Number(data.engagement_rev);
+    if (data.engagement_rev != null) adoptPolledEngagementRev(data);
     if (data.tally_touch != null) lastTallyTouch = String(data.tally_touch);
     seedTallyTouchOptIn(data);
     studentNewsTries = 0;
@@ -8209,6 +8185,8 @@ async function tick() {
     applyLayout(data);
     paintCelebrate(data);
     if (data.celebrate) {
+      // MCK-607: reconcile the chip from the server's final tier1 at End.
+      paintMe(data);
       paintAnsweredStackChrome([], false, data);
       if (liveQuestionStack instanceof HTMLElement) {
         liveQuestionStack.hidden = true;

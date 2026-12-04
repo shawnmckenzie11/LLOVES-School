@@ -789,6 +789,9 @@ def _emit_engagement_self(school: Any, session_id: int, student_id: int) -> None
     bump = getattr(school, "bump_live_card_cache", None)
     if callable(bump):
         bump(session_id=int(session_id), tier1=True)
+    flush = getattr(school, "flush_engagement_rev_bumps", None)
+    if callable(flush):
+        flush()
     try:
         from live_news_wire import emit_session_news
     except ImportError:
@@ -802,18 +805,13 @@ def _emit_engagement_self(school: Any, session_id: int, student_id: int) -> None
         fields = school.student_live_engagement_fields(
             int(class_id), int(session_id), int(student_id)
         )
-        group = school.student_group_engagement_display(
-            int(class_id), int(session_id), int(student_id)
-        )
         try:
-            from live_engagement_rev import live_card_engagement_epoch, read_session_engagement_rev
+            from live_engagement_rev import live_card_engagement_epoch
         except ImportError:
-            from lms.live_engagement_rev import (
-                live_card_engagement_epoch,
-                read_session_engagement_rev,
-            )
+            from lms.live_engagement_rev import live_card_engagement_epoch
         tier = str(fields.get("tier1") or "0/0")
-        rev = read_session_engagement_rev(school, int(session_id))
+        group = str(fields.get("group_engagement") or "0/0")
+        rev = int(fields.get("engagement_rev") or 0)
         epoch = live_card_engagement_epoch(rev, tier)
     except Exception:
         logger.exception("engagement self read failed")

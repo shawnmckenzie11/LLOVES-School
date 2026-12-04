@@ -704,12 +704,15 @@ function makeStudentBoardSlot(promptId, status) {
 }
 
 let readGetCount = 0;
+/** @type {string[]} */
+const readGetUrls = [];
 
 globalThis.fetch = async (url, init) => {
   const path = String(url);
   const method = init && init.method ? String(init.method).toUpperCase() : "GET";
   if (path.includes("/api/student/question-board/") && method === "GET") {
     readGetCount += 1;
+    readGetUrls.push(path);
     const closed = path.includes("/question-board/42");
     return jsonResponse(200, {
       ok: true,
@@ -738,6 +741,7 @@ const {
   mountStudentQuestionBoards,
   lockStudentQuestionBoardClosed,
   resetClosedBoardSnapshotCacheForTests,
+  closedBoardSnapshotCacheKey,
 } = await import("./question_board_ui.js");
 
 const host = document.createElement("div");
@@ -745,6 +749,15 @@ body.appendChild(host);
 
 resetClosedBoardSnapshotCacheForTests();
 readGetCount = 0;
+readGetUrls.length = 0;
+
+document.documentElement.dataset.liveSessionId = "55";
+document.documentElement.dataset.liveRunKey = "run-a";
+const keySlot = makeStudentBoardSlot(42, "closed").slot;
+const snapshotKey = closedBoardSnapshotCacheKey(keySlot, "live:42");
+if (snapshotKey !== "55:run-a:42") {
+  throw new Error(`snapshot key should be session:run:prompt, got ${snapshotKey}`);
+}
 
 const closed = makeStudentBoardSlot(42, "closed");
 host.appendChild(closed.card);
@@ -761,9 +774,30 @@ for (let i = 0; i < 3; i += 1) {
 if (readGetCount !== 1) {
   throw new Error(`closed board expected 1 snapshot GET, got ${readGetCount}`);
 }
+if (readGetUrls.some((url) => url.includes("since="))) {
+  throw new Error(`closed first mount must not start a delta poll, got ${readGetUrls.join(",")}`);
+}
+
+// A new session/run must not reuse the previous snapshot key.
+resetClosedBoardSnapshotCacheForTests();
+readGetCount = 0;
+readGetUrls.length = 0;
+document.documentElement.dataset.liveSessionId = "56";
+document.documentElement.dataset.liveRunKey = "run-b";
+host.removeChild(closed.card);
+host.appendChild(closed.card);
+mountStudentQuestionBoards();
+await flush();
+if (readGetCount !== 1) {
+  throw new Error(`new session/run should fetch one fresh snapshot, got ${readGetCount}`);
+}
+if (readGetUrls.some((url) => url.includes("since="))) {
+  throw new Error(`new-session closed remount must not delta-poll, got ${readGetUrls.join(",")}`);
+}
 
 resetClosedBoardSnapshotCacheForTests();
 readGetCount = 0;
+readGetUrls.length = 0;
 
 const open = makeStudentBoardSlot(43, "active");
 open.slot.hidden = true;

@@ -4103,6 +4103,19 @@ class LovesDB:
 
         flush_engagement_rev_bumps(self)
 
+    def _live_card_session_lock(self, session_id: int) -> threading.Lock:
+        """One rebuild lock per live session (single-flight)."""
+        meta = getattr(self, "_live_card_session_locks_meta", None)
+        if meta is None:
+            meta = threading.Lock()
+            self._live_card_session_locks_meta = meta
+        with meta:
+            locks = getattr(self, "_live_card_session_locks", None)
+            if locks is None:
+                locks = {}
+                self._live_card_session_locks = locks
+            return locks.setdefault(int(session_id), threading.Lock())
+
     def _live_student_card(
         self, class_id: int, live_session_id: int, student_id: int
     ) -> dict[str, Any]:
@@ -4126,17 +4139,6 @@ class LovesDB:
         sid_session = int(live_session_id)
         who = int(student_id)
         gen = int(getattr(self, "_live_card_gen", 0))
-        now = time.monotonic()
-        try:
-            from live_engagement_rev import (
-                LIVE_CARD_EVENT_KINDS,
-                adopt_foreign_engagement_rev,
-            )
-        except ImportError:
-            from lms.live_engagement_rev import (
-                LIVE_CARD_EVENT_KINDS,
-                adopt_foreign_engagement_rev,
-            )
         game = getattr(self, "game", None)
         by_student: dict[Any, Any] = {}
         if game is not None:
@@ -4151,7 +4153,48 @@ class LovesDB:
         if bundles is None:
             bundles = {}
             self._live_card_bundles = bundles
-        slot = bundles.get(sid_session)
+        empty = {
+            "tier1": "0/0",
+            "group_engagement": "0/0",
+            "group_activity": False,
+            "engagement_rev": 0,
+        }
+        with self._live_card_session_lock(sid_session):
+            return self._live_student_card_locked(
+                cid,
+                sid_session,
+                who,
+                gen,
+                team_sig,
+                bundles,
+                game,
+                by_student,
+                empty,
+            )
+
+    def _live_student_card_locked(
+        self,
+        cid: int,
+        sid_session: int,
+        who: int,
+        gen: int,
+        team_sig: tuple,
+        bundles: dict[Any, Any],
+        game: Any,
+        by_student: dict[Any, Any],
+        empty: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Rebuild or reuse the session card bundle. Caller holds the session lock."""
+        try:
+            from live_engagement_rev import (
+                LIVE_CARD_EVENT_KINDS,
+                adopt_foreign_engagement_rev,
+            )
+        except ImportError:
+            from lms.live_engagement_rev import (
+                LIVE_CARD_EVENT_KINDS,
+                adopt_foreign_engagement_rev,
+            )
         try:
             from board_poll_score import live_card_bonus, shift_fraction
         except ImportError:
@@ -4165,29 +4208,33 @@ class LovesDB:
                 """,
                 (sid_session, cid),
             ).fetchone()
-        empty = {"tier1": "0/0", "group_engagement": "0/0", "group_activity": False}
         if row is None or not str(row["run_key"] or ""):
             return empty
         live_rev = int(row["engagement_rev"] or 0)
-        if slot is not None and slot[1] != live_rev and live_rev > int(slot[1]):
-            # Cross-worker bust: never paint a stale tier when SQLite rev moved.
-            adopt_foreign_engagement_rev(
-                self,
-                sid_session,
-                cached_rev=int(slot[1]),
-                live_rev=live_rev,
-            )
+        slot = bundles.get(sid_session)
         if (
             slot is not None
             and slot[0] == gen
             and slot[1] == live_rev
             and slot[2] == cid
             and slot[3] == team_sig
-            and now - slot[4] < 30.0
+            and time.monotonic() - slot[4] < 30.0
         ):
             found = slot[5].get(who)
             if found is not None:
                 return found
+        foreign = slot is not None and live_rev > int(slot[1])
+        if foreign and not adopt_foreign_engagement_rev(
+            self,
+            sid_session,
+            cached_rev=int(slot[1]),
+            live_rev=live_rev,
+        ):
+            found = slot[5].get(who) if slot is not None else None
+            if found is not None:
+                return found
+            return empty
+        self._live_card_rebuilds = int(getattr(self, "_live_card_rebuilds", 0)) + 1
         run_key = str(row["run_key"])
         active = str(row["status"] or "") == "active"
         events = self.list_engagement_events(
@@ -4304,6 +4351,8 @@ class LovesDB:
         return {
             "tier1": str(card.get("tier1") or "0/0"),
             "group_activity": bool(card.get("group_activity")),
+            "group_engagement": str(card.get("group_engagement") or "0/0"),
+            "engagement_rev": int(card.get("engagement_rev") or 0),
         }
 
     def _cached_live_engagement_snapshot(
@@ -4390,19 +4439,14 @@ class LovesDB:
             int(class_id), int(live_session_id), int(student_id)
         )
         tier = str(snap.get("tier1") or "0/0")
+        rev = int(snap.get("engagement_rev") or 0)
         me["engagement"] = tier
-        me["group_engagement"] = self.student_group_engagement_display(
-            int(class_id), int(live_session_id), int(student_id)
-        )
+        me["group_engagement"] = str(snap.get("group_engagement") or "0/0")
         me["show_team_score"] = bool(snap.get("group_activity"))
         try:
-            from live_engagement_rev import live_card_engagement_epoch, read_session_engagement_rev
+            from live_engagement_rev import live_card_engagement_epoch
         except ImportError:
-            from lms.live_engagement_rev import (
-                live_card_engagement_epoch,
-                read_session_engagement_rev,
-            )
-        rev = read_session_engagement_rev(self, int(live_session_id))
+            from lms.live_engagement_rev import live_card_engagement_epoch
         me["engagement_rev"] = rev
         me["engagement_epoch"] = live_card_engagement_epoch(rev, tier)
         payload["engagement_rev"] = rev
@@ -4416,23 +4460,16 @@ class LovesDB:
         student_id: int,
     ) -> dict[str, Any]:
         """Small engagement slice for unchanged polls (stamp unchanged, rev moved)."""
-        tier = str(
-            self.student_live_engagement_fields(
-                int(class_id), int(live_session_id), int(student_id)
-            ).get("tier1")
-            or "0/0"
-        )
-        group = self.student_group_engagement_display(
+        snap = self.student_live_engagement_fields(
             int(class_id), int(live_session_id), int(student_id)
         )
+        tier = str(snap.get("tier1") or "0/0")
+        group = str(snap.get("group_engagement") or "0/0")
+        rev = int(snap.get("engagement_rev") or 0)
         try:
-            from live_engagement_rev import live_card_engagement_epoch, read_session_engagement_rev
+            from live_engagement_rev import live_card_engagement_epoch
         except ImportError:
-            from lms.live_engagement_rev import (
-                live_card_engagement_epoch,
-                read_session_engagement_rev,
-            )
-        rev = read_session_engagement_rev(self, int(live_session_id))
+            from lms.live_engagement_rev import live_card_engagement_epoch
         epoch = live_card_engagement_epoch(rev, tier)
         return {
             "engagement_rev": rev,
@@ -34848,18 +34885,13 @@ class SchoolDB(LovesDB):
             int(class_id), int(session_id), int(student_id)
         )
         tier = str(fields.get("tier1") or "0/0")
+        rev = int(fields.get("engagement_rev") or 0)
         result["engagement"] = tier
-        result["group_engagement"] = self.student_group_engagement_display(
-            int(class_id), int(session_id), int(student_id)
-        )
+        result["group_engagement"] = str(fields.get("group_engagement") or "0/0")
         try:
-            from live_engagement_rev import live_card_engagement_epoch, read_session_engagement_rev
+            from live_engagement_rev import live_card_engagement_epoch
         except ImportError:
-            from lms.live_engagement_rev import (
-                live_card_engagement_epoch,
-                read_session_engagement_rev,
-            )
-        rev = read_session_engagement_rev(self, int(session_id))
+            from lms.live_engagement_rev import live_card_engagement_epoch
         result["engagement_rev"] = rev
         result["engagement_epoch"] = live_card_engagement_epoch(rev, tier)
         return result
@@ -54667,6 +54699,15 @@ class SchoolDB(LovesDB):
                 payload["me"] = ended["me"]
             if ended.get("scoreboard"):
                 payload["scoreboard"] = ended["scoreboard"]
+            # MCK-607: the game-show `me` snapshot would drop the live
+            # card's final tier1, rev, and epoch. Re-attach them so the
+            # student chip can reconcile at End Class.
+            self.apply_student_live_engagement(
+                payload,
+                int(session_id),
+                int(class_id),
+                int(student_id),
+            )
         return payload
 
     def _finish_claim_key(self, class_id: int) -> str:
@@ -58166,6 +58207,23 @@ class SchoolDB(LovesDB):
             return ""
         return f"s{int(row['n'])}.{int(row['s1'])}.{int(row['s2'])}"
 
+    def _student_live_poll_session_row(self, session_id: int) -> dict[str, Any] | None:
+        """One live-session row for poll-open and ``engagement_rev``.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT id, status, COALESCE(engagement_rev, 0) AS engagement_rev
+                FROM live_class_sessions
+                WHERE id = ?
+                """,
+                (int(session_id),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def _student_live_poll_is_open(self, session_id: int) -> bool:
         """True when student ``/state`` should build a snapshot for this id.
 
@@ -58175,11 +58233,7 @@ class SchoolDB(LovesDB):
         Args:
             session_id: ``live_class_sessions.id``.
         """
-        with self._lock:
-            row = self.conn.execute(
-                "SELECT id, status FROM live_class_sessions WHERE id = ?",
-                (int(session_id),),
-            ).fetchone()
+        row = self._student_live_poll_session_row(session_id)
         if row is None:
             return False
         return self._session_open_for_student(
@@ -58239,13 +58293,12 @@ class SchoolDB(LovesDB):
         Returns:
             Ended body, unchanged short-circuit, or ``None`` to rebuild.
         """
-        if not self._student_live_poll_is_open(session_id):
+        open_row = self._student_live_poll_session_row(session_id)
+        if open_row is None or not self._session_open_for_student(
+            {"id": int(open_row["id"]), "status": open_row["status"]}
+        ):
             return self._student_live_gone_payload(session_id)
-        try:
-            from live_engagement_rev import read_session_engagement_rev
-        except ImportError:
-            from lms.live_engagement_rev import read_session_engagement_rev
-        current_engagement_rev = read_session_engagement_rev(self, int(session_id))
+        current_engagement_rev = int(open_row.get("engagement_rev") or 0)
         if engagement_rev not in (None, ""):
             try:
                 if int(engagement_rev) != current_engagement_rev:

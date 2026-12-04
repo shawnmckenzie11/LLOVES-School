@@ -353,7 +353,7 @@ function isClosedSnapshotSlot(slot) {
  * @param {string} mapKey phoneRoots map key.
  * @returns {string}
  */
-function closedBoardSnapshotCacheKey(slot, mapKey) {
+export function closedBoardSnapshotCacheKey(slot, mapKey) {
   const session = String(document.documentElement.dataset.liveSessionId || "").trim();
   const run = String(document.documentElement.dataset.liveRunKey || "").trim();
   const prompt =

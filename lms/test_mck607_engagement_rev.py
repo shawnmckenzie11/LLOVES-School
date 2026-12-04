@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 import os
 import re
 import sys
@@ -230,6 +232,181 @@ class Mck607CrossWorkerPollTests(Mck607LiveFixture):
         self.assertIn("/", str((patch.get("me") or {}).get("engagement") or ""))
 
 
+class Mck607EndReconcileTests(Mck607LiveFixture):
+    """Student End / celebrate payloads carry the live card's final tier1."""
+
+    def _publish_q_one(self) -> dict[str, Any]:
+        items = self.school.ensure_live_session_items(self.session_id)
+        q1 = next(row for row in items if row["item_id"] == "q-one")
+        return self.school.publish_live_session_item(
+            self.session_id, int(q1["id"]), publish_mode="individual"
+        )
+
+    def _submit_one(self) -> int:
+        self._begin_and_join(1)
+        published = self._publish_q_one()
+        prompt = self.school._prompt_for_live_item(published)
+        assert prompt is not None
+        sid = int(self.student_ids[0])
+        self.school.submit_live_prompt_response(
+            int(prompt["id"]), sid, {"choice": "A"}
+        )
+        self.school.flush_engagement_rev_bumps()
+        return sid
+
+    def _assert_payload_matches_card(self, sid: int) -> None:
+        card = self.school._live_student_card(
+            self.class_id, self.session_id, sid
+        )
+        payload = self.school.assemble_student_live_payload(
+            self.session_id, self.class_id, sid
+        )
+        card_tier = str(card.get("tier1") or "")
+        me = payload.get("me") or {}
+        payload_tier = str(me.get("engagement") or "")
+        self.assertEqual(payload_tier, card_tier)
+        self.assertIn("/", card_tier)
+        rev = int(payload.get("engagement_rev") if payload.get("engagement_rev") is not None else me.get("engagement_rev") or 0)
+        epoch = str(me.get("engagement_epoch") or payload.get("engagement_epoch") or "")
+        self.assertEqual(epoch, live_card_engagement_epoch(rev, payload_tier))
+        # Explore n/of matching the chip lands in #582 (MCK-608), not this
+        # branch's lesson_slides_explore.explore_payload, so it is skipped.
+
+    def test_end_live_class_session_payload_matches_live_card(self) -> None:
+        """After end_live_class_session, the student payload matches the card."""
+        sid = self._submit_one()
+        self.school.end_live_class_session(
+            self.session_id, record_participation=True
+        )
+        self.school.flush_engagement_rev_bumps()
+        self._assert_payload_matches_card(sid)
+
+    def test_celebrate_end_payload_matches_live_card(self) -> None:
+        """End Class celebration keeps the final tier1 on the student payload."""
+        sid = self._submit_one()
+        self.school.close_live_class_for_celebration(self.class_id)
+        self.school.flush_engagement_rev_bumps()
+        payload = self.school.assemble_student_live_payload(
+            self.session_id, self.class_id, sid
+        )
+        self.assertTrue(payload.get("celebrate"))
+        self._assert_payload_matches_card(sid)
+
+
+class Mck607CardRevStampTests(Mck607LiveFixture):
+    """Payload engagement_rev is the rev the card was built with."""
+
+    def _publish_q_one(self) -> dict[str, Any]:
+        items = self.school.ensure_live_session_items(self.session_id)
+        q1 = next(row for row in items if row["item_id"] == "q-one")
+        return self.school.publish_live_session_item(
+            self.session_id, int(q1["id"]), publish_mode="individual"
+        )
+
+    def test_interleaved_rev_bump_keeps_card_rev_with_tier(self) -> None:
+        """A bump after events are read must not stamp a newer rev on that tier."""
+        self._begin_and_join(1)
+        published = self._publish_q_one()
+        prompt = self.school._prompt_for_live_item(published)
+        assert prompt is not None
+        sid = int(self.student_ids[0])
+        self.school.submit_live_prompt_response(
+            int(prompt["id"]), sid, {"choice": "A"}
+        )
+        self.school.flush_engagement_rev_bumps()
+        # Warm the bundle so the next build is a real rebuild.
+        self.school._live_student_card(self.class_id, self.session_id, sid)
+        built_revs: list[int] = []
+        real_list = self.school.list_engagement_events
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            events = real_list(*args, **kwargs)
+            built_revs.append(read_session_engagement_rev(self.school, self.session_id))
+            try:
+                from live_engagement_rev import queue_engagement_rev_bump
+            except ImportError:
+                from lms.live_engagement_rev import queue_engagement_rev_bump
+            queue_engagement_rev_bump(self.school, self.session_id)
+            self.school.flush_engagement_rev_bumps()
+            return events
+
+        self.school.bump_live_card_cache(session_id=self.session_id, tier1=False)
+        with mock.patch.object(self.school, "list_engagement_events", wrapped):
+            payload = self.school.assemble_student_live_payload(
+                self.session_id, self.class_id, sid
+            )
+        self.assertTrue(built_revs)
+        card_rev = built_revs[0]
+        db_rev = read_session_engagement_rev(self.school, self.session_id)
+        self.assertGreater(db_rev, card_rev)
+        me = payload.get("me") or {}
+        payload_rev = int(
+            payload.get("engagement_rev")
+            if payload.get("engagement_rev") is not None
+            else me.get("engagement_rev") or 0
+        )
+        tier = str(me.get("engagement") or "")
+        self.assertEqual(payload_rev, card_rev)
+        self.assertEqual(
+            str(me.get("engagement_epoch") or payload.get("engagement_epoch") or ""),
+            live_card_engagement_epoch(payload_rev, tier),
+        )
+
+
+class Mck607CardAdoptFlightTests(Mck607LiveFixture):
+    """Foreign engagement_rev adoption is throttled and single-flight."""
+
+    def _foreign_bump(self) -> int:
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE live_class_sessions
+                SET engagement_rev = COALESCE(engagement_rev, 0) + 1
+                WHERE id = ?
+                """,
+                (self.session_id,),
+            )
+            self.school.conn.commit()
+        return read_session_engagement_rev(self.school, self.session_id)
+
+    def test_sixteen_threads_after_one_foreign_bump_rebuild_once(self) -> None:
+        """One foreign bump, 16 concurrent readers, one rebuild."""
+        self._begin_and_join(1)
+        sid = int(self.student_ids[0])
+        self.school._live_student_card(self.class_id, self.session_id, sid)
+        self.school._live_card_rebuilds = 0
+        self._foreign_bump()
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                self.school._live_student_card(self.class_id, self.session_id, sid)
+            except BaseException as exc:  # noqa: BLE001 — collect for the parent
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(int(getattr(self.school, "_live_card_rebuilds", 0)), 1)
+
+    def test_five_foreign_bumps_in_quarter_second_rebuild_once(self) -> None:
+        """The 1s adopt throttle keeps five close bumps to one rebuild."""
+        self._begin_and_join(1)
+        sid = int(self.student_ids[0])
+        self.school._live_student_card(self.class_id, self.session_id, sid)
+        self.school._live_card_rebuilds = 0
+        started = time.monotonic()
+        for _ in range(5):
+            self._foreign_bump()
+            self.school._live_student_card(self.class_id, self.session_id, sid)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(int(getattr(self.school, "_live_card_rebuilds", 0)), 1)
+
+
 class Mck607EngagementEpochTests(unittest.TestCase):
     """Client/server epoch guards for downward tier-1 paint."""
 
@@ -366,7 +543,11 @@ class Mck607StudentPortalSourceTests(unittest.TestCase):
         """Portal uses AbortController, 10s fetch cap, and retry abort."""
         js = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
         self.assertIn("AbortController", js)
-        self.assertIn("STUDENT_STATE_FETCH_MS = 10000", js)
+        self.assertIn("student_engagement_epoch.js", js)
+        self.assertIn("student_state_poll_mck607.js", js)
+        self.assertIn("STUDENT_STATE_FETCH_MS", js)
+        self.assertIn("createEngagementEpochGuard", js)
+        self.assertIn("armStudentStateAbort", js)
         reissue = js.split("function reissueStudentStateOnce()")[1].split(
             "if (window.__llovesLiveLinkOk"
         )[0]
