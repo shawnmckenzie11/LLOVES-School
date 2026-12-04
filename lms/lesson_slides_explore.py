@@ -763,8 +763,9 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
         chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
         if chip_totals is not None:
             earned, offered = chip_totals
-            # Chip tier-1 already includes vote bonuses. Board poll credit
-            # stays on the course column and is not added to Explore.
+            # Explore = chip at End (in-class board credit included)
+            # + teacher cell edits. Post-class board credit stays on
+            # the course column and is not added here.
             part_n = float(earned) + cell_delta
             part_of = int(offered)
         else:

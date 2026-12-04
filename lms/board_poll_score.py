@@ -926,6 +926,14 @@ def live_card_bonus(
     adds that value only when the log missed it, plus the teacher's
     up/down steps.
 
+    After End, only board_poll_credit rows whose updated_at is at or
+    before the session's ended_at count. The table has no created_at
+    or session_id; updated_at is the only timestamp that can tell
+    in-class credit from a later course-column grant on the same
+    run_key. A row written in class and UPSERTed again after End will
+    have its updated_at moved past ended_at and will drop off the
+    ended chip and Explore.
+
     Args:
         school: Open school database.
         session_id: ``live_class_sessions.id``.
@@ -939,13 +947,19 @@ def live_card_bonus(
     if not run_key:
         return 0
     with school._lock:
+        session = school.conn.execute(
+            "SELECT ended_at FROM live_class_sessions WHERE id = ?",
+            (int(session_id),),
+        ).fetchone()
+        ended_at = str(session["ended_at"] or "").strip() if session is not None else ""
         stored = school.conn.execute(
             """
             SELECT prompt_id, worth, completed, delta
             FROM board_poll_credit
             WHERE run_key = ? AND student_id = ?
+              AND (? = '' OR updated_at <= ?)
             """,
-            (run_key, int(student_id)),
+            (run_key, int(student_id), ended_at, ended_at),
         ).fetchall()
     if not stored:
         return 0

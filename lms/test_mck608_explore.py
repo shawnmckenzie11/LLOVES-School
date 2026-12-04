@@ -366,57 +366,68 @@ class Mck608ExploreTests(VotePickerFixture):
             )
         self.assertEqual(left, 0)
 
-    def test_explore_omits_course_board_credit_but_weekly_includes_it(self) -> None:
-        """Per-run Explore stays on the chip; the course column adds board poll credit."""
-        from board_poll_score import module_adjustment
+    def _after_ended_at(self) -> str:
+        """ISO stamp one second after this session's ended_at."""
+        from datetime import datetime, timedelta
+
+        row = self.school.get_live_session(self.session_id)
+        ended = str(row["ended_at"] or "").strip()
+        end_dt = datetime.fromisoformat(ended)
+        return (end_dt + timedelta(seconds=1)).replace(microsecond=0).isoformat()
+
+    def test_in_class_teacher_step_stays_on_ended_chip_and_explore(self) -> None:
+        """Explore = chip at End (in-class board credit included) + cell edits.
+
+        A teacher +1 step during the session makes the chip 2/1 at End
+        and Explore 2/1.
+        """
+        from board_poll_score import adjust
 
         self._use_real_session()
-        self._add({"type": "mc", "text": "Quick", "options": ["1", "2", "3", "4"], "correct_index": 0})
-        mc_prompt, mc_live = self._publish("Quick")
-        self.school.submit_live_prompt_response(mc_prompt, self.ids[0], {"choice": "A"})
-        self.school.close_live_session_item(self.session_id, mc_live)
+        self._add(
+            {
+                "type": "poll",
+                "text": "Board step",
+                "page_number": 1,
+                "stage": "round",
+                "answer_with": "board",
+                "save_to_bank": False,
+                "live_points": 1,
+            }
+        )
+        prompt_id, live_id = self._publish("Board step")
+        self.school.append_question_board_ops(
+            self.session_id,
+            prompt_id,
+            self.ids[0],
+            [
+                {"type": "stroke_add", "id": "s1", "points": [[0.2, 0.2], [0.4, 0.5]]},
+                {"type": "stroke_end", "id": "s1"},
+            ],
+        )
+        raised = adjust(self.school, self.session_id, prompt_id, self.ids[0], 1)
+        self.assertEqual(int(raised["earned"]), 2)
+        self.school.close_live_session_item(self.session_id, live_id)
         self.school.end_live_class_session(self.session_id, record_participation=True)
+        self.school.bump_live_card_cache()
         key = self._run_key()
         sid = self.ids[0]
-        mod = "M1"
-        with self.school._lock:
-            item = self.school.conn.execute(
-                "SELECT question_key FROM participation_items WHERE class_id = ? AND run_key = ? LIMIT 1",
-                (self.class_id, key),
-            ).fetchone()
-            prompt = self.school.conn.execute(
-                "SELECT id FROM live_session_prompts WHERE live_session_id = ? LIMIT 1",
-                (self.session_id,),
-            ).fetchone()
-            self.school.conn.execute(
-                """
-                INSERT INTO board_poll_credit (
-                    run_key, question_key, prompt_id, student_id, worth, delta, completed, updated_at
-                )
-                VALUES (?, ?, ?, ?, 1, 1, 1, '2026-12-01T12:00:00')
-                """,
-                (key, str(item["question_key"]), int(prompt["id"]), sid),
-            )
-            self.school.conn.commit()
-        self.school.bump_live_card_cache()
-        payload = explore.explore_payload(self.school, self.class_id, key)
-        row = next(s for s in payload["students"] if s["student_id"] == sid)
         card = self.school._live_student_card(self.class_id, self.session_id, sid)
         chip_n, chip_of = explore._parse_tier1_parts(str(card.get("tier1") or "0/0"))
-        qs = explore.run_questions(self.school, self.class_id, key)
-        cells = explore.read_run_cells(
-            self.school, self.class_id, key, student_ids=[sid], questions=qs
-        )
-        delta = explore.run_graded_cell_participation_delta(cells, qs, sid)
-        self.assertAlmostEqual(float(row["participation"]["n"]), chip_n + delta, places=2)
-        self.assertEqual(int(row["participation"]["of"]), chip_of)
-        credit = float(module_adjustment(self.school, self.class_id, mod, sid))
-        self.assertGreater(credit, 0)
-        weekly = float(self.school.participation_student_module_answered(self.class_id, mod, sid))
-        self.assertGreater(weekly, chip_n + delta)
+        self.assertAlmostEqual(chip_n, 2.0, places=2)
+        self.assertEqual(chip_of, 1)
+        payload = explore.explore_payload(self.school, self.class_id, key)
+        row = next(s for s in payload["students"] if s["student_id"] == sid)
+        self.assertAlmostEqual(float(row["participation"]["n"]), 2.0, places=2)
+        self.assertEqual(int(row["participation"]["of"]), 1)
 
-    def test_board_poll_credit_leaves_explore_at_chip(self) -> None:
-        """Ended 1/1 run: a +1 board_poll_credit leaves Explore at 1/1; weekly goes to 2."""
+    def test_post_class_board_credit_stays_on_course_column(self) -> None:
+        """Post-class credit is course-column only; the ended chip and Explore stay put.
+
+        QA repro: after End, a +1 board_poll_credit with updated_at after
+        ended_at leaves the chip and Explore at 1/1 while weekly and the
+        course column move by 1.
+        """
         self._use_real_session()
         self._add({"type": "mc", "text": "2+2", "options": ["1", "2", "3", "4"], "correct_index": 3})
         mc_prompt, mc_live = self._publish("2+2")
@@ -429,6 +440,7 @@ class Mck608ExploreTests(VotePickerFixture):
         chip_n, chip_of = explore._parse_tier1_parts(str(card.get("tier1") or "0/0"))
         self.assertAlmostEqual(chip_n, 1.0, places=2)
         self.assertEqual(chip_of, 1)
+        later = self._after_ended_at()
         with self.school._lock:
             item = self.school.conn.execute(
                 "SELECT question_key FROM participation_items WHERE class_id = ? AND run_key = ? LIMIT 1",
@@ -443,9 +455,9 @@ class Mck608ExploreTests(VotePickerFixture):
                 INSERT INTO board_poll_credit (
                     run_key, question_key, prompt_id, student_id, worth, delta, completed, updated_at
                 )
-                VALUES (?, ?, ?, ?, 1, 1, 1, '2026-12-01T12:00:00')
+                VALUES (?, ?, ?, ?, 1, 1, 1, ?)
                 """,
-                (key, str(item["question_key"]), int(prompt["id"]), sid),
+                (key, str(item["question_key"]), int(prompt["id"]), sid, later),
             )
             self.school.conn.commit()
         self.school.bump_live_card_cache()
