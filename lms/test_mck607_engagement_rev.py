@@ -407,6 +407,17 @@ class Mck607CardAdoptFlightTests(Mck607LiveFixture):
         self.assertLess(elapsed, 1.0)
         self.assertEqual(int(getattr(self.school, "_live_card_rebuilds", 0)), 1)
 
+    def test_local_cache_bump_rebuilds_inside_adopt_window(self) -> None:
+        """A same-process score write is not throttled as a foreign adopt."""
+        self._begin_and_join(1)
+        sid = int(self.student_ids[0])
+        self.school._live_student_card(self.class_id, self.session_id, sid)
+        self.school._live_card_rebuilds = 0
+        self.school.bump_live_card_cache(session_id=self.session_id, tier1=True)
+        self.school.flush_engagement_rev_bumps()
+        self.school._live_student_card(self.class_id, self.session_id, sid)
+        self.assertEqual(int(getattr(self.school, "_live_card_rebuilds", 0)), 1)
+
 
 class Mck607EngagementEpochTests(unittest.TestCase):
     """Client/server epoch guards for downward tier-1 paint."""

@@ -4223,7 +4223,9 @@ class LovesDB:
             found = slot[5].get(who)
             if found is not None:
                 return found
-        foreign = slot is not None and live_rev > int(slot[1])
+        # A local score write already bumped _live_card_gen. Only a same-gen
+        # higher rev is a cross-worker bump and belongs in the 1s adopt floor.
+        foreign = slot is not None and slot[0] == gen and live_rev > int(slot[1])
         if foreign and not adopt_foreign_engagement_rev(
             self,
             sid_session,
