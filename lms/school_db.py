@@ -4193,6 +4193,7 @@ class LovesDB:
             "engagement_rev": 0,
         }
         with self._live_card_session_lock(sid_session):
+            gen_retries = 0
             while True:
                 gen = int(getattr(self, "_live_card_gen", 0))
                 card = self._live_student_card_locked(
@@ -4207,6 +4208,13 @@ class LovesDB:
                     empty,
                 )
                 if int(getattr(self, "_live_card_gen", 0)) == gen:
+                    return card
+                gen_retries += 1
+                if gen_retries >= 3:
+                    logger.warning(
+                        "live student card gen advanced %s times; returning last build",
+                        gen_retries,
+                    )
                     return card
 
     def _live_student_card_locked(
@@ -46151,29 +46159,42 @@ class SchoolDB(LovesDB):
                 )
             skipped_ids = self._skipped_ids_for_live_item(int(item["id"]))
             if not any(int(response["submit_count"] or 0) > 0 for response in responses):
-                if skipped_ids:
-                    on_item = {sid for ids in live_members.values() for sid in ids}
-                    for student_id in sorted(skipped_ids & on_item):
+                earned_none = 0
+                for response in responses:
+                    team_id = int(response["team_id"])
+                    _earned_pts, offered_none = self._group_engagement_points(
+                        kind, stored, response
+                    )
+                    for student_id, row_earned, row_possible in team_member_engagement_rows(
+                        team_member_ids=live_members.get(team_id, []),
+                        skipped_ids=skipped_ids,
+                        engaged_member_ids=[],
+                        submitted=False,
+                        earned=earned_none,
+                        possible=offered_none,
+                    ):
                         self.conn.execute(
                             """
                             INSERT OR IGNORE INTO group_engagement (
                                 class_id, run_key, question_key, student_id,
                                 earned, possible, source, recorded_at
-                            ) VALUES (?, ?, ?, ?, 0, 1, 'live', ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'live', ?)
                             """,
                             (
                                 class_id,
                                 run_key,
                                 question_key,
                                 int(student_id),
+                                int(row_earned),
+                                int(row_possible),
                                 now,
                             ),
                         )
-                    wrote = True
-                if kind == "numeric":
-                    stored_catalogue = dict(payload)
-                    if placement and not stored_catalogue.get("placement_key"):
-                        stored_catalogue["placement_key"] = placement
+                        wrote = True
+                if kind:
+                    catalogue_stored = dict(stored)
+                    if placement and not catalogue_stored.get("placement_key"):
+                        catalogue_stored["placement_key"] = placement
                     self.conn.execute(
                         """
                         INSERT INTO group_engagement_items (
@@ -46192,7 +46213,7 @@ class SchoolDB(LovesDB):
                             question_key,
                             module,
                             slot,
-                            json.dumps(stored_catalogue),
+                            json.dumps(catalogue_stored),
                             kind,
                             now,
                         ),
@@ -46247,6 +46268,7 @@ class SchoolDB(LovesDB):
                     else:
                         engaged = member_ids_from_json(raw_members)
                 earned, _offered = self._group_engagement_points(kind, stored, response)
+                engaged_ids = {int(raw) for raw in engaged}
                 for student_id, row_earned, row_possible in team_member_engagement_rows(
                     team_member_ids=live_members.get(team_id, []),
                     skipped_ids=skipped_ids,
@@ -46255,7 +46277,9 @@ class SchoolDB(LovesDB):
                     earned=earned,
                     possible=_offered,
                 ):
-                    if int(student_id) in skipped_ids:
+                    if int(student_id) in skipped_ids and (
+                        not submitted or int(student_id) not in engaged_ids
+                    ):
                         self.conn.execute(
                             """
                             INSERT OR IGNORE INTO group_engagement (
@@ -46282,22 +46306,18 @@ class SchoolDB(LovesDB):
                         ) VALUES (?, ?, ?, ?, ?, ?, 'live', ?)
                         ON CONFLICT(class_id, run_key, question_key, student_id)
                         DO UPDATE SET
-                            earned = CASE
-                                WHEN group_engagement.source = 'live_submit'
-                                THEN excluded.earned
-                                ELSE group_engagement.earned
-                            END,
-                            possible = CASE
-                                WHEN group_engagement.source = 'live_submit'
-                                THEN excluded.possible
-                                ELSE group_engagement.possible
-                            END,
+                            earned = MAX(group_engagement.earned, excluded.earned),
+                            possible = MAX(group_engagement.possible, excluded.possible),
                             source = CASE
+                                WHEN excluded.earned > group_engagement.earned
+                                THEN excluded.source
                                 WHEN group_engagement.source = 'live_submit'
                                 THEN 'live'
                                 ELSE group_engagement.source
                             END,
                             recorded_at = CASE
+                                WHEN excluded.earned > group_engagement.earned
+                                THEN excluded.recorded_at
                                 WHEN group_engagement.source = 'live_submit'
                                 THEN excluded.recorded_at
                                 ELSE group_engagement.recorded_at

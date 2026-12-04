@@ -104,9 +104,10 @@ def team_member_engagement_rows(
 ) -> list[tuple[int, int, int]]:
     """Per-student earned and possible for one team on one group question.
 
-    Skipped students always count ``0`` on ``SKIP_OFFERED`` (0/1), including
-    when the team sent a no-check rank bonus. Non-skipped members who were on
-    the send snapshot earn ``earned`` / ``possible``. An unsubmitted team
+    Students skipped before any send count ``0`` on ``SKIP_OFFERED`` (0/1).
+    A student on the send snapshot still earns ``earned`` / ``possible`` even
+    if they were skipped later (earned never goes down). Non-skipped members
+    who were not on the snapshot but the team sent get zero with full offered. An unsubmitted team
     offers ``possible`` with zero earned for every member still on the roster.
 
     Args:
@@ -122,7 +123,7 @@ def team_member_engagement_rows(
     offered = int(possible if possible else MC_POSSIBLE)
     rows: list[tuple[int, int, int]] = []
     for sid in members:
-        if sid in skipped_ids:
+        if sid in skipped_ids and not (submitted and sid in engaged):
             rows.append((sid, 0, SKIP_OFFERED))
             continue
         if not submitted:

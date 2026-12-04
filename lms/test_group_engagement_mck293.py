@@ -54,6 +54,17 @@ class PointRuleTests(unittest.TestCase):
         )
         self.assertEqual(rows, [(1, 2, 1), (2, 0, 1), (3, 2, 1)])
 
+    def test_skip_after_send_snapshot_still_earns(self) -> None:
+        rows = team_member_engagement_rows(
+            team_member_ids=[1, 2, 3],
+            skipped_ids={2},
+            engaged_member_ids=[1, 2, 3],
+            submitted=True,
+            earned=1,
+            possible=1,
+        )
+        self.assertEqual(rows, [(1, 1, 1), (2, 1, 1), (3, 1, 1)])
+
     def test_bonus_only_without_the_check(self) -> None:
         self.assertEqual(send_earned(keyed=True, all_correct=True, check_used=False), 2)
         self.assertEqual(send_earned(keyed=True, all_correct=True, check_used=True), 1)
@@ -404,13 +415,13 @@ class GroupEngagementTests(ChallengeHarness):
             ).fetchall()
         return [str(row["question_key"]) for row in found]
 
-    def test_a_question_nobody_sent_writes_no_rows(self) -> None:
-        """A published rank with zero sends is not a counted question."""
+    def test_a_question_nobody_sent_writes_zero_of_one_for_present_members(self) -> None:
+        """A published rank with zero sends still stores 0/1 for every present member."""
         quiet = self._open()
         key = self._question_key(quiet)
         self._end()
-        self.assertEqual(self._rows(), {})
-        self.assertNotIn(key, self._item_keys())
+        self._assert_team(key, TEAM_A, 0)
+        self._assert_team(key, TEAM_B, 0)
 
     def test_one_team_sending_still_scores_the_other_zero(self) -> None:
         """When any team sends, members who did not send still store 0/1."""
@@ -422,10 +433,9 @@ class GroupEngagementTests(ChallengeHarness):
         self._end()
         self._assert_team(sent_key, TEAM_A, 2)
         self._assert_team(sent_key, TEAM_B, 0)
-        rows = self._rows()
-        for sid in self._ids(TEAM_A + TEAM_B):
-            self.assertNotIn((sid, quiet_key), rows)
-        self.assertEqual(self._item_keys(), [sent_key])
+        self._assert_team(quiet_key, TEAM_A, 0)
+        self._assert_team(quiet_key, TEAM_B, 0)
+        self.assertIn(sent_key, self._item_keys())
 
 
 if __name__ == "__main__":
