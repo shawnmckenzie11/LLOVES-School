@@ -40,7 +40,7 @@ class StudentQuestionUxTests(unittest.TestCase):
         card = css.split(".student-live-card.student-floating-pane {")[1].split("}")[0]
         self.assertIn("width: auto", card)
         self.assertNotIn("min(22rem", card)
-        self.assertIn(".student-live-card:not(.is-closed) .student-live-dismiss", css)
+        self.assertNotIn(".student-live-card:not(.is-closed) .student-live-dismiss", css)
 
     def test_cards_number_and_dock_in_push_order(self) -> None:
         """The header, the right-hand dock, and teacher-minimized bars use Q labels."""
@@ -60,7 +60,7 @@ class StudentQuestionUxTests(unittest.TestCase):
         self.assertIn('status === "closed"', paint)
         minimize = paint.split("const minimizeControl =")[1].split("return `<article")[0]
         self.assertIn('aria-label="Minimize"', minimize)
-        self.assertIn('status === "closed"', minimize)
+        self.assertNotIn('status === "closed"', minimize)
         dock = portal.split("function paintQuestionDock(")[1].split(
             "function promptAsLifecycleItem("
         )[0]
@@ -74,7 +74,9 @@ class StudentQuestionUxTests(unittest.TestCase):
         click = portal.split('closest("[data-dismiss-live-card]")')[1].split(
             "const parentPick"
         )[0]
-        self.assertIn('dataset.liveCardStatus !== "closed"', click)
+        self.assertIn("minimizeLiveQuestion", click)
+        self.assertNotIn('dataset.liveCardStatus !== "closed"', click)
+        self.assertNotIn('liveCardStatus === "closed"', click)
 
     def test_bars_are_blue_until_the_correct_one(self) -> None:
         """Teacher and student graphs share the blue fill and the green correct bar."""

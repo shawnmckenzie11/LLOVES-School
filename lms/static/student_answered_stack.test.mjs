@@ -143,4 +143,20 @@ assert.deepEqual(twoSplit.onScreen.map((row) => row.id), [1, 2]);
 assert.deepEqual(twoSplit.stack.map((row) => row.id), []);
 assert.equal(twoSplit.openMinimizedUnanswered, false);
 
+// An open board must stay up, but a teacher-minimized MC still goes in the list.
+const boardPlusMinimized = [
+  { id: 1, status: "active", content: { type: "mc" }, students_minimized: true },
+  { id: 2, status: "active", content: { answer_with: "board" } },
+];
+const boardLiveSplit = partitionAnsweredStack(boardPlusMinimized, 2, hasAnswered, reopened);
+const boardLiveFinal = finalizeAnsweredStack(boardLiveSplit, {
+  hasAnswered,
+  liveBoardOpen: true,
+  visibleOpen: boardPlusMinimized,
+  focusId: 2,
+  reopenedMinimized: reopened,
+});
+assert.deepEqual(boardLiveFinal.onScreen.map((row) => row.id), [2]);
+assert.deepEqual(boardLiveFinal.stack.map((row) => row.id), [1]);
+
 console.log("ok");

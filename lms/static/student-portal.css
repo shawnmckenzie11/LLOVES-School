@@ -1245,11 +1245,6 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
   color: #f5c518;
 }
 
-/* MCK-495: a student cannot minimize a question until the teacher closes it. */
-.student-live-card:not(.is-closed) .student-live-dismiss {
-  display: none;
-}
-
 .student-live-qnum {
   flex: 0 0 auto;
   letter-spacing: 0.06em;

@@ -126,6 +126,7 @@ export function writeAnsweredStackExpanded(open, runKey) {
  *
  * A live open board stays on screen. A lone answered MC is not pulled back.
  * Closed Show-your-work boards may stay on screen so the ink remains visible.
+ * An open board does not pull answered, closed, or still-minimized items back.
  *
  * @param {{onScreen: any[], stack: any[], openMinimizedUnanswered: boolean}} split
  * @param {{liveBoardOpen?: boolean, visibleOpen?: any[], focusId?: number, hasAnswered?: (row: any) => boolean, keepOnScreen?: (row: any) => boolean, reopenedMinimized?: Set<string>}} [options]
@@ -139,16 +140,33 @@ export function finalizeAnsweredStack(split, options = {}) {
   const focusId = Number(options.focusId) || 0;
   let stacked = Array.isArray(split?.onScreen) ? split.onScreen.slice() : [];
   let stackForPill = Array.isArray(split?.stack) ? split.stack.slice() : [];
+  const reopened = options.reopenedMinimized instanceof Set ? options.reopenedMinimized : new Set();
+  const belongsInList = (item) => {
+    const minimized =
+      Boolean(item?.students_minimized) &&
+      !reopened.has(String(item?.id || ""));
+    const answered = hasAnswered(item);
+    const status = String(item?.status || "active");
+    return minimized || answered || status === "closed";
+  };
   if (liveBoardOpen) {
-    stacked = visibleOpen.slice();
+    // Keep the open board (and other open unanswered cards) up, but do
+    // not pull answered, closed, or still-minimized items back on screen.
+    stacked = visibleOpen.filter((item) => !belongsInList(item));
     const onScreenIds = new Set(stacked.map((item) => String(item?.id || "")));
-    stackForPill = stackForPill.filter((item) => !onScreenIds.has(String(item?.id || "")));
+    const reserved = new Set(stackForPill.map((item) => String(item?.id || "")));
+    stackForPill = [
+      ...stackForPill.filter((item) => !onScreenIds.has(String(item?.id || ""))),
+      ...visibleOpen.filter((item) => {
+        const id = String(item?.id || "");
+        return Boolean(id) && belongsInList(item) && !onScreenIds.has(id) && !reserved.has(id);
+      }),
+    ];
   } else if (!stacked.length && stackForPill.length) {
     const hasOpenUnanswered = stackForPill.some(
       (item) => String(item?.status || "") !== "closed" && !hasAnswered(item)
     );
     if (hasOpenUnanswered) {
-      const reopened = options.reopenedMinimized instanceof Set ? options.reopenedMinimized : new Set();
       const focusRow = stackForPill.find((item) => (Number(item.id) || 0) === focusId);
       const stillMinimized =
         Boolean(focusRow?.students_minimized) &&
