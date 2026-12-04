@@ -476,6 +476,14 @@ class GroupCatchupTypesTests(ChallengeHarness):
         self.assertEqual(after, before + 1)
         self.assertNotIn((ben, key), self._rows())
 
+    def test_rank_catchup_card_moves_placed_items_out_of_the_pool(self) -> None:
+        """MCK-614: the shared rank card (group and individual) hides placed options."""
+        js = (LMS_DIR / "static" / "catchup.js").read_text(encoding="utf-8")
+        self.assertIn("button.hidden = true;", js)
+        self.assertIn("pool.hidden = ready;", js)
+        self.assertIn('remove.setAttribute("aria-label", "Remove");', js)
+        self.assertIn('question?.group_rank || liveKind === "rank"', js)
+
     def test_group_catchup_phone_presence_saves_and_is_refused_after_submit(self) -> None:
         """Phone points and Clear persist on a Group catch-up board.
 

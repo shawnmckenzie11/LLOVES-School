@@ -167,7 +167,8 @@ function cardAnswer(card) {
 }
 
 /**
- * Tap a rank option into the next spot, or tap it again to take it out.
+ * Tap a rank option into the next spot. A placed option leaves the pool;
+ * tapping its row (or its x) puts it back. The pool hides once full.
  * Reset clears the order. Submit stays off until every option has a spot.
  * @param {Element} card
  * @param {Element | null} button Option tapped, or null to reset.
@@ -177,21 +178,31 @@ function toggleCatchupRank(card, button) {
   if (!list) return;
   if (!button) {
     list.replaceChildren();
-    card.querySelectorAll("[data-catchup-rank]").forEach((btn) => btn.classList.remove("is-selected"));
+    card.querySelectorAll("[data-catchup-rank]").forEach((btn) => {
+      btn.hidden = false;
+    });
   } else {
     const id = button.getAttribute("data-catchup-rank") || "";
     const existing = list.querySelector(`[data-catchup-rank-id="${CSS.escape(id)}"]`);
     if (existing) {
       existing.remove();
-      button.classList.remove("is-selected");
+      button.hidden = false;
     } else {
       const row = document.createElement("li");
       row.setAttribute("data-catchup-rank-id", id);
       const badge = document.createElement("span");
       badge.className = "catchup-rank-badge";
-      row.append(badge, document.createTextNode(button.textContent || ""));
+      const label = document.createElement("span");
+      label.className = "catchup-rank-label";
+      label.textContent = button.textContent || "";
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "catchup-rank-remove";
+      remove.setAttribute("aria-label", "Remove");
+      remove.textContent = "×";
+      row.append(badge, label, remove);
       list.appendChild(row);
-      button.classList.add("is-selected");
+      button.hidden = true;
     }
   }
   list.querySelectorAll(".catchup-rank-badge").forEach((badge, index) => {
@@ -199,6 +210,8 @@ function toggleCatchupRank(card, button) {
   });
   const need = Number(card.querySelector("[data-catchup-rank-n]")?.getAttribute("data-catchup-rank-n")) || 0;
   const ready = list.querySelectorAll("[data-catchup-rank-id]").length === need && need > 0;
+  const pool = card.querySelector(".catchup-rank-options");
+  if (pool instanceof HTMLElement) pool.hidden = ready;
   const submit = card.querySelector("[data-live-submit]");
   if (submit instanceof HTMLButtonElement) submit.disabled = !ready;
 }
@@ -268,7 +281,12 @@ function mountCatchup() {
     const target = event.target instanceof Element ? event.target : null;
     const card = target?.closest(".student-live-card");
     if (!card) return;
-    const rankPick = target.closest("[data-catchup-rank]");
+    const placed = target.closest("[data-catchup-rank-id]");
+    const rankPick = placed
+      ? card.querySelector(
+          `[data-catchup-rank="${CSS.escape(placed.getAttribute("data-catchup-rank-id") || "")}"]`
+        )
+      : target.closest("[data-catchup-rank]");
     if (rankPick || target.closest("[data-catchup-rank-reset]")) {
       toggleCatchupRank(card, rankPick);
       return;

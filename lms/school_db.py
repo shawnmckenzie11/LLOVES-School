@@ -52041,31 +52041,22 @@ class SchoolDB(LovesDB):
         return {"t1": t1, "t2": t2, "t3": t3}
 
     def _catchup_group_tier_cell(self, class_id: int, student_id: int, run_key: str) -> str:
-        """MCK-614 Group cell: Explore's stored sum over the run's group items.
+        """MCK-614 Group cell: the student's Explore ``earned/possible`` for the run.
 
-        Earned is the same ``group_engagement_fractions`` total Explore
-        shows, with 2/1 rank bonuses as stored. N counts
-        ``group_engagement_items`` so a student with no rows reads 0/N.
-        Returns "" when the run has no group items. Read-only.
+        Reuses ``group_engagement_fractions`` as is, so the cell matches
+        Explore, with 2/1 rank bonuses as stored. A student with no rows
+        reads ``0/N``, N being the largest possible any student has in the
+        run (catalogue-only items with no scored rows are not counted).
+        Returns "" when nobody has a scored group row. Read-only.
         """
         if not run_key:
             return ""
-        with self._lock:
-            offered = int(
-                self.conn.execute(
-                    """
-                    SELECT COUNT(*) AS n FROM group_engagement_items
-                    WHERE class_id = ? AND run_key = ?
-                    """,
-                    (int(class_id), run_key),
-                ).fetchone()["n"]
-            )
-        if offered <= 0:
-            return ""
-        text = self.group_engagement_fractions(int(class_id), run_key=run_key).get(
-            int(student_id), "0/0"
-        )
-        return f"{text.split('/', 1)[0]}/{offered}"
+        fractions = self.group_engagement_fractions(int(class_id), run_key=run_key)
+        own = fractions.get(int(student_id))
+        if own:
+            return own
+        offered = max((int(text.split("/", 1)[1]) for text in fractions.values()), default=0)
+        return f"0/{offered}" if offered > 0 else ""
 
     def _catchup_board_feedback(
         self, link: dict[str, Any], student_id: int, item_id: int, question_key: str
