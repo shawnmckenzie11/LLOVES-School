@@ -2389,7 +2389,7 @@ class _BoardStore:
             ]
         else:
             ops = sanitize_board_image_ops(
-                list(ops), int(class_id), str(run_key), str(board_key)
+                list(ops), int(class_id), str(run_key), str(board_key), owner=str(owner or "")
             )
         prepared: list[dict[str, Any]] = []
         for raw in ops:

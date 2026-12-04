@@ -1116,12 +1116,12 @@ def _cap_text(raw: Any) -> str:
 def contributor_ids(rows: list[dict[str, Any]], *, board_key: str = "") -> set[int]:
     """Roster ids with visible student ink on one board.
 
-    Teacher ink does not count. Equations count. Pictures count on solo
-    boards only; team boards ignore pictures for Submit and credit.
+    Teacher ink does not count. Strokes, text, and equations count.
+    Board pictures are not included (same as main).
 
     Args:
         rows: Stored rows for one board.
-        board_key: ``team:`` or ``solo:`` suffix rules for pictures.
+        board_key: Optional ``team:`` or ``solo:`` hint for callers.
     """
     from board_contribution import folded_contributor_ids
     from board_ops import fold_one_board
@@ -1134,8 +1134,6 @@ def contributor_ids(rows: list[dict[str, Any]], *, board_key: str = "") -> set[i
             if candidate:
                 key = candidate
                 break
-    if not key:
-        key = "solo:0"
     return folded_contributor_ids(view, key)
 
 
@@ -1666,16 +1664,20 @@ def submit_live_board(
             size = copy_byte_size(copy)
             if size > COPY_CAP_BYTES:
                 raise QuestionBoardError(SIZE_LINE, 413)
+            try:
+                from board_contribution import board_rows_meet_submit_requirements
+            except ImportError:
+                from lms.board_contribution import board_rows_meet_submit_requirements
+            if not board_rows_meet_submit_requirements(
+                rows,
+                board_key,
+                seq,
+                copy,
+                typed_text=typed,
+                answer_with=mode,
+            ):
+                raise QuestionBoardError(EMPTY_LINE, 400)
             strokes = copy.get("strokes") or []
-            labels = copy.get("texts") or []
-            board_image = copy.get("board_image")
-            has_image = isinstance(board_image, dict) and str(
-                board_image.get("url") or ""
-            ).strip()
-            if not strokes and not labels and not typed.strip() and not has_image:
-                raise QuestionBoardError(EMPTY_LINE, 400)
-            if mode == "board" and not strokes and not labels and not has_image:
-                raise QuestionBoardError(EMPTY_LINE, 400)
             prior = school.conn.execute(
                 """
                 SELECT submitted_at, board_seq, student_edit_unlocked
@@ -2370,17 +2372,18 @@ def append_question_board_ops(
     except ImportError:
         from lms.board_contribution import refuse_team_board_image_writes
     try:
-        refuse_team_board_image_writes(str(board_key), scrubbed)
+        who_gate = "teacher" if owner == "teacher" else str(int(student_id))
+        refuse_team_board_image_writes(str(board_key), scrubbed, owner=who_gate)
     except ValueError as exc:
         raise QuestionBoardError(str(exc), 400) from exc
     try:
         from board_student_images import BoardImageMissing, sanitize_board_image_ops
     except ImportError:
         from lms.board_student_images import BoardImageMissing, sanitize_board_image_ops
-    cleaned = sanitize_board_image_ops(
-        scrubbed, int(_session["class_id"]), str(run_key), str(board_key)
-    )
     who = "teacher" if owner == "teacher" else str(int(student_id))
+    cleaned = sanitize_board_image_ops(
+        scrubbed, int(_session["class_id"]), str(run_key), str(board_key), owner=who
+    )
     try:
         saved = school.append_live_board_ops(
             int(session_id),
@@ -3176,13 +3179,24 @@ def submit_catchup_board(
         raise QuestionBoardError(SIZE_LINE, 413)
     if _copy_is_submitted(school, int(link["class_id"]), run_key, board_key):
         raise QuestionBoardError(LOCKED_LINE, 409)
-    strokes = copy.get("strokes") or []
-    labels = copy.get("texts") or []
-    if not strokes and not labels and not typed.strip():
+    try:
+        from board_contribution import board_rows_meet_submit_requirements
+    except ImportError:
+        from lms.board_contribution import board_rows_meet_submit_requirements
+    mode = answer_with_of(payload)
+    if not board_rows_meet_submit_requirements(
+        rows,
+        board_key,
+        seq,
+        copy,
+        typed_text=typed,
+        answer_with=mode,
+    ):
         raise QuestionBoardError(EMPTY_LINE, 400)
+    strokes = copy.get("strokes") or []
     now = _now_stamp(school)
     pointer = answer_pointer(
-        answer_with=answer_with_of(payload),
+        answer_with=mode,
         text=typed,
         board_key=board_key,
         board_seq=seq,
@@ -3332,9 +3346,20 @@ def submit_group_catchup_board(
     size = copy_byte_size(copy)
     if size > COPY_CAP_BYTES:
         raise QuestionBoardError(SIZE_LINE, 413)
-    strokes = copy.get("strokes") or []
-    labels = copy.get("texts") or []
-    if not strokes and not labels and not typed.strip():
+    try:
+        from board_contribution import board_rows_meet_submit_requirements
+    except ImportError:
+        from lms.board_contribution import board_rows_meet_submit_requirements
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    mode = answer_with_of(payload) if payload else str(item.get("prompt_kind") or "board")
+    if not board_rows_meet_submit_requirements(
+        rows,
+        board_key,
+        seq,
+        copy,
+        typed_text=typed,
+        answer_with=mode,
+    ):
         raise QuestionBoardError(EMPTY_LINE, 400)
     now = _now_stamp(school)
     with school._lock:

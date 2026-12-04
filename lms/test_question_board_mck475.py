@@ -324,6 +324,64 @@ class QuestionBoardSubmitLockTests(unittest.TestCase):
         self.assertEqual(blocked.status_code, 400, blocked.get_json())
         self.assertEqual((blocked.get_json() or {}).get("error"), TEAM_BOARD_IMAGE_LINE)
 
+
+    def test_teacher_may_remove_legacy_team_board_image(self) -> None:
+        """Students stay read-only on team pictures; teachers may clear legacy images."""
+        prompt_id = self._add("Legacy team image", group=True)
+        view = self.school.read_student_question_board(
+            self.session_id, prompt_id, self.ids[0]
+        )
+        board_key = str(view["board_key"])
+        run_key = str(view["run_key"])
+        solo_id = self._add("Donor solo")
+        phone = self._phone(0)
+        uploaded = phone.post(
+            f"/api/student/question-board/{solo_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.get_json())
+        url = str((uploaded.get_json() or {}).get("image_url") or "")
+        self.school.boards.append_ops(
+            run_key,
+            board_key,
+            owner=str(self.ids[0]),
+            ops=[
+                {
+                    "type": "board_image_set",
+                    "id": "board-image",
+                    "url": url,
+                    "x": 0.1,
+                    "y": 0.1,
+                    "w": 0.3,
+                    "h": 0.2,
+                }
+            ],
+        )
+        before = self.school.read_student_question_board(
+            self.session_id, prompt_id, self.ids[0]
+        )
+        self.assertTrue(str((before.get("canvas_view") or {}).get("board_image") or {}).strip() or before.get("canvas_view", {}).get("board_image"))
+        self.school.append_question_board_ops(
+            self.session_id,
+            prompt_id,
+            0,
+            [{"type": "board_image_remove", "id": "board-image"}],
+            owner="teacher",
+            board_key=board_key,
+        )
+        after = self.school.read_student_question_board(
+            self.session_id, prompt_id, self.ids[0]
+        )
+        canvas = after.get("canvas_view") if isinstance(after.get("canvas_view"), dict) else {}
+        self.assertFalse(str((canvas.get("board_image") or {}).get("url") or "").strip())
+        blocked = phone.post(
+            f"/api/student/question-board/{prompt_id}/ops",
+            json={"ops": [{"type": "board_image_remove", "id": "board-image"}]},
+        )
+        self.assertEqual(blocked.status_code, 400, blocked.get_json())
+        self.assertEqual((blocked.get_json() or {}).get("error"), TEAM_BOARD_IMAGE_LINE)
+
     def test_group_board_locks_for_every_teammate(self) -> None:
         """One Submit stops the other teammate's strokes and the shared draft."""
         prompt_id = self._add("Board team lock", group=True)

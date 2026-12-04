@@ -1069,13 +1069,15 @@ def sanitize_board_image_ops(
     class_id: int,
     run_key: str,
     board_key: str,
+    *,
+    owner: str = "",
 ) -> list[dict[str, Any]]:
     """Drop hostile board image ops before any store append."""
     try:
         from board_contribution import refuse_team_board_image_writes
     except ImportError:
         from lms.board_contribution import refuse_team_board_image_writes
-    refuse_team_board_image_writes(str(board_key), ops)
+    refuse_team_board_image_writes(str(board_key), ops, owner=str(owner or ""))
     cleaned: list[dict[str, Any]] = []
     for raw in ops:
         if not isinstance(raw, dict):

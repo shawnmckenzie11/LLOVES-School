@@ -135,6 +135,10 @@ function boardUrls(kind, id, token) {
  * @param {{includePicture?: boolean}} opts Solo boards show Insert image; team boards do not (MCK-611).
  * @returns {HTMLElement}
  */
+export function buildQuestionBoardToolbarForTests(opts = {}) {
+  return toolBar(opts);
+}
+
 function toolBar(opts = {}) {
   const includePicture = opts.includePicture !== false;
   const tools = document.createElement("div");

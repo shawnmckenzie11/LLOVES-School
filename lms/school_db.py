@@ -41873,6 +41873,7 @@ class SchoolDB(LovesDB):
                     class_id,
                     str(run_key),
                     str(board_key),
+                    owner=str(owner or ""),
                 )
             except ValueError as exc:
                 from board_ops import BoardOpRejected

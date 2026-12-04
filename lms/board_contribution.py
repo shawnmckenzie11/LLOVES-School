@@ -20,15 +20,15 @@ def _owner_roster_id(owner: Any) -> int | None:
     return None
 
 
-def folded_contributor_ids(view: dict[str, Any], board_key: str) -> set[int]:
+def folded_contributor_ids(view: dict[str, Any], board_key: str = "") -> set[int]:
     """Roster ids with visible ink on one folded board view.
 
-    Teacher ink does not count. On solo boards a visible student picture
-    counts; team boards ignore pictures for gates and credit.
+    Teacher ink does not count. Strokes, text, and equations count.
+    Board pictures are not counted here (unchanged from main).
 
     Args:
         view: Output of ``fold_one_board``.
-        board_key: ``team:`` or ``solo:`` key for image counting rules.
+        board_key: Reserved for callers; pictures are never counted.
     """
     found: set[int] = set()
     for stroke in view.get("strokes") or []:
@@ -49,12 +49,6 @@ def folded_contributor_ids(view: dict[str, Any], board_key: str) -> set[int]:
         sid = _owner_roster_id(equation.get("owner"))
         if sid is not None:
             found.add(sid)
-    if not is_team_board_key(board_key):
-        image = view.get("board_image")
-        if isinstance(image, dict) and str(image.get("url") or "").strip():
-            sid = _owner_roster_id(image.get("owner"))
-            if sid is not None:
-                found.add(sid)
     return found
 
 
@@ -76,9 +70,6 @@ def op_counts_as_student_contribution(op: dict[str, Any], board_key: str) -> boo
         return True
     if kind == "equation_upsert" and str(op.get("latex") or "").strip():
         return True
-    if kind == "board_image_set" and not is_team_board_key(board_key):
-        url = str(op.get("url") or "").strip()
-        return bool(url)
     points = op.get("points")
     if isinstance(points, list) and points:
         return True
@@ -107,8 +98,6 @@ def presence_body_counts_as_student_contribution(body: dict[str, Any], board_key
         body.get("latex") if body.get("latex") is not None else ""
     ).strip():
         return True
-    if str(body.get("op") or body.get("type") or "") == "board_image_set":
-        return not is_team_board_key(board_key) and bool(str(body.get("url") or "").strip())
     points = body.get("points")
     if isinstance(points, list) and points:
         return True
@@ -126,17 +115,91 @@ def ops_request_team_board_image(ops: list[Any]) -> bool:
     return False
 
 
-def refuse_team_board_image_writes(board_key: str, ops: list[Any]) -> None:
-    """Refuse image uploads or board_image ops on shared team boards.
+def _view_has_student_equations(view: dict[str, Any]) -> bool:
+    """True when the fold has a non-empty student equation."""
+    for equation in view.get("equations") or []:
+        if not isinstance(equation, dict):
+            continue
+        if str(equation.get("owner") or "") == "teacher":
+            continue
+        if str(equation.get("latex") or "").strip():
+            return True
+    return False
+
+
+def board_rows_meet_submit_requirements(
+    rows: list[dict[str, Any]],
+    board_key: str,
+    board_seq: int,
+    compact_copy: dict[str, Any],
+    *,
+    typed_text: str = "",
+    answer_with: str = "",
+) -> bool:
+    """True when a board (and optional typed text) may be submitted.
+
+    Strokes, labels, and solo pictures come from ``compact_saved_copy``.
+    Equations are taken from the fold because the compact copy omits them.
+
+    Args:
+        rows: Board rows for one board.
+        board_key: ``team:`` or ``solo:`` key.
+        board_seq: Highest sequence included.
+        compact_copy: Output of ``compact_saved_copy`` for the same rows and seq.
+        typed_text: Typed answer text.
+        answer_with: Question ``answer_with`` mode (``board`` needs ink).
+    """
+    from board_ops import fold_one_board
+
+    has_typed = bool(str(typed_text or "").strip())
+    strokes = compact_copy.get("strokes") or []
+    labels = compact_copy.get("texts") or []
+    board_image = compact_copy.get("board_image")
+    has_image = isinstance(board_image, dict) and str(board_image.get("url") or "").strip()
+    limit = int(board_seq)
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            seq = int(row.get("board_seq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        if seq <= limit:
+            kept.append(row)
+    view = fold_one_board(kept, include_feedback=False)
+    has_equations = _view_has_student_equations(view)
+    has_ink = bool(strokes or labels or has_image or has_equations)
+    if not has_typed and not has_ink:
+        return False
+    mode = str(answer_with or "").strip().lower()
+    if mode == "board" and not has_ink:
+        return False
+    return True
+
+
+def refuse_team_board_image_writes(
+    board_key: str, ops: list[Any], *, owner: str = ""
+) -> None:
+    """Refuse student picture writes on shared team boards.
+
+    Teachers may remove a legacy team image; students cannot set, move, or
+    remove pictures on ``team:`` boards.
 
     Args:
         board_key: Destination board.
         ops: Client ops about to be stored.
+        owner: ``teacher`` or a roster id string.
 
     Raises:
-        ValueError: A team board received a picture write.
+        ValueError: A team board received a refused picture write.
     """
     if not is_team_board_key(board_key):
         return
-    if ops_request_team_board_image(ops):
-        raise ValueError(TEAM_BOARD_IMAGE_LINE)
+    who = str(owner or "").strip()
+    for raw in ops:
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("type") or raw.get("op") or "").strip()
+        if kind == "board_image_set":
+            raise ValueError(TEAM_BOARD_IMAGE_LINE)
+        if kind == "board_image_remove" and who != "teacher":
+            raise ValueError(TEAM_BOARD_IMAGE_LINE)
