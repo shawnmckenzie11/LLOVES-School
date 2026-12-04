@@ -351,7 +351,7 @@ class GroupCatchupTypesTests(ChallengeHarness):
         self.assertEqual(after["counts"][keys["rank"]]["kind"], "rank")
         self.assertEqual(after["counts"][keys["mc"]]["kind"], "mc")
         self.assertEqual(after["counts"][keys["poll"]]["kind"], "mc")
-        self.assertNotIn(keys["numeric"], after["counts"])
+        self.assertEqual(after["counts"][keys["numeric"]]["kind"], "numeric")
         self.assertNotIn(keys["board"], after["counts"])
         with self.school._lock:
             numeric_points = self.school.conn.execute(
