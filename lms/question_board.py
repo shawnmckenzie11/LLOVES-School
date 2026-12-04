@@ -2608,6 +2608,7 @@ def apply_question_presence(
                 underline=bool(body.get("underline")) if "underline" in body else None,
                 script=str(body.get("script") or "").strip() or None,
                 size=body.get("size"),
+                runs=body.get("runs") if isinstance(body.get("runs"), list) else None,
             )
         elif equation_id:
             boards.append_equation(
@@ -3543,6 +3544,11 @@ def apply_group_catchup_presence(
                 color=color,
                 team_id=None,
                 client_batch_id=batch,
+                bold=bool(body.get("bold")) if "bold" in body else None,
+                underline=bool(body.get("underline")) if "underline" in body else None,
+                script=str(body.get("script") or "").strip() or None,
+                size=body.get("size"),
+                runs=body.get("runs") if isinstance(body.get("runs"), list) else None,
             )
         elif equation_id:
             boards.append_equation(
@@ -3927,6 +3933,11 @@ def apply_catchup_presence(
                 color=color,
                 team_id=None,
                 client_batch_id=batch,
+                bold=bool(body.get("bold")) if "bold" in body else None,
+                underline=bool(body.get("underline")) if "underline" in body else None,
+                script=str(body.get("script") or "").strip() or None,
+                size=body.get("size"),
+                runs=body.get("runs") if isinstance(body.get("runs"), list) else None,
             )
         elif equation_id:
             boards.append_equation(
