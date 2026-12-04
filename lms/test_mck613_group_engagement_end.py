@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from datetime import datetime, timedelta
@@ -156,16 +157,18 @@ class McK613EndParityTests(ChallengeHarness):
         self.assertEqual(frac, "0/1")
 
     def test_late_group_engagement_upsert_after_end(self) -> None:
-        """group_engagement live 0/1 upgrades via submit UPSERT, not board_poll_credit."""
+        """After End, a late send credit writes nothing and never lowers a row."""
         item = self._mc()
         self._submit_team_mc(item)
         key = self._question_key(item)
         self._assert_key_rows(key, TEAM_A, 1, source="live_submit")
+        self._end()
+        self._assert_key_rows(key, TEAM_A, 1, source="live")
         with self.school._lock:
             self.school.conn.execute(
                 """
                 UPDATE group_engagement
-                SET earned = 0, source = 'live', recorded_at = '2026-11-27T18:00:00Z'
+                SET earned = 0, recorded_at = '2026-11-27T18:00:00Z'
                 WHERE class_id = ? AND question_key = ? AND student_id = ?
                 """,
                 (self.class_id, key, self.ids["Ava"]),
@@ -174,8 +177,21 @@ class McK613EndParityTests(ChallengeHarness):
         credit_live_participation_on_submit(
             self.school, self.session_id, live_item_id=int(item["id"])
         )
-        row = self._rows()[(self.ids["Ava"], key)]
-        self.assertEqual(row, (1, 1, "live_submit"))
+        # Send credit cannot fire after End (group rows are gone), so a late
+        # call is a no-op: the stored row and its recorded_at are untouched.
+        with self.school._lock:
+            row = self.school.conn.execute(
+                """
+                SELECT earned, possible, source, recorded_at FROM group_engagement
+                WHERE class_id = ? AND question_key = ? AND student_id = ?
+                """,
+                (self.class_id, key, self.ids["Ava"]),
+            ).fetchone()
+        self.assertEqual(
+            tuple(row), (0, 1, "live", "2026-11-27T18:00:00Z")
+        )
+        for name in ("Cy", "Eli"):
+            self.assertEqual(self._rows()[(self.ids[name], key)], (1, 1, "live"), name)
 
     def test_post_end_board_poll_credit_leaves_chip_and_explore(self) -> None:
         """MCK-608: post-End board_poll_credit moves weekly only."""
@@ -379,6 +395,123 @@ class McK613EndParityTests(ChallengeHarness):
                 self.school, self.session_id, live_item_id=int(item["id"])
             )
         self.assertEqual(emits, [])
+
+    # --- Numeric group pick parse (Decimal, finite, 15 significant digits) ---
+
+    def _numeric_group_flag(self, integer_only: bool) -> dict[str, Any]:
+        row = self._add(
+            {
+                "type": "numeric",
+                "text": "Value?",
+                "correct_answer": "3.14",
+                "integer_only": integer_only,
+            }
+        )
+        rv = self.client.post(
+            f"/api/live-sessions/{self.session_id}/items/{row['id']}/publish",
+            json={"publish_mode": "group_submit"},
+        )
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:200])
+        return rv.get_json()["item"]
+
+    def _stored_pick(self, item: dict[str, Any], name: str) -> Any:
+        with self.school._lock:
+            row = self.school.conn.execute(
+                """
+                SELECT response_json FROM live_group_votes
+                WHERE live_item_id = ? AND student_id = ?
+                """,
+                (int(item["id"]), self.ids[name]),
+            ).fetchone()
+        return None if row is None else json.loads(row["response_json"])["value"]
+
+    def test_group_numeric_pick_rejects_non_finite_and_long_flag_off(self) -> None:
+        item = self._numeric_group_flag(False)
+        for bad in ("nan", "inf", "-Infinity", "1e999", "1e400", "1" * 40, "7" * 400):
+            with self.subTest(choice=bad[:20]):
+                rv = self._post("Ava", item, "group-pick", {"choice": bad})
+                self.assertEqual(rv.status_code, 400, rv.get_data(as_text=True)[:200])
+                self.assertIsNone(self._stored_pick(item, "Ava"))
+
+    def test_group_numeric_pick_rejects_sixty_digit_integer_flag_on(self) -> None:
+        item = self._numeric_group_flag(True)
+        rv = self._post("Ava", item, "group-pick", {"choice": "9" * 60})
+        self.assertEqual(rv.status_code, 400, rv.get_data(as_text=True)[:200])
+        self.assertIsNone(self._stored_pick(item, "Ava"))
+
+    def test_group_numeric_pick_flag_off_accepts_decimal_exactly(self) -> None:
+        item = self._numeric_group_flag(False)
+        rv = self._post("Ava", item, "group-pick", {"choice": "3.14"})
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:200])
+        self.assertEqual(self._stored_pick(item, "Ava"), "3.14")
+
+    def test_group_numeric_pick_flag_on_accepts_exact_integer_text(self) -> None:
+        item = self._numeric_group_flag(True)
+        rv = self._post("Ava", item, "group-pick", {"choice": "42"})
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:200])
+        self.assertEqual(self._stored_pick(item, "Ava"), "42")
+        big = "9" * 15
+        rv = self._post("Cy", item, "group-pick", {"choice": big})
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:200])
+        self.assertEqual(self._stored_pick(item, "Cy"), big)
+        bad = self._post("Eli", item, "group-pick", {"choice": "4.5"})
+        self.assertEqual(bad.status_code, 400, bad.get_data(as_text=True)[:200])
+
+    # --- End re-run keeps recorded_at; gen retry cap ---
+
+    def test_double_end_keeps_recorded_at_on_live_and_catchup_rows(self) -> None:
+        item = self._mc()
+        self._submit_team_mc(item)
+        key = self._question_key(item)
+        ava, cy = self.ids["Ava"], self.ids["Cy"]
+        with self.school._lock:
+            self.school._capture_group_engagement_unlocked(self.session_id)
+            self.school.conn.execute(
+                """
+                UPDATE group_engagement SET recorded_at = '2026-01-01T00:00:00Z'
+                WHERE class_id = ? AND question_key = ? AND student_id = ?
+                """,
+                (self.class_id, key, ava),
+            )
+            self.school.conn.execute(
+                """
+                UPDATE group_engagement
+                SET source = 'catchup', recorded_at = '2026-01-02T00:00:00Z'
+                WHERE class_id = ? AND question_key = ? AND student_id = ?
+                """,
+                (self.class_id, key, cy),
+            )
+            self.school.conn.commit()
+        self._end()
+        with self.school._lock:
+            rows = {
+                int(r["student_id"]): (str(r["source"]), str(r["recorded_at"]))
+                for r in self.school.conn.execute(
+                    """
+                    SELECT student_id, source, recorded_at FROM group_engagement
+                    WHERE class_id = ? AND question_key = ?
+                    """,
+                    (self.class_id, key),
+                ).fetchall()
+            }
+        self.assertEqual(rows[ava], ("live", "2026-01-01T00:00:00Z"))
+        self.assertEqual(rows[cy], ("catchup", "2026-01-02T00:00:00Z"))
+
+    def test_live_card_gen_retry_cap_returns_fresh_card(self) -> None:
+        self._mc()
+        sid = self.ids["Ava"]
+        calls: list[int] = []
+
+        def _build(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            calls.append(1)
+            self.school._live_card_gen = int(getattr(self.school, "_live_card_gen", 0)) + 1
+            return {"build": len(calls)}
+
+        with patch.object(self.school, "_live_student_card_locked", side_effect=_build):
+            card = self.school._live_student_card(self.class_id, self.session_id, sid)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(card, {"build": 3})
+
 
     def _assert_key_rows(
         self,

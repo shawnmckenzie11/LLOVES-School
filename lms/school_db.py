@@ -16,6 +16,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+import decimal
 from decimal import Decimal
 from pathlib import Path
 from collections import OrderedDict
@@ -2765,6 +2766,16 @@ def access_campaign_tags(source: Any) -> dict[str, str]:
             raw = raw[0] if raw else ""
         tags[key] = limit_access_text(raw)
     return tags
+
+
+#: MCK-613: significant-digit cap for a numeric group pick.
+_GROUP_PICK_MAX_DIGITS = 15
+
+
+def _decimal_plain_text(number: Decimal) -> str:
+    """Return exact, normalized plain text for a finite Decimal ("3.14", "42")."""
+    text = format(number.normalize(), "f")
+    return "0" if text in {"-0", ""} else text
 
 
 class LovesDB:
@@ -27472,9 +27483,19 @@ class SchoolDB(LovesDB):
             if not choice_text:
                 raise ValueError("Enter a number.")
             try:
-                number = float(choice_text)
-            except ValueError as exc:
+                number = decimal.Decimal(choice_text)
+            except (decimal.InvalidOperation, ValueError) as exc:
                 raise ValueError("Enter a number.") from exc
+            if not number.is_finite():
+                raise ValueError("Enter a number.")
+            # Individual Numeric has no digit cap; group picks allow 15
+            # significant digits so stored text stays exact and float-safe.
+            number_digits = number.as_tuple().digits
+            if len(number_digits) > _GROUP_PICK_MAX_DIGITS or (
+                number != 0
+                and number.adjusted() >= _GROUP_PICK_MAX_DIGITS
+            ):
+                raise ValueError("Enter a number with at most 15 digits.")
             prompt_payload: dict[str, Any] = {}
             if item.get("prompt_id"):
                 with self._lock:
@@ -27496,12 +27517,12 @@ class SchoolDB(LovesDB):
                 integer_only = bool(question["integer_only"])
             else:
                 integer_only = True
-            if integer_only and not number.is_integer():
+            if integer_only and number != number.to_integral_value():
                 raise ValueError("Enter an integer.")
             if integer_only:
                 choice_text = str(int(number))
             else:
-                choice_text = str(number)
+                choice_text = _decimal_plain_text(number)
         else:
             labels = self._mc_option_labels(item)
             if not choice_text or (labels and choice_text not in labels):
@@ -45975,6 +45996,11 @@ class SchoolDB(LovesDB):
     ) -> bool:
         """Insert a Catch-Up catalogue row only. Never writes points.
 
+        End calls this for a group_submit item that has no scored kind
+        (not rank, MC or numeric), and for a no-submit item whose kind is
+        empty. Scored kinds (rank, MC, numeric) write their own items row,
+        sent or not, so Catch-Up can lift a 0/1 to 1/1.
+
         ``ON CONFLICT DO NOTHING`` so a ``board`` row written by
         ``board_poll_score._ensure_group_item`` is not clobbered:
         ``prompt_kind`` and ``item_json`` stay as stored. Going
@@ -46025,12 +46051,12 @@ class SchoolDB(LovesDB):
         """Points for one team's send on one group question.
 
         An unsent team is ``(0, possible)`` so a question another team
-        sent still counts. That 0 is not a completion. Ranking possible
-        is 1, and a no-check all-correct send earns 2. Multiple choice
-        is 1.
+        sent, or that nobody sent, still counts. That 0 is not a
+        completion. Ranking possible is 1, and a no-check all-correct send
+        earns 2. Multiple choice and Numeric are 1 of 1.
 
         Args:
-            kind: ``rank`` or ``mc``.
+            kind: ``rank``, ``mc`` or ``numeric``.
             stored: Catalogue dict, including a rank answer order when keyed.
             response: ``live_group_responses`` row.
         """
@@ -46102,14 +46128,16 @@ class SchoolDB(LovesDB):
 
         A keyed rank sent all correct, with no check, stores 2 on a
         question whose maximum is 1. Every other rank completion stores
-        1. A group multiple-choice send stores 1 on a maximum of 1.
-        A question counts only when at least one team sent. When nobody
-        sent, the question is skipped: no item row and no member rows.
-        When at least one team sent, a team that never sent stores 0
-        for the members still on the live roster. The send-time
-        snapshot wins when the team did send. An existing rank row is
-        left as stored, including a doubled possible of 2, so End does
-        not rewrite history to change scale.
+        1. A group multiple-choice or Numeric send stores 1 on a maximum
+        of 1. When nobody sent, End still writes the items row and stores
+        0/offered for each present member of every team with a response
+        row (skipped members excluded), so Catch-Up can lift it to 1/1.
+        A team that never sent stores 0/offered for the members still on
+        the live roster. The send-time snapshot wins when the team did
+        send. Existing ``live`` and ``catchup`` rows keep their earned,
+        possible and recorded_at. A ``live_submit`` row is replaced by
+        the MCK-509 trigger ``tr_group_engagement_live_replaces_submit``
+        and recomputed here, which is intended.
 
         Caller holds ``self._lock`` inside the End transaction.
 
@@ -46353,7 +46381,11 @@ class SchoolDB(LovesDB):
                                 THEN 'live'
                                 ELSE group_engagement.source
                             END,
-                            recorded_at = excluded.recorded_at
+                            recorded_at = CASE
+                                WHEN group_engagement.source = 'live_submit'
+                                THEN excluded.recorded_at
+                                ELSE group_engagement.recorded_at
+                            END
                         """,
                         (
                             class_id,
