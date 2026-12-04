@@ -841,6 +841,8 @@ def _relabel_run_rows(
     by_run = (
         ("participation_items", True),
         ("participation_answers", False),
+        ("participation_record_items", True),
+        ("participation_record_answers", False),
         ("live_result_snapshots", True),
         ("group_engagement_items", True),
         ("lesson_slides_dismissed", True),
