@@ -6,6 +6,8 @@ Synthetic roster labels only. Assertions do not print names, emails, or join cod
 
 from __future__ import annotations
 
+import io
+import shutil
 import json
 import logging
 import os
@@ -28,7 +30,9 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from app import create_app  # noqa: E402
 from board_ops import BoardSessionClosed  # noqa: E402
+from board_contribution import TEAM_BOARD_IMAGE_LINE  # noqa: E402
 from question_board import DOWN_LINE, LOCKED_LINE, QuestionBoardError  # noqa: E402
+from test_mck573_574 import _tiny_jpeg  # noqa: E402
 
 
 def _stroke(stroke_id: str, salt: int = 0) -> list[dict]:
@@ -255,6 +259,188 @@ class QuestionBoardSubmitLockTests(unittest.TestCase):
         self.assertIn("kept", shown)
         self.assertIn("mark", shown)
         self.assertNotIn("late", shown)
+
+    def test_team_board_image_write_paths_are_rejected(self) -> None:
+        """Every team-board writer refuses board_image ops and uploads (MCK-611)."""
+        prompt_id = self._add("Team image paths", group=True)
+        solo_id = self._add("Solo url donor")
+        phone = self._phone(0)
+        uploaded = phone.post(
+            f"/api/student/question-board/{solo_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.get_json())
+        url = str((uploaded.get_json() or {}).get("image_url") or "")
+        view = self.school.read_student_question_board(
+            self.session_id, prompt_id, self.ids[0]
+        )
+        board_key = str(view["board_key"])
+        run_key = str(view["run_key"])
+        encoded = quote(board_key, safe="")
+        image_op = {
+            "type": "board_image_set",
+            "id": "board-image",
+            "url": url,
+            "x": 0.1,
+            "y": 0.1,
+            "w": 0.4,
+            "h": 0.3,
+        }
+        posts = [
+            (
+                "question-ops",
+                f"/api/student/question-board/{prompt_id}/ops",
+                {"ops": [image_op]},
+            ),
+            (
+                "student-board",
+                f"/api/student/board/{encoded}/ops",
+                {"ops": [image_op], "run_key": run_key},
+            ),
+            (
+                "session-board",
+                f"/api/live-sessions/{self.session_id}/board/{encoded}/ops",
+                {"ops": [image_op], "run_key": run_key},
+            ),
+            (
+                "presence-image",
+                f"/api/student/question-board/{prompt_id}/ops",
+                {**image_op, "client_batch_id": "img-presence"},
+            ),
+        ]
+        for label, path, payload in posts:
+            reply = phone.post(path, json=payload)
+            self.assertIn(reply.status_code, (400, 403), (label, reply.get_json()))
+            self.assertEqual(
+                (reply.get_json() or {}).get("error"),
+                TEAM_BOARD_IMAGE_LINE,
+                label,
+            )
+        blocked = phone.post(
+            f"/api/student/question-board/{prompt_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny2.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(blocked.status_code, 400, blocked.get_json())
+        self.assertEqual((blocked.get_json() or {}).get("error"), TEAM_BOARD_IMAGE_LINE)
+
+
+    def test_teacher_may_remove_legacy_team_board_image(self) -> None:
+        """Students stay read-only on team pictures; teachers may clear legacy images."""
+        prompt_id = self._add("Legacy team image", group=True)
+        view = self.school.read_student_question_board(
+            self.session_id, prompt_id, self.ids[0]
+        )
+        board_key = str(view["board_key"])
+        run_key = str(view["run_key"])
+        solo_id = self._add("Donor solo")
+        phone = self._phone(0)
+        uploaded = phone.post(
+            f"/api/student/question-board/{solo_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.get_json())
+        url = str((uploaded.get_json() or {}).get("image_url") or "")
+        from unittest import mock
+
+        from board_student_images import (
+            _safe_board_segment,
+            _safe_run_segment,
+            board_image_root,
+            parse_board_image_api_path,
+        )
+
+        parsed = parse_board_image_api_path(url)
+        self.assertIsNotNone(parsed)
+        basename = parsed[3]
+        solo_folder = board_image_root(
+            self.school, self.class_id, parsed[1], parsed[2]
+        )
+        team_folder = board_image_root(self.school, self.class_id, run_key, board_key)
+        team_folder.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(solo_folder / basename, team_folder / basename)
+        team_url = (
+            f"/api/classes/{self.class_id}/board-images/"
+            f"{_safe_run_segment(run_key)}/{_safe_board_segment(board_key)}/{basename}"
+        )
+        def _passthrough_sanitize(ops, *_args, owner="", **_kwargs):
+            cleaned = []
+            for raw in ops:
+                if not isinstance(raw, dict):
+                    continue
+                kind = str(raw.get("type") or "").strip()
+                if kind == "board_image_remove":
+                    cleaned.append(
+                        {
+                            "type": "board_image_remove",
+                            "id": str(raw.get("id") or "board-image"),
+                        }
+                    )
+                elif kind == "board_image_set":
+                    cleaned.append(dict(raw))
+                else:
+                    cleaned.append(raw)
+            return cleaned
+
+        with mock.patch(
+            "board_student_images.sanitize_board_image_ops",
+            side_effect=_passthrough_sanitize,
+        ):
+            self.school.boards.append_ops(
+                run_key,
+                board_key,
+                owner=str(self.ids[0]),
+                ops=[
+                    {
+                        "type": "board_image_set",
+                        "id": "board-image",
+                        "url": team_url,
+                        "x": 0.1,
+                        "y": 0.1,
+                        "w": 0.3,
+                        "h": 0.2,
+                    }
+                ],
+                class_id=int(self.class_id),
+            )
+
+        before = self.school.read_student_question_board(
+            self.session_id, prompt_id, self.ids[0]
+        )
+        before_canvas = (
+            before.get("canvas_view") if isinstance(before.get("canvas_view"), dict) else {}
+        )
+        before_image = before_canvas.get("board_image")
+        self.assertIsInstance(before_image, dict)
+        self.assertTrue(str(before_image.get("url") or "").strip())
+        image_path = team_folder / basename
+        self.assertTrue(image_path.is_file(), "seeded JPEG should exist on disk")
+        self.school.append_question_board_ops(
+            self.session_id,
+            prompt_id,
+            0,
+            [{"type": "board_image_remove", "id": "board-image"}],
+            owner="teacher",
+            board_key=board_key,
+        )
+        after = self.school.read_student_question_board(
+            self.session_id, prompt_id, self.ids[0]
+        )
+        canvas = after.get("canvas_view") if isinstance(after.get("canvas_view"), dict) else {}
+        after_image = canvas.get("board_image")
+        self.assertTrue(
+            after_image is None or not str(after_image.get("url") or "").strip(),
+            "folded view must drop the image after teacher remove",
+        )
+        self.assertFalse(image_path.is_file(), "prune should delete the JPEG")
+        blocked = phone.post(
+            f"/api/student/question-board/{prompt_id}/ops",
+            json={"ops": [{"type": "board_image_remove", "id": "board-image"}]},
+        )
+        self.assertEqual(blocked.status_code, 400, blocked.get_json())
+        self.assertEqual((blocked.get_json() or {}).get("error"), TEAM_BOARD_IMAGE_LINE)
 
     def test_group_board_locks_for_every_teammate(self) -> None:
         """One Submit stops the other teammate's strokes and the shared draft."""

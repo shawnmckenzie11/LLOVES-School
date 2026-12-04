@@ -339,14 +339,14 @@ class ImageRetentionTests(QuestionBoardTests):
         self.assertEqual(phone.get(second).status_code, 200)
 
     def test_parallel_team_uploads_keep_every_ok_file(self) -> None:
-        """Simultaneous uploads to one team board keep every file that saved.
+        """Simultaneous uploads to one solo board keep every file that saved.
 
         Each upload runs in its own process, the way gunicorn workers share
-        a board folder. A team board allows ten never-attached uploads, so
-        the probe and these six all save. A later attach keeps every file
-        that was never attached.
+        a board folder. The probe plus three parallel uploads stay under the
+        solo never-attached cap. A later attach keeps every file that was
+        never attached.
         """
-        prompt_id = self._add("Parallel team", answer_with="board", group=True)
+        prompt_id = self._add("Parallel team", answer_with="board")
         phone = self._phone(0)
         probe = self._upload(phone, prompt_id, (9, 9, 9))
         board_seg = probe.rstrip("/").split("/")[-2]
@@ -357,9 +357,6 @@ class ImageRetentionTests(QuestionBoardTests):
             (255, 0, 0),
             (0, 255, 0),
             (0, 0, 255),
-            (255, 255, 0),
-            (0, 255, 255),
-            (255, 0, 255),
         )
         payloads = [
             (
@@ -373,11 +370,11 @@ class ImageRetentionTests(QuestionBoardTests):
             for color in colors
         ]
         context = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=6, mp_context=context) as pool:
+        with ProcessPoolExecutor(max_workers=3, mp_context=context) as pool:
             results = list(pool.map(_parallel_board_upload, payloads))
         self.assertTrue(all(status == 200 for status, _url in results), results)
         urls = [url for status, url in results if status == 200 and url.startswith("/")]
-        self.assertEqual(len(urls), 6, results)
+        self.assertEqual(len(urls), 3, results)
         self.assertEqual(len(urls), len(set(urls)))
         for url in urls:
             self.assertEqual(phone.get(url).status_code, 200, url)
@@ -473,9 +470,9 @@ class ImageRetentionTests(QuestionBoardTests):
 
     def test_teammate_attach_keeps_the_other_upload(self) -> None:
         """A uploads, B uploads, B attaches, A attaches, and A's file still resolves."""
-        prompt_id = self._add("Teammate attach", answer_with="board", group=True)
+        prompt_id = self._add("Teammate attach", answer_with="board")
         phone_a = self._phone(0)
-        phone_b = self._phone(1)
+        phone_b = self._phone(0)
         url_a = self._upload(phone_a, prompt_id, (255, 0, 0))
         url_b = self._upload(phone_b, prompt_id, (0, 0, 255))
         self._set_image(phone_b, prompt_id, url_b)
@@ -512,7 +509,7 @@ class ImageRetentionTests(QuestionBoardTests):
 
     def test_parallel_upload_and_attach_final_image_resolves(self) -> None:
         """Six parallel attaches all succeed. Only the current image and the unattached probe stay."""
-        prompt_id = self._add("Parallel attach", answer_with="board", group=True)
+        prompt_id = self._add("Parallel attach", answer_with="board")
         phone = self._phone(0)
         probe = self._upload(phone, prompt_id, (9, 9, 9))
         board_seg = probe.rstrip("/").split("/")[-2]
@@ -577,9 +574,9 @@ class ImageRetentionTests(QuestionBoardTests):
         A attaches X, then Y, which deletes X. A stores X again. B's upload
         runs retention and must leave that new X in place so A can attach it.
         """
-        prompt_id = self._add("Reuse picture", answer_with="board", group=True)
+        prompt_id = self._add("Reuse picture", answer_with="board")
         phone_a = self._phone(0)
-        phone_b = self._phone(1)
+        phone_b = self._phone(0)
         first = self._post_marked(phone_a, prompt_id, 7)
         self.assertEqual(first.status_code, 200, first.get_data(as_text=True)[:300])
         url_x = str((first.get_json() or {}).get("image_url") or "")
@@ -602,7 +599,7 @@ class ImageRetentionTests(QuestionBoardTests):
 
     def test_eight_swaps_leave_only_the_current_image(self) -> None:
         """Eight upload-and-set swaps in 30s keep the current JPEG only."""
-        prompt_id = self._add("Eight swaps", answer_with="board", group=True)
+        prompt_id = self._add("Eight swaps", answer_with="board")
         phone = self._phone(0)
         started = time.monotonic()
         urls: list[str] = []
@@ -621,27 +618,20 @@ class ImageRetentionTests(QuestionBoardTests):
             self.assertEqual(phone.get(url).status_code, 404, url)
 
     def test_team_pending_cap_is_ten(self) -> None:
-        """A team board keeps ten never-attached uploads and refuses the eleventh calmly."""
+        """Team boards refuse picture uploads outright (MCK-611)."""
+        from board_contribution import TEAM_BOARD_IMAGE_LINE
+
         prompt_id = self._add("Team cap", answer_with="board", group=True)
         phone = self._phone(0)
-        statuses: list[int] = []
-        message = ""
-        for index in range(11):
-            rv = self._post_marked(phone, prompt_id, index + 20)
-            statuses.append(rv.status_code)
-            if rv.status_code == 400:
-                message = str((rv.get_json() or {}).get("error") or "")
-        self.assertEqual(statuses, [200] * 10 + [400], statuses)
-        self.assertEqual(
-            message,
-            "Your team just added a few pictures. Try again in a minute.",
-        )
+        rv = self._post_marked(phone, prompt_id, 20)
+        self.assertEqual(rv.status_code, 400, rv.get_json())
+        self.assertEqual((rv.get_json() or {}).get("error"), TEAM_BOARD_IMAGE_LINE)
         root = Path(self.school.data_dir) / "board-images" / str(self.class_id)
-        self.assertEqual(len(list(root.rglob("*.jpg"))), 10)
+        self.assertEqual(len(list(root.rglob("*.jpg"))), 0)
 
     def test_seven_swaps_and_parallel_attaches_are_not_refused(self) -> None:
         """Seven swaps, then six rounds of six attaches, never return 400."""
-        prompt_id = self._add("Qa repro", answer_with="board", group=True)
+        prompt_id = self._add("Qa repro", answer_with="board")
         phone = self._phone(0)
         started = time.monotonic()
         for index in range(7):
@@ -717,12 +707,13 @@ class LockOrderTests(QuestionBoardTests):
         Args:
             removal_first: Start playlist removal before the upload.
         """
-        prompt_id = self._add("Lock order", answer_with="board", group=True)
+        prompt_id = self._add("Lock order", answer_with="board")
         base, _gen = self.school._live_board_base_run_key(self.session_id)
         run_key = question_run_key(base, prompt_id)
+        solo_key = f"solo:{self.ids[0]}"
         # A file has to exist or purge returns before it takes the board lock.
         store_student_board_image(
-            self.school, int(self.class_id), run_key, "team:0", _marked_jpeg(4)
+            self.school, int(self.class_id), run_key, solo_key, _marked_jpeg(4)
         )
         board_held = threading.Event()
         removal_in_purge = threading.Event()
@@ -752,7 +743,7 @@ class LockOrderTests(QuestionBoardTests):
                     self.school,
                     int(self.class_id),
                     run_key,
-                    "team:0",
+                    solo_key,
                     _marked_jpeg(7),
                 )
             except BaseException as exc:  # noqa: BLE001 - the race records it
