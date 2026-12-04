@@ -1,8 +1,35 @@
 /**
- * Answered / minimized question stack behind the header pill (MCK-609).
+ * Answered / minimized question list on the student score card (MCK-609).
+ *
+ * Copy strings are drafts pending Wonder. Keep them here so they are
+ * easy to change in one place.
  */
 
 const STACK_OPEN_KEY = "lloves-student-answered-stack-open";
+
+/** Draft copy for the score-card row and list (pending Wonder). */
+export const ANSWERED_COPY = {
+  rowLabel: "Answered questions",
+  stillOpenLine: (n) => {
+    const count = Math.max(0, Number(n) || 0);
+    return `${count} still open`;
+  },
+  stillOpenChip: "Still open",
+  answeredChip: "Answered",
+  closedChip: "Closed",
+};
+
+/**
+ * sessionStorage key for one live run. A new class uses a new run key,
+ * so a previous open state does not carry over.
+ *
+ * @param {string} [runKey]
+ * @returns {string}
+ */
+export function answeredStackStorageKey(runKey) {
+  const run = String(runKey || "").trim();
+  return run ? `${STACK_OPEN_KEY}:${run}` : STACK_OPEN_KEY;
+}
 
 /**
  * @param {any} item
@@ -60,20 +87,25 @@ export function partitionAnsweredStack(items, focusId, hasAnswered, reopenedMini
 /**
  * @param {number} count
  * @param {boolean} expanded
+ * @param {number} [stillOpen]
  * @returns {string}
  */
-export function answeredStackAriaLabel(count, expanded) {
-  if (expanded) return "Hide answered questions";
+export function answeredStackAriaLabel(count, expanded, stillOpen) {
+  const label = ANSWERED_COPY.rowLabel;
+  if (expanded) return label;
+  const open = Math.max(0, Number(stillOpen) || 0);
+  if (open) return `${label}, ${ANSWERED_COPY.stillOpenLine(open)}`;
   const n = Math.max(0, Number(count) || 0);
-  return `Show ${n} answered question${n === 1 ? "" : "s"}`;
+  return n ? label : label;
 }
 
 /**
+ * @param {string} [runKey]
  * @returns {boolean}
  */
-export function readAnsweredStackExpanded() {
+export function readAnsweredStackExpanded(runKey) {
   try {
-    return sessionStorage.getItem(STACK_OPEN_KEY) === "1";
+    return sessionStorage.getItem(answeredStackStorageKey(runKey)) === "1";
   } catch (_err) {
     return false;
   }
@@ -81,25 +113,24 @@ export function readAnsweredStackExpanded() {
 
 /**
  * @param {boolean} open
+ * @param {string} [runKey]
  */
-export function writeAnsweredStackExpanded(open) {
+export function writeAnsweredStackExpanded(open, runKey) {
   try {
-    sessionStorage.setItem(STACK_OPEN_KEY, open ? "1" : "0");
+    sessionStorage.setItem(answeredStackStorageKey(runKey), open ? "1" : "0");
   } catch (_err) {
     /* ignore */
   }
 }
 
-export { STACK_OPEN_KEY };
-
 /**
- * After partition, keep answered and minimized rows in the pill.
+ * After partition, keep answered and minimized rows in the list.
  *
  * A live open board stays on screen. A lone answered MC is not pulled back.
  * Closed Show-your-work boards may stay on screen so the ink remains visible.
  *
  * @param {{onScreen: any[], stack: any[], openMinimizedUnanswered: boolean}} split
- * @param {{liveBoardOpen?: boolean, visibleOpen?: any[], focusId?: number, hasAnswered?: (row: any) => boolean, keepOnScreen?: (row: any) => boolean}} [options]
+ * @param {{liveBoardOpen?: boolean, visibleOpen?: any[], focusId?: number, hasAnswered?: (row: any) => boolean, keepOnScreen?: (row: any) => boolean, reopenedMinimized?: Set<string>}} [options]
  * @returns {{onScreen: any[], stack: any[], openMinimizedUnanswered: boolean}}
  */
 export function finalizeAnsweredStack(split, options = {}) {
@@ -119,8 +150,12 @@ export function finalizeAnsweredStack(split, options = {}) {
       (item) => String(item?.status || "") !== "closed" && !hasAnswered(item)
     );
     if (hasOpenUnanswered) {
+      const reopened = options.reopenedMinimized instanceof Set ? options.reopenedMinimized : new Set();
       const focusRow = stackForPill.find((item) => (Number(item.id) || 0) === focusId);
-      if (focusRow) {
+      const stillMinimized =
+        Boolean(focusRow?.students_minimized) &&
+        !reopened.has(String(focusRow?.id || ""));
+      if (focusRow && !stillMinimized) {
         stacked = [focusRow];
         stackForPill = stackForPill.filter((item) => item !== focusRow);
       }
@@ -137,13 +172,16 @@ export function finalizeAnsweredStack(split, options = {}) {
 }
 
 /**
- * Minimized bars only for rows that are not already in the pill or on screen.
+ * Minimized bars only for rows that are not already in the list or on screen.
+ * While the list is collapsed, leftover bars are never painted.
  *
  * @param {any[]} minimizedCards
  * @param {Set<string>|string[]} hiddenIds
+ * @param {boolean} [expanded]
  * @returns {any[]}
  */
-export function leftoverMinimizedBars(minimizedCards, hiddenIds) {
+export function leftoverMinimizedBars(minimizedCards, hiddenIds, expanded) {
+  if (!expanded) return [];
   const hidden =
     hiddenIds instanceof Set
       ? hiddenIds
@@ -153,3 +191,129 @@ export function leftoverMinimizedBars(minimizedCards, hiddenIds) {
   );
 }
 
+/**
+ * Sentence-case type label for a list row title.
+ *
+ * @param {unknown} kind
+ * @returns {string}
+ */
+export function answeredKindLabel(kind) {
+  const token = String(kind || "").toLowerCase();
+  if (token === "mc" || token === "multiple_choice") return "Multiple choice";
+  if (token === "numeric") return "Numeric";
+  if (token === "poll" || token === "share") return "Poll";
+  if (token === "rank") return "Rank";
+  if (token === "team_draw") return "Draw";
+  return "Question";
+}
+
+/**
+ * @param {any} item
+ * @returns {boolean}
+ */
+export function isGroupQuestion(item) {
+  const mode = String(item?.response_mode || "");
+  return mode === "group_consensus" || mode === "group_submit";
+}
+
+/**
+ * @param {any} item
+ * @param {(row: any) => boolean} hasAnswered
+ * @returns {"open"|"answered"|"closed"}
+ */
+export function answeredRowStatus(item, hasAnswered) {
+  const status = String(item?.status || "active");
+  if (status === "closed") return "closed";
+  if (typeof hasAnswered === "function" ? hasAnswered(item) : Boolean(item?.my_response)) {
+    return "answered";
+  }
+  return "open";
+}
+
+/**
+ * Build the shared list row model: {id, n, kind, isGroup, status}.
+ *
+ * @param {any} item
+ * @param {number} n Push-order number (Q1 → 1).
+ * @param {(row: any) => boolean} hasAnswered
+ * @returns {{id: number, n: number, kind: string, isGroup: boolean, status: "open"|"answered"|"closed"}}
+ */
+export function toAnsweredListRow(item, n, hasAnswered) {
+  const kindToken =
+    item?.content?.type ||
+    item?.content?.item_type ||
+    item?.prompt?.kind ||
+    item?.prompt?.payload?.type ||
+    "";
+  return {
+    id: Number(item?.id) || 0,
+    n: Math.max(0, Number(n) || 0),
+    kind: answeredKindLabel(kindToken),
+    isGroup: isGroupQuestion(item),
+    status: answeredRowStatus(item, hasAnswered),
+  };
+}
+
+/**
+ * Visible title, e.g. "Q3 · Multiple choice".
+ *
+ * @param {{n: number, kind: string}} row
+ * @returns {string}
+ */
+export function answeredRowTitle(row) {
+  const n = Math.max(0, Number(row?.n) || 0);
+  return `Q${n} · ${row?.kind || "Question"}`;
+}
+
+/**
+ * @param {{status: string}} row
+ * @returns {string}
+ */
+export function answeredRowChip(row) {
+  const status = String(row?.status || "");
+  if (status === "open") return ANSWERED_COPY.stillOpenChip;
+  if (status === "closed") return ANSWERED_COPY.closedChip;
+  return ANSWERED_COPY.answeredChip;
+}
+
+/**
+ * Still-open rows first, then answered/closed newest first.
+ *
+ * @param {{n: number, status: string, id: number}[]} rows
+ * @returns {typeof rows}
+ */
+export function sortAnsweredListRows(rows) {
+  const list = Array.isArray(rows) ? rows.slice() : [];
+  const open = list.filter((row) => row.status === "open");
+  const rest = list
+    .filter((row) => row.status !== "open")
+    .sort((a, b) => (Number(b.n) || Number(b.id) || 0) - (Number(a.n) || Number(a.id) || 0));
+  return [...open, ...rest];
+}
+
+/**
+ * @param {{status: string}[]} rows
+ * @returns {number}
+ */
+export function stillOpenCount(rows) {
+  return (Array.isArray(rows) ? rows : []).filter((row) => row.status === "open").length;
+}
+
+/**
+ * Auto-collapse when a newly published question id appears.
+ *
+ * @param {Iterable<string|number>} previousIds
+ * @param {Iterable<string|number>} nextIds
+ * @returns {boolean}
+ */
+export function shouldAutoCollapseAnsweredList(previousIds, nextIds) {
+  const prev = new Set([...previousIds || []].map((id) => String(id || "")).filter(Boolean));
+  if (!prev.size) return false;
+  for (const id of nextIds || []) {
+    const token = String(id || "");
+    if (token && !prev.has(token)) return true;
+  }
+  return false;
+}
+
+export { STACK_OPEN_KEY };
