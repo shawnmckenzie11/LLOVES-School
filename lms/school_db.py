@@ -27920,6 +27920,46 @@ class SchoolDB(LovesDB):
             return key
         return f"session:{int(session_row['id'])}:{session_row.get('started_at')}"
 
+    def _live_session_item_sqlite_id(self, row: dict[str, Any]) -> int:
+        """Resolve ``live_session_items.id`` from a lifecycle or compat dict.
+
+        Catalogue ``item`` blobs use ``staff-q-`` ids; skip lookups need the
+        numeric lifecycle row id.
+
+        Args:
+            row: Lifecycle row, or a dict with ``placement_key`` / ``live_item_id``.
+
+        Returns:
+            ``live_session_items.id``.
+
+        Raises:
+            ValueError: No numeric lifecycle id can be resolved.
+        """
+        raw = row.get("id")
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str) and raw.isdigit():
+            return int(raw)
+        live_item_id = row.get("live_item_id")
+        if live_item_id is not None:
+            return int(live_item_id)
+        placement = str(row.get("placement_key") or "").strip()
+        if placement:
+            found = self.conn.execute(
+                """
+                SELECT id FROM live_session_items
+                WHERE placement_key = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (placement,),
+            ).fetchone()
+            if found is not None:
+                return int(found["id"])
+        raise ValueError(
+            f"Cannot resolve live_session_items.id from lifecycle row id={raw!r}"
+        )
+
     def _skipped_ids_for_live_item(self, item: dict[str, Any] | int) -> set[int]:
         """Roster ids already skipped on this lifecycle item.
 
@@ -27937,7 +27977,7 @@ class SchoolDB(LovesDB):
             item = dict(item)
         with self._lock:
             if isinstance(item, dict):
-                live_item_id = int(item["id"])
+                live_item_id = self._live_session_item_sqlite_id(item)
                 question_key = self._live_question_key(item)
             else:
                 live_item_id = int(item)

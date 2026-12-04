@@ -72,8 +72,8 @@ let refreshed = 0;
 const ctx = {
   HTMLElement,
   $: (id) => (id === "live-question-list" ? host : null),
-  lifecycleResults: new Map([[7, { response_count: 3, eligible_count: 12, tally: { responded: 3, present: 12 } }]]),
-  lastLiveItems: [{ id: 7, response_mode: "individual", item: { type: "numeric" } }],
+  lifecycleResults: new Map([["pk:fixture-7", { placement_key: "fixture-7", response_count: 3, eligible_count: 12, tally: { responded: 3, present: 12 } }]]),
+  lastLiveItems: [{ id: 7, placement_key: "fixture-7", response_mode: "individual", item: { type: "numeric" } }],
   refreshLifecycleResults: async () => { refreshed += 1; },
 };
 vm.createContext(ctx);
@@ -98,6 +98,10 @@ class AnsweredCounterRepaintTests(unittest.TestCase):
             for name in (
                 "liveQuestionCardHosts",
                 "liveQuestionCardForItem",
+                                "lifecycleResultsCacheKey",
+                "lifecycleResultsForRow",
+                "lifecycleResultsForLiveItemId",
+                "lifecycleResultsStore",
                 "lifecycleRowIsRank",
                 "adoptLifecycleResponseCounts",
                 "paintLifecycleProgressInPlace",
