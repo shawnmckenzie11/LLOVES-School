@@ -46348,22 +46348,12 @@ class SchoolDB(LovesDB):
                         ) VALUES (?, ?, ?, ?, ?, ?, 'live', ?)
                         ON CONFLICT(class_id, run_key, question_key, student_id)
                         DO UPDATE SET
-                            earned = MAX(group_engagement.earned, excluded.earned),
-                            possible = MAX(group_engagement.possible, excluded.possible),
                             source = CASE
-                                WHEN excluded.earned > group_engagement.earned
-                                THEN excluded.source
                                 WHEN group_engagement.source = 'live_submit'
                                 THEN 'live'
                                 ELSE group_engagement.source
                             END,
-                            recorded_at = CASE
-                                WHEN excluded.earned > group_engagement.earned
-                                THEN excluded.recorded_at
-                                WHEN group_engagement.source = 'live_submit'
-                                THEN excluded.recorded_at
-                                ELSE group_engagement.recorded_at
-                            END
+                            recorded_at = excluded.recorded_at
                         """,
                         (
                             class_id,
