@@ -481,7 +481,9 @@ class GroupCatchupTypesTests(ChallengeHarness):
         js = (LMS_DIR / "static" / "catchup.js").read_text(encoding="utf-8")
         self.assertIn("button.hidden = true;", js)
         self.assertIn("pool.hidden = ready;", js)
-        self.assertIn('remove.setAttribute("aria-label", "Remove");', js)
+        self.assertIn("`Remove ${item} from your order`", js)
+        self.assertIn('"Remove from your order"', js)
+        self.assertIn('const item = (button.textContent || "")', js)
         self.assertIn('question?.group_rank || liveKind === "rank"', js)
 
     def test_group_catchup_phone_presence_saves_and_is_refused_after_submit(self) -> None:

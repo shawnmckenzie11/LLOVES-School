@@ -198,7 +198,9 @@ function toggleCatchupRank(card, button) {
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "catchup-rank-remove";
-      remove.setAttribute("aria-label", "Remove");
+      // setAttribute escapes the value; textContent is already plain text.
+      const item = (button.textContent || "").replace(/\s+/g, " ").trim();
+      remove.setAttribute("aria-label", item ? `Remove ${item} from your order` : "Remove from your order");
       remove.textContent = "×";
       row.append(badge, label, remove);
       list.appendChild(row);
