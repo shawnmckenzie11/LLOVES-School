@@ -347,9 +347,26 @@ function isClosedSnapshotSlot(slot) {
  * @param {(data: any) => void} applyIncoming
  * @returns {Promise<void>}
  */
-async function ensureClosedBoardSnapshotOnce(key, urls, applyIncoming) {
-  if (closedBoardSnapshotDone.has(key)) return;
-  let flight = closedBoardSnapshotFlight.get(key);
+/**
+ * Cache scope for a closed-board snapshot (session or run plus prompt).
+ * @param {HTMLElement} slot
+ * @param {string} mapKey phoneRoots map key.
+ * @returns {string}
+ */
+export function closedBoardSnapshotCacheKey(slot, mapKey) {
+  const session = String(document.documentElement.dataset.liveSessionId || "").trim();
+  const run = String(document.documentElement.dataset.liveRunKey || "").trim();
+  const prompt =
+    String(slot.getAttribute("data-qboard-prompt") || "").trim() ||
+    String(mapKey || "").replace(/^live:/, "");
+  if (session && prompt) return `${session}:${run}:${prompt}`;
+  if (run && prompt) return `${run}:${prompt}`;
+  return `legacy:${prompt || mapKey}`;
+}
+
+async function ensureClosedBoardSnapshotOnce(cacheKey, urls, applyIncoming) {
+  if (closedBoardSnapshotDone.has(cacheKey)) return;
+  let flight = closedBoardSnapshotFlight.get(cacheKey);
   if (flight) {
     await flight;
     return;
@@ -363,13 +380,13 @@ async function ensureClosedBoardSnapshotOnce(key, urls, applyIncoming) {
     const data = await res.json().catch(() => null);
     if (!res.ok || !data) return;
     applyIncoming(data);
-    closedBoardSnapshotDone.add(key);
+    closedBoardSnapshotDone.add(cacheKey);
   })();
-  closedBoardSnapshotFlight.set(key, flight);
+  closedBoardSnapshotFlight.set(cacheKey, flight);
   try {
     await flight;
   } finally {
-    closedBoardSnapshotFlight.delete(key);
+    closedBoardSnapshotFlight.delete(cacheKey);
   }
 }
 
@@ -414,7 +431,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     const initial = String(slot.getAttribute("data-qboard-initial-feedback") || "");
     if (initial) paintBoardFeedback(slot, initial);
     if (isClosedSnapshotSlot(slot) && typeof root._applyIncoming === "function" && root._boardUrls) {
-      await ensureClosedBoardSnapshotOnce(key, root._boardUrls, root._applyIncoming);
+      await ensureClosedBoardSnapshotOnce(closedBoardSnapshotCacheKey(slot, key), root._boardUrls, root._applyIncoming);
     } else {
       root._poll?.kick?.(true);
     }
@@ -547,7 +564,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         { board, submit, change, typed: text, tools, root },
         { allowChange: !readOnly }
       );
-      poll.stop();
+      root._poll?.stop?.();
     }
     if (root._editingLocked && !root._awaitingChange) {
       submit.hidden = true;
@@ -610,7 +627,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         const data = await res.json().catch(() => ({}));
         if (boardWriteRejected(res.status, data) || res.status === 409) {
           since = 0;
-          poll.kick(true);
+          ensureBoardPoll().kick(true);
           return null;
         }
         if (!res.ok) return null;
@@ -958,33 +975,45 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     paintBoardFeedback(place.slot, "");
     thawPhone();
     since = 0;
-    poll.kick(true);
+    ensureBoardPoll().kick(true);
   });
 
-  const poll = createBoardDeltaPoll({
-    isShown: () => place.slot.isConnected && !place.slot.hidden,
-    poll() {
-      const query = since ? `?since=${since}` : "";
-      return fetch(urls.read + query, studentInit({ credentials: "same-origin", headers: { Accept: "application/json" } })).then(
-        async (res) => {
-          if (res.status === 429 || res.status === 503 || res.status >= 500) {
-            return { status: res.status, busy: true };
+  const closedMount = isClosedSnapshotSlot(slot);
+  /**
+   * Lazy board delta poll so a closed first mount never arms ``schedule()``.
+   * @returns {ReturnType<typeof createBoardDeltaPoll>}
+   */
+  function ensureBoardPoll() {
+    if (root._poll) return root._poll;
+    const poll = createBoardDeltaPoll({
+      isShown: () => place.slot.isConnected && !place.slot.hidden,
+      poll() {
+        const query = since ? `?since=${since}` : "";
+        return fetch(urls.read + query, studentInit({ credentials: "same-origin", headers: { Accept: "application/json" } })).then(
+          async (res) => {
+            if (res.status === 429 || res.status === 503 || res.status >= 500) {
+              return { status: res.status, busy: true };
+            }
+            const data = await res.json().catch(() => null);
+            if (!res.ok) return { status: res.status, busy: res.status >= 500 };
+            return { ...(data || {}), status: res.status };
           }
-          const data = await res.json().catch(() => null);
-          if (!res.ok) return { status: res.status, busy: res.status >= 500 };
-          return { ...(data || {}), status: res.status };
-        }
-      );
-    },
-    onDelta: applyIncoming,
-  });
-  polls.add(poll);
-  root._poll = poll;
+        );
+      },
+      onDelta: applyIncoming,
+    });
+    polls.add(poll);
+    root._poll = poll;
+    return poll;
+  }
 
+  root._ensureBoardPoll = ensureBoardPoll;
   root._applyIncoming = applyIncoming;
   root._boardUrls = urls;
-  if (isClosedSnapshotSlot(slot)) {
-    await ensureClosedBoardSnapshotOnce(key, urls, applyIncoming);
+  if (closedMount) {
+    await ensureClosedBoardSnapshotOnce(closedBoardSnapshotCacheKey(slot, key), urls, applyIncoming);
+  } else {
+    ensureBoardPoll();
   }
 
   submit.addEventListener("click", async () => {
@@ -1014,7 +1043,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
     const fallback = options.submittedLine || "Submitted ✓";
     showLine(root, String(payload.status_line || fallback), "status");
     since = 0;
-    poll.kick(true);
+    ensureBoardPoll().kick(true);
     const promptId =
       place.slot.getAttribute("data-qboard-prompt") ||
       place.slot.getAttribute("data-qboard-catchup") ||

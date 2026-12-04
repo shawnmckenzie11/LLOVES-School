@@ -1886,6 +1886,8 @@ def _register_request_hooks(app: Flask) -> None:
     app.errorhandler(413)(upload_too_large)
     app.before_request(_mark_live_state_started)
     app.after_request(_close_live_poll_connection)
+    app.after_request(_flush_engagement_rev_bumps)
+    app.after_request(_lloves_worker_pid)
     app.context_processor(_help_menu_context)
 
 
@@ -1928,6 +1930,30 @@ def _mark_live_state_started():
     """
     if is_live_state_poll(request.path):
         g.live_state_started = time.perf_counter()
+
+def _flush_engagement_rev_bumps(response: Response) -> Response:
+    """Write coalesced ``engagement_rev`` bumps once the request's writes committed."""
+    try:
+        school = current_app.config.get("SCHOOL_DB")
+        flush = getattr(school, "flush_engagement_rev_bumps", None)
+        if callable(flush):
+            flush()
+    except Exception:  # noqa: BLE001 - flush must never break a response
+        logger.debug("engagement_rev flush failed", exc_info=True)
+    return response
+
+
+
+
+def _lloves_worker_pid(response: Response) -> Response:
+    """Expose gunicorn worker pid on student live polls and submit (MCK-607 repro)."""
+    try:
+        path = request.path or ""
+        if is_live_state_poll(path) or path.rstrip("/") == "/api/student/live-prompt/response":
+            response.headers["X-Lloves-Worker-Pid"] = str(os.getpid())
+    except Exception:  # noqa: BLE001
+        pass
+    return response
 
 def _close_live_poll_connection(response):
     """Drop keepalive on live ``/state`` so idle tabs cannot pile up sockets.

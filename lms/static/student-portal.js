@@ -71,6 +71,11 @@ import {
   paintBoardFeedback,
 } from "/static/question_board_ui.js";
 import {
+  createEngagementEpochGuard,
+  STUDENT_STATE_FETCH_MS,
+} from "/static/student_engagement_epoch.js";
+import { armStudentStateAbort, STUDENT_RETRY_FLOOR_MS } from "/static/student_state_poll_mck607.js";
+import {
   answeredStackAriaLabel,
   partitionAnsweredStack,
   readAnsweredStackExpanded,
@@ -625,11 +630,27 @@ const liveSubmitInFlight = new Set();
 /** @type {number} */
 let lastStateSeq = -1;
 let lastPollStamp = "";
+const engagementGuard = createEngagementEpochGuard();
+function engagementEpochAdvances(data) {
+  return engagementGuard.engagementEpochAdvances(data);
+}
+function noteEngagementEpoch(data) {
+  engagementGuard.noteEngagementEpoch(data);
+}
+function adoptPolledEngagementRev(data) {
+  engagementGuard.adoptPolledRev(data);
+}
+/** @type {AbortController | null} */
+let studentStateAbort = null;
 let lastPrefetchCh = "";
 let lastTallyTouch = "";
 let lastSlideRev = null;
 /** One student /state at a time. A second tick waits until it finishes. */
 let studentPollInFlight = false;
+/** True when the in-flight /state abort came from a manual Retry. */
+let studentManualRetry = false;
+/** Epoch ms of the last accepted manual Retry. */
+let lastStudentManualRetryAt = -1;
 /**
  * One coalesced follow-up. A healthy overlap may run it once.
  * Busy / 503 keeps the backoff timer instead of firing immediately.
@@ -857,8 +878,9 @@ function flashEngagementBonus(delta) {
  * Paint the engagement chip, flashing a bonus when the numerator gains a fraction.
  * @param {unknown} next
  */
-function paintEngagementChip(next) {
+function paintEngagementChip(next, epochData) {
   if (!meEngagementEl) return;
+  if (epochData && !engagementEpochAdvances(epochData)) return;
   const text = String(next || "0/0");
   const prevN = engagementNumerator(lastEngagementText);
   const nextN = engagementNumerator(text);
@@ -875,6 +897,7 @@ function paintEngagementChip(next) {
     }
   }
   lastEngagementText = text;
+  if (epochData) noteEngagementEpoch(epochData);
 }
 
 /**
@@ -888,13 +911,20 @@ function studentCelebrateOnly(payload) {
 
 function paintMe(payload) {
   if (!meEl) return;
+  const me = payload.me || {};
+  if (engagementEpochAdvances(payload)) {
+    paintEngagementChip(me.engagement || "0/0", payload);
+    if (meGroupEngagementEl && !studentCelebrateOnly(payload)) {
+      meGroupEngagementEl.textContent = String(me.group_engagement || "0/0");
+    }
+    noteEngagementEpoch(payload);
+  }
   if (studentCelebrateOnly(payload)) {
     meEl.hidden = true;
     if (answeredStackHost) answeredStackHost.hidden = true;
     return;
   }
   meEl.hidden = false;
-  const me = payload.me || {};
   if (meAvatarEl) {
     meAvatarEl.hidden = !paintAvatar(meAvatarEl, me.character);
   }
@@ -905,10 +935,6 @@ function paintMe(payload) {
     meChipEl.hidden = !chip;
     if (chip) meChipEl.title = "Meet window only";
     else meChipEl.removeAttribute("title");
-  }
-  paintEngagementChip(me.engagement || "0/0");
-  if (meGroupEngagementEl) {
-    meGroupEngagementEl.textContent = String(me.group_engagement || "0/0");
   }
   if (meRankEl) meRankEl.hidden = true;
   setTabTitle(String(me.codename || ""));
@@ -7754,9 +7780,18 @@ function scheduleNewsState() {
  * @param {{engagement?: string, group_engagement?: string}} data
  */
 function applySelfEngagement(data) {
+  if (!engagementEpochAdvances(data)) return;
   if (isEngagementFraction(data?.engagement)) {
-    paintEngagementChip(data.engagement);
-    if (lastStudentPayload?.me) lastStudentPayload.me.engagement = String(data.engagement);
+    paintEngagementChip(data.engagement, data);
+    if (lastStudentPayload?.me) {
+      lastStudentPayload.me.engagement = String(data.engagement);
+      if (data.engagement_epoch) {
+        lastStudentPayload.me.engagement_epoch = String(data.engagement_epoch);
+      }
+      if (data.engagement_rev != null) {
+        lastStudentPayload.me.engagement_rev = Number(data.engagement_rev);
+      }
+    }
   }
   if (isEngagementFraction(data?.group_engagement) && meGroupEngagementEl) {
     meGroupEngagementEl.textContent = String(data.group_engagement);
@@ -7764,6 +7799,7 @@ function applySelfEngagement(data) {
       lastStudentPayload.me.group_engagement = String(data.group_engagement);
     }
   }
+  noteEngagementEpoch(data);
 }
 
 /**
@@ -7794,7 +7830,11 @@ function ensureStudentNewsWire(sessionId) {
       if (event && event.type === "engagement_self") {
         const meId = Number(lastStudentPayload?.me?.id) || 0;
         if (Number(event.student_id) !== meId) return;
-        applySelfEngagement(event);
+        applySelfEngagement({
+          ...event,
+          live_session_id: event.live_session_id ?? lastStudentPayload?.live_session_id,
+          live_run_key: event.live_run_key ?? lastStudentPayload?.live_run_key,
+        });
         return;
       }
       if (event && (event.type === "board_ink" || event.type === "board_show")) {
@@ -7923,18 +7963,35 @@ function scheduleStudentPoll() {
 }
 
 /**
- * User Retry: one /state when none is in flight, plus one heartbeat.
- * Does not reload, does not queue a second request, and does not
- * pull the busy delay back to 0.
+ * User Retry: reset busy backoff to 0 and fetch /state now.
+ * If a poll is in flight, abort it and send exactly one replacement.
+ * A second tap inside ``STUDENT_RETRY_FLOOR_MS`` is ignored.
+ * Does not reload.
  */
 function reissueStudentStateOnce() {
-  if (studentPollInFlight) return;
+  const now = Date.now();
+  if (lastStudentManualRetryAt >= 0 && now - lastStudentManualRetryAt < STUDENT_RETRY_FLOOR_MS) {
+    return;
+  }
+  lastStudentManualRetryAt = now;
+  studentBackoffMs = 0;
+  studentManualRetry = true;
+  if (studentPollInFlight) {
+    if (studentStateAbort) {
+      try {
+        studentStateAbort.abort();
+      } catch (_err) {
+        /* already finished */
+      }
+    }
+    studentPollQueued = true;
+  }
   if (studentPollTimer) {
     window.clearTimeout(studentPollTimer);
     studentPollTimer = 0;
   }
   document.dispatchEvent(new CustomEvent("lloves-live-retry"));
-  void tick();
+  if (!studentPollInFlight) void tick();
 }
 
 if (window.__llovesLiveLinkOk === false) setStudentReconnectBanner(true);
@@ -7999,9 +8056,27 @@ async function tick() {
     if (lastPrefetchCh) params.set("prefetch_ch", lastPrefetchCh);
     if (lastTallyTouch) params.set("tally_touch", lastTallyTouch);
     if (lastSlideRev != null) params.set("slide_rev", String(lastSlideRev));
+    if (engagementGuard.snapshot().rev >= 0) params.set("engagement_rev", String(engagementGuard.snapshot().rev));
     const qs = params.toString() ? `?${params}` : "";
     const pollSentAt = Date.now();
-    const res = await fetch(`/api/student/state${qs}`, visitFetchInit());
+    studentStateAbort = typeof AbortController === "function" ? new AbortController() : null;
+    const fetchInit = visitFetchInit(
+      studentStateAbort ? { signal: studentStateAbort.signal } : {}
+    );
+    const abortTimer = armStudentStateAbort(studentStateAbort);
+    let res;
+    try {
+      res = await fetch(`/api/student/state${qs}`, fetchInit);
+    } catch (err) {
+      if (studentStateAbort?.signal?.aborted) {
+        if (!studentManualRetry) noteStudentPollBusy(0);
+        return;
+      }
+      throw err;
+    } finally {
+      if (abortTimer) window.clearTimeout(abortTimer);
+      studentStateAbort = null;
+    }
     const pollReceivedAt = Date.now();
     const pollRttMs = pollReceivedAt - pollSentAt;
     const retryAfterMs = retryAfterMsFromResponse(res, pollReceivedAt);
@@ -8038,6 +8113,7 @@ async function tick() {
     if (data.unchanged) {
       studentNewsTries = 0;
       if (data.stamp) lastPollStamp = String(data.stamp);
+      if (data.engagement_rev != null) adoptPolledEngagementRev(data);
       if (data.prefetch_ch) void maybeRefreshLivePrefetch(String(data.prefetch_ch));
       if (data.state_seq != null) lastStateSeq = Number(data.state_seq);
       const nextTally = data.tally_touch ? String(data.tally_touch) : lastTallyTouch;
@@ -8064,6 +8140,16 @@ async function tick() {
       if (data.live_session_id && data.status !== "ended") {
         ensureStudentNewsWire(data.live_session_id);
       }
+      if (data.me && engagementEpochAdvances(data)) {
+        applySelfEngagement({
+          engagement: data.me.engagement,
+          group_engagement: data.me.group_engagement,
+          engagement_rev: data.engagement_rev,
+          engagement_epoch: data.me.engagement_epoch || data.engagement_epoch,
+          live_session_id: data.live_session_id,
+          live_run_key: data.live_run_key,
+        });
+      }
       studentNewsWire?.noteSeq(lastStateSeq);
       noteStudentPollRtt(pollRttMs);
       markStudentLiveFrameFresh();
@@ -8071,6 +8157,7 @@ async function tick() {
       return;
     }
     if (data.stamp) lastPollStamp = String(data.stamp);
+    if (data.engagement_rev != null) adoptPolledEngagementRev(data);
     if (data.tally_touch != null) lastTallyTouch = String(data.tally_touch);
     seedTallyTouchOptIn(data);
     studentNewsTries = 0;
@@ -8102,12 +8189,20 @@ async function tick() {
       return;
     }
     const prevSeq = lastStateSeq;
+    if (data.live_run_key) {
+      document.documentElement.dataset.liveRunKey = String(data.live_run_key);
+    }
+    if (data.live_session_id) {
+      document.documentElement.dataset.liveSessionId = String(data.live_session_id);
+    }
     lastStudentPayload = data;
     applyTeacherProjection(data);
     studentNewsWire?.noteSeq(lastStateSeq);
     applyLayout(data);
     paintCelebrate(data);
     if (data.celebrate) {
+      // MCK-607: reconcile the chip from the server's final tier1 at End.
+      paintMe(data);
       paintAnsweredStackChrome([], false, data);
       if (liveQuestionStack instanceof HTMLElement) {
         liveQuestionStack.hidden = true;
@@ -8200,7 +8295,9 @@ async function tick() {
     studentNewsFetch = false;
     const queued = studentPollQueued;
     studentPollQueued = false;
+    studentManualRetry = false;
     // Busy already scheduled the next poll. Do not stampede another /state.
+    // A manual Retry has backoff 0, so the one replacement runs now.
     if (queued && studentBackoffMs <= 0) return tick();
     if (!studentPollTimer) scheduleStudentPoll();
   }

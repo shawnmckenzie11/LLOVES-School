@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from collections import OrderedDict
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Collection, Iterator
 
 from formative_live_board import strip_shown_board_names
 
@@ -3163,7 +3163,6 @@ class LovesDB:
 
         events = SqliteEngagementEvents(self.conn, self._lock)
         events.ensure_schema()
-        events.on_append = self.bump_live_card_cache
         self.engagement = events
 
     def _student_question_ink_locked(self, run_key: str, board_key: str, owner: str) -> bool:
@@ -3252,7 +3251,6 @@ class LovesDB:
 
         events = PostgresEngagementEvents(presence)
         events.ensure_schema()
-        events.on_append = self.bump_live_card_cache
         self.engagement = events
 
     _artifact_move_throttle = MoveThrottle()
@@ -3288,6 +3286,10 @@ class LovesDB:
         store = getattr(self, "engagement", None)
         if store is None or kind not in ENGAGEMENT_KINDS or poll_budget_expired():
             return False
+        try:
+            from live_engagement_rev import engagement_rev_kind
+        except ImportError:
+            from lms.live_engagement_rev import engagement_rev_kind
         try:
             sid = int(session_id) if session_id not in (None, "") else None
             run_key = ""
@@ -3333,8 +3335,10 @@ class LovesDB:
             )
             if kind == "item.offered" and sid is not None:
                 self.forget_question_alias_cache(sid)
+            if sid is not None:
+                self.bump_live_card_cache(session_id=sid, tier1=engagement_rev_kind(kind))
             else:
-                self.bump_live_card_cache()
+                self.bump_live_card_cache(tier1=False)
             return True
         except Exception:  # noqa: BLE001 - the student action already succeeded
             logger.exception("engagement event %s not stored", kind)
@@ -3347,6 +3351,8 @@ class LovesDB:
         live_session: int | None = None,
         run_key: str | None = None,
         limit: int = 2000,
+        kinds: Collection[str] | None = None,
+        recent: bool = False,
     ) -> list[dict[str, Any]]:
         """Teacher-only read of the engagement log for one class.
 
@@ -3367,7 +3373,12 @@ class LovesDB:
                 return []
             run_key = str(row["run_key"])
         return store.list_for_class(
-            int(class_id), live_session=live_session, run_key=run_key, limit=limit
+            int(class_id),
+            live_session=live_session,
+            run_key=run_key,
+            limit=limit,
+            kinds=kinds,
+            recent=recent,
         )
 
     def list_engagement_rollup(
@@ -3718,7 +3729,10 @@ class LovesDB:
         Args:
             session_id: ``live_class_sessions.id``. ``None`` drops every session.
         """
-        self.bump_live_card_cache()
+        if session_id not in (None, ""):
+            self.bump_live_card_cache(session_id=int(session_id), tier1=True)
+        else:
+            self.bump_live_card_cache(tier1=False)
         cache = getattr(self, "_question_alias_cache", None)
         if not cache:
             return
@@ -4030,7 +4044,7 @@ class LovesDB:
             class_id: Game-show ``classes.id``.
             run_key: Live run uuid. Empty clears every cached run for the class.
         """
-        self.bump_live_card_cache()
+        self.bump_live_card_cache(tier1=False)
         with self._lock:
             cache = getattr(self, "_board_group_cache", None)
             if not cache:
@@ -4083,14 +4097,53 @@ class LovesDB:
             live_item_id=live_item_id,
         )
 
-    def bump_live_card_cache(self) -> None:
-        """Forget the shared live-card bundle.
+    def bump_live_card_cache(
+        self,
+        *,
+        session_id: int | None = None,
+        tier1: bool = True,
+    ) -> None:
+        """Forget the in-process live-card bundle and queue ``engagement_rev``.
 
-        A score step, a new engagement row, or a removed question calls
-        this so the next poll rereads. The bump is a counter in this
-        process. It does not write SQLite.
+        Cross-worker busts use ``engagement_rev`` on ``live_class_sessions``
+        (flushed after commit). Tier-1 bumps only; ink and artifacts skip
+        the shared revision.
+
+        Args:
+            session_id: Live session to bump when ``tier1`` is True.
+            tier1: When True, queue one coalesced ``engagement_rev`` write.
         """
         self._live_card_gen = int(getattr(self, "_live_card_gen", 0)) + 1
+        if not tier1 or session_id in (None, ""):
+            return
+        try:
+            from live_engagement_rev import queue_engagement_rev_bump
+        except ImportError:
+            from lms.live_engagement_rev import queue_engagement_rev_bump
+
+        queue_engagement_rev_bump(self, int(session_id))
+
+    def flush_engagement_rev_bumps(self) -> None:
+        """Write pending ``engagement_rev`` bumps (request end)."""
+        try:
+            from live_engagement_rev import flush_engagement_rev_bumps
+        except ImportError:
+            from lms.live_engagement_rev import flush_engagement_rev_bumps
+
+        flush_engagement_rev_bumps(self)
+
+    def _live_card_session_lock(self, session_id: int) -> threading.Lock:
+        """One rebuild lock per live session (single-flight)."""
+        meta = getattr(self, "_live_card_session_locks_meta", None)
+        if meta is None:
+            meta = threading.Lock()
+            self._live_card_session_locks_meta = meta
+        with meta:
+            locks = getattr(self, "_live_card_session_locks", None)
+            if locks is None:
+                locks = {}
+                self._live_card_session_locks = locks
+            return locks.setdefault(int(session_id), threading.Lock())
 
     def _live_student_card(
         self, class_id: int, live_session_id: int, student_id: int
@@ -4115,7 +4168,6 @@ class LovesDB:
         sid_session = int(live_session_id)
         who = int(student_id)
         gen = int(getattr(self, "_live_card_gen", 0))
-        now = time.monotonic()
         game = getattr(self, "game", None)
         by_student: dict[Any, Any] = {}
         if game is not None:
@@ -4130,17 +4182,48 @@ class LovesDB:
         if bundles is None:
             bundles = {}
             self._live_card_bundles = bundles
-        slot = bundles.get(sid_session)
-        if (
-            slot is not None
-            and slot[0] == gen
-            and slot[1] == cid
-            and slot[2] == team_sig
-            and now - slot[3] < 30.0
-        ):
-            found = slot[4].get(who)
-            if found is not None:
-                return found
+        empty = {
+            "tier1": "0/0",
+            "group_engagement": "0/0",
+            "group_activity": False,
+            "engagement_rev": 0,
+        }
+        with self._live_card_session_lock(sid_session):
+            return self._live_student_card_locked(
+                cid,
+                sid_session,
+                who,
+                gen,
+                team_sig,
+                bundles,
+                game,
+                by_student,
+                empty,
+            )
+
+    def _live_student_card_locked(
+        self,
+        cid: int,
+        sid_session: int,
+        who: int,
+        gen: int,
+        team_sig: tuple,
+        bundles: dict[Any, Any],
+        game: Any,
+        by_student: dict[Any, Any],
+        empty: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Rebuild or reuse the session card bundle. Caller holds the session lock."""
+        try:
+            from live_engagement_rev import (
+                LIVE_CARD_EVENT_KINDS,
+                adopt_foreign_engagement_rev,
+            )
+        except ImportError:
+            from lms.live_engagement_rev import (
+                LIVE_CARD_EVENT_KINDS,
+                adopt_foreign_engagement_rev,
+            )
         try:
             from board_poll_score import live_card_bonus, shift_fraction
         except ImportError:
@@ -4148,18 +4231,52 @@ class LovesDB:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT run_key, status, ended_at FROM live_class_sessions
+                SELECT run_key, status, ended_at,
+                       COALESCE(engagement_rev, 0) AS engagement_rev
+                FROM live_class_sessions
                 WHERE id = ? AND class_id = ?
                 """,
                 (sid_session, cid),
             ).fetchone()
-        empty = {"tier1": "0/0", "group_engagement": "0/0", "group_activity": False}
         if row is None or not str(row["run_key"] or ""):
             return empty
+        live_rev = int(row["engagement_rev"] or 0)
+        slot = bundles.get(sid_session)
+        if (
+            slot is not None
+            and slot[0] == gen
+            and slot[1] == live_rev
+            and slot[2] == cid
+            and slot[3] == team_sig
+            and time.monotonic() - slot[4] < 30.0
+        ):
+            found = slot[5].get(who)
+            if found is not None:
+                return found
+        # A local score write already bumped _live_card_gen. Only a same-gen
+        # higher rev is a cross-worker bump and belongs in the 1s adopt floor.
+        foreign = slot is not None and slot[0] == gen and live_rev > int(slot[1])
+        if foreign and not adopt_foreign_engagement_rev(
+            self,
+            sid_session,
+            cached_rev=int(slot[1]),
+            live_rev=live_rev,
+        ):
+            found = slot[5].get(who) if slot is not None else None
+            if found is not None:
+                return found
+            return empty
+        self._live_card_rebuilds = int(getattr(self, "_live_card_rebuilds", 0)) + 1
         run_key = str(row["run_key"])
         active = str(row["status"] or "") == "active"
         ended_at = str(row["ended_at"] or "").strip()
-        events = self.list_engagement_events(cid, live_session=sid_session, run_key=run_key)
+        events = self.list_engagement_events(
+            cid,
+            live_session=sid_session,
+            run_key=run_key,
+            kinds=LIVE_CARD_EVENT_KINDS,
+            recent=True,
+        )
         student_ids: list[int] = []
         team_for: dict[int, int | None] = {}
         if game is not None:
@@ -4231,8 +4348,9 @@ class LovesDB:
                 "tier1": tier,
                 "group_engagement": group,
                 "group_activity": started,
+                "engagement_rev": live_rev,
             }
-        bundles[sid_session] = (gen, cid, team_sig, time.monotonic(), cards)
+        bundles[sid_session] = (gen, live_rev, cid, team_sig, time.monotonic(), cards)
         return cards.get(who, empty)
 
     def student_group_engagement_display(
@@ -4268,6 +4386,8 @@ class LovesDB:
         return {
             "tier1": str(card.get("tier1") or "0/0"),
             "group_activity": bool(card.get("group_activity")),
+            "group_engagement": str(card.get("group_engagement") or "0/0"),
+            "engagement_rev": int(card.get("engagement_rev") or 0),
         }
 
     def _cached_live_engagement_snapshot(
@@ -4347,16 +4467,55 @@ class LovesDB:
             me["engagement"] = "0/0"
             me["group_engagement"] = "0/0"
             me["show_team_score"] = False
+            me["engagement_rev"] = 0
+            me["engagement_epoch"] = "0|0/0"
             return payload
         snap = self.student_live_engagement_fields(
             int(class_id), int(live_session_id), int(student_id)
         )
-        me["engagement"] = str(snap.get("tier1") or "0/0")
-        me["group_engagement"] = self.student_group_engagement_display(
+        tier = str(snap.get("tier1") or "0/0")
+        rev = int(snap.get("engagement_rev") or 0)
+        me["engagement"] = tier
+        me["group_engagement"] = str(snap.get("group_engagement") or "0/0")
+        me["show_team_score"] = bool(snap.get("group_activity"))
+        try:
+            from live_engagement_rev import live_card_engagement_epoch
+        except ImportError:
+            from lms.live_engagement_rev import live_card_engagement_epoch
+        me["engagement_rev"] = rev
+        me["engagement_epoch"] = live_card_engagement_epoch(rev, tier)
+        payload["engagement_rev"] = rev
+        payload["engagement_epoch"] = me["engagement_epoch"]
+        return payload
+
+    def student_live_engagement_poll_patch(
+        self,
+        class_id: int,
+        live_session_id: int,
+        student_id: int,
+    ) -> dict[str, Any]:
+        """Small engagement slice for unchanged polls (stamp unchanged, rev moved)."""
+        snap = self.student_live_engagement_fields(
             int(class_id), int(live_session_id), int(student_id)
         )
-        me["show_team_score"] = bool(snap.get("group_activity"))
-        return payload
+        tier = str(snap.get("tier1") or "0/0")
+        group = str(snap.get("group_engagement") or "0/0")
+        rev = int(snap.get("engagement_rev") or 0)
+        try:
+            from live_engagement_rev import live_card_engagement_epoch
+        except ImportError:
+            from lms.live_engagement_rev import live_card_engagement_epoch
+        epoch = live_card_engagement_epoch(rev, tier)
+        return {
+            "engagement_rev": rev,
+            "engagement_epoch": epoch,
+            "me": {
+                "engagement": tier,
+                "group_engagement": group,
+                "engagement_rev": rev,
+                "engagement_epoch": epoch,
+            },
+        }
 
     def live_presence_label(self) -> str:
         """Cheap label for ``/health``. Does not ping or read a live session.
@@ -6522,6 +6681,11 @@ class LovesDB:
             self.conn.execute(
                 "ALTER TABLE live_class_sessions"
                 " ADD COLUMN board_gen INTEGER NOT NULL DEFAULT 0"
+            )
+        if "engagement_rev" not in cols:
+            self.conn.execute(
+                "ALTER TABLE live_class_sessions"
+                " ADD COLUMN engagement_rev INTEGER NOT NULL DEFAULT 0"
             )
         feedback_cols = {
             str(row[1])
@@ -34757,10 +34921,16 @@ class SchoolDB(LovesDB):
         fields = self.student_live_engagement_fields(
             int(class_id), int(session_id), int(student_id)
         )
-        result["engagement"] = str(fields.get("tier1") or "0/0")
-        result["group_engagement"] = self.student_group_engagement_display(
-            int(class_id), int(session_id), int(student_id)
-        )
+        tier = str(fields.get("tier1") or "0/0")
+        rev = int(fields.get("engagement_rev") or 0)
+        result["engagement"] = tier
+        result["group_engagement"] = str(fields.get("group_engagement") or "0/0")
+        try:
+            from live_engagement_rev import live_card_engagement_epoch
+        except ImportError:
+            from lms.live_engagement_rev import live_card_engagement_epoch
+        result["engagement_rev"] = rev
+        result["engagement_epoch"] = live_card_engagement_epoch(rev, tier)
         return result
 
     @emits("answer.submit", _ev_answer)
@@ -35013,7 +35183,9 @@ class SchoolDB(LovesDB):
                             revoke_vote_bonus_on_submit(
                                 self, session_id, int(sid), item_dict
                             )
-                        self.bump_live_card_cache()
+                        self.bump_live_card_cache(
+                            session_id=int(session_id), tier1=True
+                        )
                 self._attach_live_engagement(result, session_id, int(sid))
                 if recorded:
                     result["_answer_event_recorded"] = True
@@ -52865,7 +53037,7 @@ class SchoolDB(LovesDB):
             )
         if self.presence is not None:
             self.presence.mark_session_ended(int(session_id), ended_value)
-        self.bump_live_card_cache()
+        self.bump_live_card_cache(session_id=int(session_id), tier1=True)
         return self.get_live_session(session_id)
 
     def end_live_class_session(
@@ -54558,7 +54730,7 @@ class SchoolDB(LovesDB):
                 (now, session_id),
             )
             self.conn.commit()
-        self.bump_live_card_cache()
+        self.bump_live_card_cache(session_id=int(session_id), tier1=True)
         try:
             from live_fix import record_end_report
         except ImportError:
@@ -54686,6 +54858,15 @@ class SchoolDB(LovesDB):
                 payload["me"] = ended["me"]
             if ended.get("scoreboard"):
                 payload["scoreboard"] = ended["scoreboard"]
+            # MCK-607: the game-show `me` snapshot would drop the live
+            # card's final tier1, rev, and epoch. Re-attach them so the
+            # student chip can reconcile at End Class.
+            self.apply_student_live_engagement(
+                payload,
+                int(session_id),
+                int(class_id),
+                int(student_id),
+            )
         return payload
 
     def _finish_claim_key(self, class_id: int) -> str:
@@ -58191,6 +58372,23 @@ class SchoolDB(LovesDB):
             return ""
         return f"s{int(row['n'])}.{int(row['s1'])}.{int(row['s2'])}"
 
+    def _student_live_poll_session_row(self, session_id: int) -> dict[str, Any] | None:
+        """One live-session row for poll-open and ``engagement_rev``.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT id, status, COALESCE(engagement_rev, 0) AS engagement_rev
+                FROM live_class_sessions
+                WHERE id = ?
+                """,
+                (int(session_id),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def _student_live_poll_is_open(self, session_id: int) -> bool:
         """True when student ``/state`` should build a snapshot for this id.
 
@@ -58200,11 +58398,7 @@ class SchoolDB(LovesDB):
         Args:
             session_id: ``live_class_sessions.id``.
         """
-        with self._lock:
-            row = self.conn.execute(
-                "SELECT id, status FROM live_class_sessions WHERE id = ?",
-                (int(session_id),),
-            ).fetchone()
+        row = self._student_live_poll_session_row(session_id)
         if row is None:
             return False
         return self._session_open_for_student(
@@ -58243,6 +58437,7 @@ class SchoolDB(LovesDB):
         stamp: Any,
         student_id: int | None = None,
         tally_touch: Any = None,
+        engagement_rev: Any = None,
     ) -> dict[str, Any] | None:
         """Return a tiny payload when the student's seq and stamp still match.
 
@@ -58256,14 +58451,25 @@ class SchoolDB(LovesDB):
             seq: Client ``state_seq`` from the last full payload.
             stamp: Client ``live_student_poll_stamp`` from the last full payload.
             tally_touch: Client ``tally_touch`` from the last payload.
+            engagement_rev: Client ``engagement_rev`` from the last payload.
             student_id: Roster id, so the group part of the stamp is that
                 student's teams. ``None`` keeps the class-wide group token.
 
         Returns:
             Ended body, unchanged short-circuit, or ``None`` to rebuild.
         """
-        if not self._student_live_poll_is_open(session_id):
+        open_row = self._student_live_poll_session_row(session_id)
+        if open_row is None or not self._session_open_for_student(
+            {"id": int(open_row["id"]), "status": open_row["status"]}
+        ):
             return self._student_live_gone_payload(session_id)
+        current_engagement_rev = int(open_row.get("engagement_rev") or 0)
+        if engagement_rev not in (None, ""):
+            try:
+                if int(engagement_rev) != current_engagement_rev:
+                    return None
+            except (TypeError, ValueError):
+                return None
         try:
             requested = int(seq)
         except (TypeError, ValueError):
@@ -58285,6 +58491,7 @@ class SchoolDB(LovesDB):
             "unchanged": True,
             "state_seq": current_seq,
             "stamp": current_stamp,
+            "engagement_rev": current_engagement_rev,
         }
         # MCK-521: tally refresh is opt-in via ``tally_touch`` query param so
         # slide-forward unchanged polls stay O(1) (seq + stamp only).

@@ -1325,5 +1325,53 @@ class FanoutGuardTableTests(unittest.TestCase):
         self.assertIn("--sqlite-budget", text)
 
 
+class FanoutEngagementRevGuardTests(FanoutGuardTests):
+    """MCK-607: tier-1 engagement busts use ``engagement_rev``, not the poll stamp."""
+
+    def test_tier1_engagement_rev_bumps_without_poll_stamp(self) -> None:
+        """A tier-1 submit moves ``engagement_rev`` but not the scoped poll stamp."""
+        from test_mck607_engagement_rev import (  # noqa: WPS433 — fan-out suite hook
+            assert_engagement_rev_partition,
+            poll_stamp_statement_count,
+            POLL_STAMP_RUNTIME_BUDGET,
+        )
+        from live_engagement_rev import read_session_engagement_rev  # noqa: WPS433
+
+        assert_engagement_rev_partition(self)
+        watcher = 3
+        actor = 0
+        row = self._add("mc", False)
+        item = self._publish(row, False)
+        prompt = self.school._prompt_for_live_item(item)
+        self.assertIsNotNone(prompt)
+        runtime = poll_stamp_statement_count(
+            self.school, self.session_id, self.class_id, self.ids[watcher]
+        )
+        self.assertLessEqual(runtime, POLL_STAMP_RUNTIME_BUDGET)
+        before_stamp = self.school.live_student_poll_stamp(
+            self.session_id, self.class_id, self.ids[watcher]
+        )
+        before_rev = read_session_engagement_rev(self.school, self.session_id)
+        before_fields = self.school.student_live_engagement_fields(
+            self.class_id, self.session_id, self.ids[actor]
+        )
+        time.sleep(GAP_S)
+        self.school.submit_live_prompt_response(
+            int(prompt["id"]), self.ids[actor], {"choice": _MC[0]}
+        )
+        self.school.flush_engagement_rev_bumps()
+        after_stamp = self.school.live_student_poll_stamp(
+            self.session_id, self.class_id, self.ids[watcher]
+        )
+        after_rev = read_session_engagement_rev(self.school, self.session_id)
+        after_fields = self.school.student_live_engagement_fields(
+            self.class_id, self.session_id, self.ids[actor]
+        )
+        self.assertEqual(after_stamp, before_stamp)
+        self.assertGreater(after_rev, before_rev)
+        self.assertEqual(str(after_fields.get("tier1") or ""), "1/1")
+        self.assertNotEqual(after_fields.get("tier1"), before_fields.get("tier1"))
+
+
 if __name__ == "__main__":
     unittest.main()
