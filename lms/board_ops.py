@@ -392,6 +392,53 @@ def feedback_released(rows: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _text_runs_field(op: dict[str, Any], text: str) -> dict[str, Any]:
+    """Normalize optional highlight ``runs`` on a ``text_upsert`` op.
+
+    Runs are stored only when there are at least two styled segments that
+    cover the full label body. A missing or invalid list is omitted so older
+    rows are never rewritten on read.
+
+    Args:
+        op: One ``text_upsert`` object.
+        text: Label body the runs must cover.
+    """
+    raw = op.get("runs")
+    if not isinstance(raw, list) or len(raw) < 2:
+        return {}
+    body = str(text or "")
+    if not body:
+        return {}
+    cleaned: list[dict[str, Any]] = []
+    total = 0
+    for row in raw:
+        if not isinstance(row, dict):
+            return {}
+        try:
+            length = int(row.get("len") or 0)
+        except (TypeError, ValueError):
+            return {}
+        if length < 1:
+            return {}
+        total += length
+        item: dict[str, Any] = {"len": length}
+        if bool(row.get("bold")):
+            item["bold"] = True
+        if bool(row.get("underline")):
+            item["underline"] = True
+        script = str(row.get("script") or "").strip().lower()
+        if script in {"super", "sub"}:
+            item["script"] = script
+        if "size" in row:
+            stored = stored_text_size(row.get("size"))
+            if stored is not None:
+                item["size"] = stored
+        cleaned.append(item)
+    if total != len(body):
+        return {}
+    return {"runs": cleaned}
+
+
 def _text_style_fields(op: dict[str, Any]) -> dict[str, Any]:
     """Normalize optional text-format fields from a ``text_upsert`` op.
 
@@ -787,6 +834,7 @@ def _fold_text(
         "text": body[:240],
     }
     row.update(_text_style_fields(op))
+    row.update(_text_runs_field(op, body))
     if "size" not in row:
         row["size"] = read_text_size(None, present=False)
     texts[sid] = row
@@ -1196,11 +1244,13 @@ class _BoardStore:
         underline: bool | None = None,
         script: str | None = None,
         size: str | int | None = None,
+        runs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Append one ``text_upsert``. Another owner's label is left as-is.
 
         ``size`` is ``S``, ``M``, or ``L`` on the same text op. A missing
         size is not written. Legacy integers 1–4 are still accepted.
+        ``runs`` holds highlight-only styles when at least two segments apply.
 
         Args:
             run_key: Key minted when this live run started.
@@ -1240,16 +1290,16 @@ class _BoardStore:
                         "color": (color or "").strip() or cursor_color_for(who),
                         "team_id": team_id,
                     }
-                    text_op.update(
-                        _text_style_fields(
-                            {
-                                "bold": bold,
-                                "underline": underline,
-                                "script": script,
-                                "size": size,
-                            }
-                        )
-                    )
+                    style_seed: dict[str, Any] = {
+                        "bold": bold,
+                        "underline": underline,
+                        "script": script,
+                        "size": size,
+                    }
+                    if isinstance(runs, list):
+                        style_seed["runs"] = runs
+                    text_op.update(_text_style_fields(style_seed))
+                    text_op.update(_text_runs_field(style_seed, text_op["text"]))
                     ops = [text_op]
             return self._insert_ops(
                 exec_,
@@ -2350,6 +2400,7 @@ class _BoardStore:
                     "team_id": raw.get("team_id"),
                 }
                 text_op.update(_text_style_fields(raw))
+                text_op.update(_text_runs_field(raw, text_op["text"]))
                 if layer:
                     text_op["layer"] = layer
                 prepared.append(text_op)

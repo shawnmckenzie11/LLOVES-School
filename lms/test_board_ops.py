@@ -27,6 +27,8 @@ from board_ops import (  # noqa: E402
     BoardOpRejected,
     BoardSessionClosed,
     SqliteBoardOps,
+    _text_runs_field,
+    fold_one_board,
 )
 from live_presence import apply_locked_ddl  # noqa: E402
 
@@ -2320,6 +2322,166 @@ process.exit(0);
             )
 
 
+
+
+class Mck612TextRunsTests(unittest.TestCase):
+    """Highlight runs on text_upsert fold and store without rewriting legacy rows."""
+
+    def setUp(self) -> None:
+        """Private sqlite file with board ops schema."""
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "boards.sqlite"
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        self.store = SqliteBoardOps(conn)
+        self.store.ensure_schema()
+        self.conn = conn
+
+    def tearDown(self) -> None:
+        """Close the connection and remove the temp directory."""
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _ops(self, run_key: int, board: str) -> list[dict]:
+        """Return stored op JSON objects in sequence order."""
+        rows = self.conn.execute(
+            "SELECT op FROM board_ops WHERE run_key = ? AND board_key = ? ORDER BY board_seq",
+            (str(run_key), board),
+        ).fetchall()
+        return [json.loads(row["op"]) for row in rows]
+
+    def test_runs_round_trip_on_fold(self) -> None:
+        """Two styled segments survive append, reload, and fold."""
+        runs = [{"len": 2, "bold": True}, {"len": 3, "underline": True, "size": "L"}]
+        self.store.append_text(
+            612,
+            "solo:3",
+            owner="3",
+            name="A",
+            text_id="mix",
+            text="Hiya!",
+            x=0.2,
+            y=0.3,
+            color="#12202e",
+            team_id=None,
+            bold=True,
+            runs=runs,
+        )
+        stored = self._ops(612, "solo:3")[0]
+        self.assertEqual(stored["runs"], runs)
+        view = fold_one_board(self.store.load_keys(612, ["solo:3"]))
+        label = view["texts"][0]
+        self.assertEqual(label["runs"], runs)
+        self.assertEqual(label["text"], "Hiya!")
+
+    def test_legacy_whole_label_fold_without_runs_key(self) -> None:
+        """Older bold labels still fold and stored ops stay unmodified."""
+        self.store.append_ops(
+            613,
+            "solo:3",
+            owner="3",
+            ops=[
+                {
+                    "type": "text_upsert",
+                    "id": "old",
+                    "owner": "3",
+                    "text": "note",
+                    "x": 0.3,
+                    "y": 0.4,
+                    "bold": True,
+                    "underline": True,
+                    "script": "super",
+                    "size": "L",
+                }
+            ],
+        )
+        before = self._ops(613, "solo:3")
+        view = fold_one_board(self.store.load_keys(613, ["solo:3"]))
+        label = view["texts"][0]
+        self.assertTrue(label.get("bold"))
+        self.assertNotIn("runs", label)
+        after = self._ops(613, "solo:3")
+        self.assertEqual(after, before)
+
+    def test_invalid_runs_are_dropped(self) -> None:
+        """A run list that does not cover the label body is not stored."""
+        bad = [{"len": 2, "bold": True}]
+        field = _text_runs_field({"runs": bad}, "abcd")
+        self.assertEqual(field, {})
+        self.store.append_text(
+            614,
+            "solo:3",
+            owner="3",
+            name="A",
+            text_id="bad",
+            text="abcd",
+            x=0.1,
+            y=0.2,
+            color="#12202e",
+            team_id=None,
+            runs=bad,
+        )
+        stored = self._ops(614, "solo:3")[0]
+        self.assertNotIn("runs", stored)
+
+    def test_postgres_text_op_shape_matches_sqlite(self) -> None:
+        """Prepared text ops carry the same runs key on Postgres and sqlite."""
+        admin = (os.environ.get("LIVE_PRESENCE_TEST_URL") or "").strip()
+        if not admin:
+            self.skipTest("LIVE_PRESENCE_TEST_URL is not set")
+        import uuid
+        from urllib.parse import urlsplit, urlunsplit
+
+        import psycopg
+
+        from board_ops import PostgresBoardOps
+        from live_presence import LivePresenceStore
+
+        runs = [{"len": 1, "bold": True}, {"len": 2, "size": "S"}]
+        db_name = f"lloves_mck612_{uuid.uuid4().hex[:8]}"
+        with psycopg.connect(admin, autocommit=True) as conn:
+            conn.execute(f'CREATE DATABASE "{db_name}"')
+        parts = urlsplit(admin)
+        dsn = urlunsplit((parts.scheme, parts.netloc, f"/{db_name}", parts.query, ""))
+
+        def drop() -> None:
+            with psycopg.connect(admin, autocommit=True) as conn:
+                conn.execute(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+
+        self.addCleanup(drop)
+        presence = LivePresenceStore(dsn, pool_size=2)
+        try:
+            pg = PostgresBoardOps(presence)
+            pg.ensure_schema()
+            pg.append_text(
+                615,
+                "solo:4",
+                owner="4",
+                name="B",
+                text_id="pg",
+                text="abc",
+                x=0.2,
+                y=0.3,
+                color="#12202e",
+                team_id=None,
+                runs=runs,
+            )
+            row = presence.fetchone(
+                "SELECT op FROM board_ops WHERE run_key = %s AND board_key = %s ORDER BY board_seq DESC LIMIT 1",
+                ("615", "solo:4"),
+            )
+            op = row["op"]
+            if isinstance(op, str):
+                op = json.loads(op)
+            self.assertEqual(op["runs"], runs)
+        finally:
+            presence.close()
+
+    def test_shared_run_painter_node_harness(self) -> None:
+        """All three board painters import the shared run painter."""
+        script = LMS_DIR / "static" / "label_text_runs.test.mjs"
+        proc = subprocess.run(["node", str(script)], cwd=LMS_DIR / "static", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
 
 
 class PostgresHeadSeqsTests(unittest.TestCase):

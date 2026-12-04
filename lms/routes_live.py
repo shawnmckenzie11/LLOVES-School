@@ -2819,6 +2819,7 @@ def register_live(app, school, shared):
                     underline=bool(body.get("underline")) if "underline" in body else None,
                     script=str(body.get("script") or "").strip() or None,
                     size=body.get("size"),
+                    runs=body.get("runs") if isinstance(body.get("runs"), list) else None,
                 )
             elif equation_id:
                 school.apply_live_canvas_equation(
@@ -5679,6 +5680,7 @@ def register_live(app, school, shared):
                     underline=bool(body.get("underline")) if "underline" in body else None,
                     script=str(body.get("script") or "").strip() or None,
                     size=body.get("size"),
+                    runs=body.get("runs") if isinstance(body.get("runs"), list) else None,
                 )
             elif equation_id:
                 school.apply_live_canvas_equation(

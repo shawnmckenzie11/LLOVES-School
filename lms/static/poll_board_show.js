@@ -19,7 +19,7 @@ import {
   loadBoardBackgroundImage,
   safeBoardImageUrl,
 } from "./board_background.js";
-import { textFontCss } from "./live_whiteboard.js";
+import { paintLabelRuns, runsForLabel } from "./label_text_runs.js";
 
 export const POLL_BOARD_OVERLAY_ID = "poll-board-overlay";
 export const POLL_BOARD_GRID_ID = "poll-board-grid";
@@ -303,9 +303,19 @@ export function paintShownBoardCanvas(canvas, view, image) {
   context.textBaseline = "top";
   for (const label of texts) {
     const point = place(xy(label) || { x: 0, y: 0 });
-    context.font = textFontCss(label && label.size, LOGICAL_H, Boolean(label && label.bold));
-    context.fillStyle = String((label && label.color) || "#0f172a");
-    context.fillText(String((label && label.text) || ""), point.x, point.y);
+    const body = String((label && label.text) || "");
+    if (!body) continue;
+    paintLabelRuns(context, {
+      text: body,
+      runs: runsForLabel(label),
+      label,
+      x: point.x,
+      y: point.y,
+      boardHeight: LOGICAL_H,
+      color: String((label && label.color) || "#0f172a"),
+      scaleX: 1,
+      scaleY: 1,
+    });
   }
 }
 

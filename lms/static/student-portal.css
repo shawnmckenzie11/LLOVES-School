@@ -694,6 +694,14 @@ body.student-home .student-live-response:has(.slides-pane.is-google-slide:not([h
   left: 2.85rem;
 }
 
+.qboard-phone .wb-text-format button {
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+}
+
 .canvas-pane .wb-formative-legend,
 #canvas-pane .wb-formative-legend,
 .canvas-pane .live-canvas-workspace > .wb-formative-legend,
