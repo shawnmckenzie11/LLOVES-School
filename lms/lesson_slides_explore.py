@@ -651,6 +651,10 @@ def run_chip_participation_totals(
     for live_session_id in session_ids:
         card = school._live_student_card(cid, live_session_id, sid)
         earned, offered = _parse_tier1_parts(str(card.get("tier1") or "0/0"))
+        if card.get("group_activity"):
+            ge, go = _parse_tier1_parts(str(card.get("group_engagement") or "0/0"))
+            earned += ge
+            offered += go
         if best is None or offered > best[1] or (offered == best[1] and earned > best[0]):
             best = (earned, offered)
     return best if best is not None else (0.0, 0)

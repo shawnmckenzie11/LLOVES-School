@@ -331,11 +331,11 @@ class QuestionSkipTests(ChallengeHarness):
         key = self._question_key(item)
         self._end()
         self._assert_team(key, ("Ava", "Cy"), 1, source="live")
-        self.assertNotIn((self.ids["Eli"], key), self._rows())
+        self._assert_team(key, ("Eli",), 0, source="live")
         report = self.school.group_engagement_fractions(self.class_id, run_key=self._run_key())
         self.assertEqual(report.get(self.ids["Ava"]), "1/1")
         self.assertEqual(report.get(self.ids["Cy"]), "1/1")
-        self.assertNotEqual(report.get(self.ids["Eli"]), "2/1")
+        self.assertEqual(report.get(self.ids["Eli"]), "0/1")
         token = self._token()
         eli_keys = {
             q["question_key"]
@@ -413,10 +413,10 @@ class QuestionSkipTests(ChallengeHarness):
         key = self._question_key(item)
         self._end()
         self._assert_team(key, ("Ava", "Cy"), 2, source="live")
-        self.assertNotIn((self.ids["Eli"], key), self._rows())
+        self._assert_team(key, ("Eli",), 0, source="live")
         report = self.school.group_engagement_fractions(self.class_id, run_key=self._run_key())
         self.assertEqual(report.get(self.ids["Ava"]), "2/1")
-        self.assertNotIn(self.ids["Eli"], report)
+        self.assertEqual(report.get(self.ids["Eli"]), "0/1")
         token = self._token()
         questions = [
             q
@@ -443,8 +443,8 @@ class QuestionSkipTests(ChallengeHarness):
         self.assertEqual(self._skip(item, "Eli").status_code, 200)
         key = self._question_key(item)
         self._end()
-        self.assertNotIn((self.ids["Eli"], key), self._rows())
-        self.assertNotIn((self.ids["Ava"], key), self._rows())
+        self._assert_team(key, ("Eli",), 0, source="live")
+        self.assertEqual(self._rows()[(self.ids["Ava"], key)], (0, 1, "live"))
         token = self._token()
         eli = [
             q
@@ -458,11 +458,11 @@ class QuestionSkipTests(ChallengeHarness):
             q["question_key"]
             for q in self.school.catchup_questions(token, self.ids["Ava"])
         ]
-        self.assertNotIn(key, ava)
+        self.assertIn(key, ava)
         self.assertFalse(
             self.school.submit_catchup_answer(token, self.ids["Eli"], key, "")
         )
-        self.assertNotIn((self.ids["Eli"], key), self._rows())
+        self.assertEqual(self._rows()[(self.ids["Eli"], key)], (0, 1, "live"))
         self.assertTrue(
             self.school.submit_catchup_answer(token, self.ids["Eli"], key, "2")
         )
@@ -587,7 +587,7 @@ class QuestionSkipTests(ChallengeHarness):
         key = self._question_key(item)
         self._end()
         self._assert_team(key, ("Ava", "Cy"), 1)
-        self.assertNotIn((self.ids["Eli"], key), self._rows())
+        self._assert_team(key, ("Eli",), 0, source="live")
         token = self._token()
         offered = [
             q
