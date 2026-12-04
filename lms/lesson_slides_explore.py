@@ -760,24 +760,12 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                 }
             )
         cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
-        mod, slot = _run_module_slot(school, int(class_id), str(run_key))
-        try:
-            from board_poll_score import module_adjustment
-        except ImportError:
-            from lms.board_poll_score import module_adjustment
-        run_credit = 0
-        if mod and slot:
-            run_credit = int(
-                module_adjustment(
-                    school, int(class_id), mod, sid, slot_runs={slot: str(run_key)}
-                )
-            )
         chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
         if chip_totals is not None:
             earned, offered = chip_totals
-            # Chip tier-1 already includes vote bonuses; board poll credit stays
-            # course-column only and is added per run via ``run_credit``.
-            part_n = float(earned) + cell_delta + float(run_credit)
+            # Chip tier-1 already includes vote bonuses. Board poll credit
+            # stays on the course column and is not added to Explore.
+            part_n = float(earned) + cell_delta
             part_of = int(offered)
         else:
             report = run_report_participation_totals(school, class_id, run_key, sid)

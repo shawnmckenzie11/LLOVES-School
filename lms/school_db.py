@@ -4206,18 +4206,21 @@ class LovesDB:
         except ImportError:
             from lms.vote_build import vote_bonus_adjustment
         for sid in student_ids:
-            tier = shift_fraction(
-                tier1_engagement_display(rollup_rows, sid),
-                live_card_bonus(self, sid_session, sid, events, run_key=run_key)
-                + vote_bonus_adjustment(
-                    self,
-                    cid,
-                    "",
-                    sid,
-                    run_key=run_key,
-                    counted_runs_only=False,
-                ),
+            # Board poll credit stays on the course column after End.
+            # Vote bonuses still belong on the in-class chip.
+            bonus = vote_bonus_adjustment(
+                self,
+                cid,
+                "",
+                sid,
+                run_key=run_key,
+                counted_runs_only=False,
             )
+            if active:
+                bonus += live_card_bonus(
+                    self, sid_session, sid, events, run_key=run_key
+                )
+            tier = shift_fraction(tier1_engagement_display(rollup_rows, sid), bonus)
             if active:
                 earned, possible = live_map.get(sid, (0, 0))
                 stored_earned, stored_possible = stored_map.get(sid, (0, 0))

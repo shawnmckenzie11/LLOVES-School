@@ -398,33 +398,70 @@ class Mck608ExploreTests(VotePickerFixture):
                 (key, str(item["question_key"]), int(prompt["id"]), sid),
             )
             self.school.conn.commit()
+        self.school.bump_live_card_cache()
         payload = explore.explore_payload(self.school, self.class_id, key)
         row = next(s for s in payload["students"] if s["student_id"] == sid)
         card = self.school._live_student_card(self.class_id, self.session_id, sid)
-        chip_n, _ = explore._parse_tier1_parts(str(card.get("tier1") or "0/0"))
+        chip_n, chip_of = explore._parse_tier1_parts(str(card.get("tier1") or "0/0"))
+        qs = explore.run_questions(self.school, self.class_id, key)
+        cells = explore.read_run_cells(
+            self.school, self.class_id, key, student_ids=[sid], questions=qs
+        )
+        delta = explore.run_graded_cell_participation_delta(cells, qs, sid)
+        self.assertAlmostEqual(float(row["participation"]["n"]), chip_n + delta, places=2)
+        self.assertEqual(int(row["participation"]["of"]), chip_of)
+        credit = float(module_adjustment(self.school, self.class_id, mod, sid))
+        self.assertGreater(credit, 0)
+        weekly = float(self.school.participation_student_module_answered(self.class_id, mod, sid))
+        self.assertGreater(weekly, chip_n + delta)
+
+    def test_board_poll_credit_leaves_explore_at_chip(self) -> None:
+        """Ended 1/1 run: a +1 board_poll_credit leaves Explore at 1/1; weekly goes to 2."""
+        self._use_real_session()
+        self._add({"type": "mc", "text": "2+2", "options": ["1", "2", "3", "4"], "correct_index": 3})
+        mc_prompt, mc_live = self._publish("2+2")
+        self.school.submit_live_prompt_response(mc_prompt, self.ids[0], {"choice": "D"})
+        self.school.close_live_session_item(self.session_id, mc_live)
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        key = self._run_key()
+        sid = self.ids[0]
+        card = self.school._live_student_card(self.class_id, self.session_id, sid)
+        chip_n, chip_of = explore._parse_tier1_parts(str(card.get("tier1") or "0/0"))
+        self.assertAlmostEqual(chip_n, 1.0, places=2)
+        self.assertEqual(chip_of, 1)
         with self.school._lock:
-            slot_row = self.school.conn.execute(
-                "SELECT live_slot FROM participation_items WHERE class_id = ? AND run_key = ? LIMIT 1",
+            item = self.school.conn.execute(
+                "SELECT question_key FROM participation_items WHERE class_id = ? AND run_key = ? LIMIT 1",
                 (self.class_id, key),
             ).fetchone()
-        live_slot = str(slot_row["live_slot"] or "").strip().upper()
-        run_credit = float(
-            module_adjustment(
-                self.school,
-                self.class_id,
-                mod,
-                sid,
-                slot_runs={live_slot: key},
+            prompt = self.school.conn.execute(
+                "SELECT id FROM live_session_prompts WHERE live_session_id = ? LIMIT 1",
+                (self.session_id,),
+            ).fetchone()
+            self.school.conn.execute(
+                """
+                INSERT INTO board_poll_credit (
+                    run_key, question_key, prompt_id, student_id, worth, delta, completed, updated_at
+                )
+                VALUES (?, ?, ?, ?, 1, 1, 1, '2026-12-01T12:00:00')
+                """,
+                (key, str(item["question_key"]), int(prompt["id"]), sid),
             )
-        )
-        self.assertGreater(run_credit, 0)
-        self.assertAlmostEqual(
-            float(row["participation"]["n"]), chip_n + run_credit, places=2
-        )
-        weekly = float(self.school.participation_student_module_answered(self.class_id, mod, sid))
-        credit_all = float(module_adjustment(self.school, self.class_id, mod, sid))
-        self.assertEqual(credit_all, run_credit)
-        self.assertGreaterEqual(weekly, credit_all)
+            self.school.conn.commit()
+        self.school.bump_live_card_cache()
+        payload = explore.explore_payload(self.school, self.class_id, key)
+        row = next(s for s in payload["students"] if s["student_id"] == sid)
+        card_after = self.school._live_student_card(self.class_id, self.session_id, sid)
+        after_n, after_of = explore._parse_tier1_parts(str(card_after.get("tier1") or "0/0"))
+        self.assertAlmostEqual(after_n, 1.0, places=2)
+        self.assertEqual(after_of, 1)
+        self.assertAlmostEqual(float(row["participation"]["n"]), 1.0, places=2)
+        self.assertEqual(int(row["participation"]["of"]), 1)
+        weekly = float(self.school.participation_student_module_answered(self.class_id, "M1", sid))
+        self.assertAlmostEqual(weekly, 2.0, places=2)
+        report = self.school.class_participation(self.class_id)
+        course = next(s for s in report["students"] if s["student_id"] == sid)
+        self.assertAlmostEqual(float(course["modules"]["M1"]["answered"]), 2.0, places=2)
 
     def test_run_chip_combines_every_live_session_row(self) -> None:
         """A newer empty session row must not hide an older session's chip."""
