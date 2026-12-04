@@ -3921,14 +3921,15 @@ class LovesDB:
                 engaged: list[int] = []
                 if submitted:
                     raw_members = response["engagement_member_ids_json"]
-                    if raw_members in (None, ""):
+                    parsed_engaged = member_ids_from_json(raw_members)
+                    if raw_members in (None, "") or not parsed_engaged:
                         engaged = [
                             sid
                             for sid in live_members.get(team_id, [])
                             if sid not in skipped
                         ]
                     else:
-                        engaged = member_ids_from_json(raw_members)
+                        engaged = parsed_engaged
                 points, offered = self._group_engagement_points(kind, stored, response)
                 for sid, row_earned, row_possible in team_member_engagement_rows(
                     team_member_ids=live_members.get(team_id, []),
@@ -21223,6 +21224,7 @@ class SchoolDB(LovesDB):
         correct_answer: str | None = None,
         tolerance: Any = None,
         tolerance_kind: str | None = None,
+        integer_only: bool | None = None,
         equation: str | None = None,
         image_url: str | None = None,
         save_to_bank: bool = False,
@@ -21355,7 +21357,9 @@ class SchoolDB(LovesDB):
             item_payload["key"] = key
             item_payload["tolerance"] = window
             item_payload["tolerance_kind"] = kind_token
-            item_payload["integer_only"] = False
+            item_payload["integer_only"] = (
+                bool(integer_only) if integer_only is not None else False
+            )
             item_payload["options"] = []
             item_payload["choices"] = []
         elif kind == "team_draw":
@@ -27467,6 +27471,37 @@ class SchoolDB(LovesDB):
         if self._question_answer_kind(item) == "numeric":
             if not choice_text:
                 raise ValueError("Enter a number.")
+            try:
+                number = float(choice_text)
+            except ValueError as exc:
+                raise ValueError("Enter a number.") from exc
+            prompt_payload: dict[str, Any] = {}
+            if item.get("prompt_id"):
+                with self._lock:
+                    prompt_row = self.conn.execute(
+                        "SELECT payload FROM live_session_prompts WHERE id = ?",
+                        (int(item["prompt_id"]),),
+                    ).fetchone()
+                if prompt_row is not None:
+                    try:
+                        loaded = json.loads(prompt_row["payload"] or "{}")
+                    except (TypeError, ValueError):
+                        loaded = {}
+                    if isinstance(loaded, dict):
+                        prompt_payload = loaded
+            question = item.get("item") if isinstance(item.get("item"), dict) else {}
+            if "integer_only" in prompt_payload:
+                integer_only = bool(prompt_payload["integer_only"])
+            elif "integer_only" in question:
+                integer_only = bool(question["integer_only"])
+            else:
+                integer_only = True
+            if integer_only and not number.is_integer():
+                raise ValueError("Enter an integer.")
+            if integer_only:
+                choice_text = str(int(number))
+            else:
+                choice_text = str(number)
         else:
             labels = self._mc_option_labels(item)
             if not choice_text or (labels and choice_text not in labels):
@@ -46259,14 +46294,15 @@ class SchoolDB(LovesDB):
                 engaged: list[int] = []
                 if submitted:
                     raw_members = response["engagement_member_ids_json"]
-                    if raw_members in (None, ""):
+                    parsed_engaged = member_ids_from_json(raw_members)
+                    if raw_members in (None, "") or not parsed_engaged:
                         engaged = [
                             sid
                             for sid in live_members.get(team_id, [])
                             if sid not in skipped_ids
                         ]
                     else:
-                        engaged = member_ids_from_json(raw_members)
+                        engaged = parsed_engaged
                 earned, _offered = self._group_engagement_points(kind, stored, response)
                 engaged_ids = {int(raw) for raw in engaged}
                 for student_id, row_earned, row_possible in team_member_engagement_rows(

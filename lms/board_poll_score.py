@@ -383,7 +383,8 @@ def _credit_group_send_participation(school: Any, session_id: int, live_item_id:
         for response in responses:
             team_id = int(response["team_id"])
             raw_members = response["engagement_member_ids_json"]
-            if raw_members in (None, ""):
+            parsed_members = member_ids_from_json(raw_members)
+            if raw_members in (None, "") or not parsed_members:
                 skipped = school._skipped_ids_for_live_item(int(live_item_id))
                 members = [
                     mid
@@ -391,7 +392,7 @@ def _credit_group_send_participation(school: Any, session_id: int, live_item_id:
                     if int(mid) not in skipped
                 ]
             else:
-                members = member_ids_from_json(raw_members)
+                members = parsed_members
             earned, possible = school._group_engagement_points(kind, stored, response)
             for mid in sorted({int(raw) for raw in members}):
                 cursor = school.conn.execute(
@@ -401,26 +402,11 @@ def _credit_group_send_participation(school: Any, session_id: int, live_item_id:
                         earned, possible, source, recorded_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(class_id, run_key, question_key, student_id) DO UPDATE SET
-                        earned = CASE
-                            WHEN excluded.earned > group_engagement.earned
-                            THEN excluded.earned
-                            ELSE group_engagement.earned
-                        END,
-                        possible = CASE
-                            WHEN excluded.earned > group_engagement.earned
-                            THEN excluded.possible
-                            ELSE group_engagement.possible
-                        END,
-                        source = CASE
-                            WHEN excluded.earned > group_engagement.earned
-                            THEN excluded.source
-                            ELSE group_engagement.source
-                        END,
-                        recorded_at = CASE
-                            WHEN excluded.earned > group_engagement.earned
-                            THEN excluded.recorded_at
-                            ELSE group_engagement.recorded_at
-                        END
+                        earned = excluded.earned,
+                        possible = excluded.possible,
+                        source = excluded.source,
+                        recorded_at = excluded.recorded_at
+                    WHERE excluded.earned > group_engagement.earned
                     """,
                     (
                         class_id,

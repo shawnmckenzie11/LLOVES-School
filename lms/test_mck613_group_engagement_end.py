@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 import unittest
 from datetime import datetime, timedelta
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any
 
@@ -327,6 +328,57 @@ class McK613EndParityTests(ChallengeHarness):
             ).fetchone()
         self.assertEqual(int(dup["n"]), 1)
         self.assertEqual(int(indiv["n"]), 0)
+
+
+    def test_group_numeric_pick_rejects_non_integer(self) -> None:
+        item = self._numeric_group()
+        bad = self._post("Ava", item, "group-pick", {"choice": "4.5"})
+        self.assertEqual(bad.status_code, 400, bad.get_data(as_text=True)[:200])
+
+    def test_empty_engagement_snapshot_roster_fallback_one_of_one(self) -> None:
+        """Default '[]' snapshot must not zero out team engagement (1/1)."""
+        item = self._mc()
+        self._submit_team_mc(item)
+        key = self._question_key(item)
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                UPDATE live_group_responses
+                SET engagement_member_ids_json = '[]'
+                WHERE live_item_id = ?
+                """,
+                (int(item["id"]),),
+            )
+            self.school.conn.commit()
+            live_map = self.school._live_group_engagement_map(self.session_id)
+        for name in TEAM_A:
+            self.assertEqual(live_map.get(self.ids[name]), (1, 1), name)
+        self._end()
+        self._assert_key_rows(key, TEAM_A, 1, source="live")
+        sid = self.ids["Ava"]
+        chip_n, chip_of, ex_n, ex_of = self._chip_and_explore(sid)
+        self.assertEqual(chip_n, 1.0)
+        self.assertEqual(chip_of, 1)
+        self.assertEqual(ex_n, 1.0)
+        self.assertEqual(ex_of, 1)
+
+    def test_repeat_live_credit_emits_nothing_when_unchanged(self) -> None:
+        """Idempotent UPSERT must not fan out engagement_self on retries."""
+        item = self._mc()
+        self._submit_team_mc(item)
+        emits: list[int] = []
+
+        def _capture(_school: Any, _session: int, student_id: int) -> None:
+            emits.append(int(student_id))
+
+        with patch("board_poll_score._emit_engagement_self", side_effect=_capture):
+            credit_live_participation_on_submit(
+                self.school, self.session_id, live_item_id=int(item["id"])
+            )
+            credit_live_participation_on_submit(
+                self.school, self.session_id, live_item_id=int(item["id"])
+            )
+        self.assertEqual(emits, [])
 
     def _assert_key_rows(
         self,

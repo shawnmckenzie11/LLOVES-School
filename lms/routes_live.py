@@ -1111,6 +1111,15 @@ def register_live(app, school, shared):
                 correct_answer=body.get("correct_answer", body.get("correctAnswer")),
                 tolerance=body.get("tolerance"),
                 tolerance_kind=body.get("tolerance_kind", body.get("toleranceKind")),
+                integer_only=(
+                    bool(body.get("integer_only"))
+                    if "integer_only" in body
+                    else (
+                        bool(body.get("integerOnly"))
+                        if "integerOnly" in body
+                        else None
+                    )
+                ),
                 equation=body.get("equation") or body.get("equation_latex"),
                 image_url=body.get("image_url") or body.get("imageUrl"),
                 save_to_bank=save_to_bank,
