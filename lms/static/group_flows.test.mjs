@@ -18,6 +18,8 @@ import {
   rankTurnCue,
   rankTurnsHtml,
   stillChoosingLine,
+  groupSubmitCardIsStale,
+  mergeGroupSubmitState,
   turnsCardIsStale,
 } from "./group_flows.js";
 import { groupInstructionHtml } from "./group_instructions.js";
@@ -152,6 +154,20 @@ check(turnsCardIsStale({ turns: { rev: 3 } }, { turns: { rev: 2 } }), "older rev
 check(!turnsCardIsStale({ turns: { rev: 3 } }, { turns: { rev: 3 } }), "same rev applies");
 check(!turnsCardIsStale({ turns: { rev: 3 } }, { turns: { rev: 4 } }), "newer rev applies");
 check(!turnsCardIsStale({}, { turns: { rev: 1 } }) && !turnsCardIsStale({ turns: { rev: 2 } }, { order: [] }), "non-turns cards apply");
+
+// MCK-615: stale /state must not reopen a submitted group MC card.
+check(
+  groupSubmitCardIsStale({ submitted: true, locked: true }, { submitted: false, pick_step: true }),
+  "pre-submit /state after local submit is stale",
+);
+check(
+  !groupSubmitCardIsStale({ submitted: false }, { submitted: true, locked: true }),
+  "newer submit applies",
+);
+check(
+  mergeGroupSubmitState({ submitted: true, locked: true }, { submitted: false }).submitted === true,
+  "merge keeps local submit",
+);
 // MCK-184: Undo only for the teammate whose pick is the last spot.
 const undoOpts = { options: [{ id: "a", label: "A" }, { id: "b", label: "B" }, { id: "c", label: "C" }], itemId: 7 };
 const lastMine = rankTurnsHtml({ turns: { mode: "turns", total: 3, rev: 2, can_undo: true, spots: [{ option_id: "a", label: "A", by_name: "Eva", mine: false }, { option_id: "b", label: "B", by_name: "Iggy", mine: true }] } }, undoOpts);

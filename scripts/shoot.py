@@ -5035,6 +5035,128 @@ def shoot_mck612(base: str, out_dir: Path, path: Path, state_path: Path) -> list
     return shots
 
 
+def shoot_mck615(base: str, out_dir: Path, path: Path, state_path: Path) -> list[Path]:
+    """MCK-615: a close push makes the student's rank card inert.
+
+    One demo student ranks all four rows, the teacher closes the question
+    over HTTP (the real ``results_view`` ``closed:1`` push), and ``/state``
+    polls are blocked so only the push can lock the card. The shots are
+    taken before the close, right after it, and after tapping every row.
+
+    Args:
+        base: Loopback origin for the running LMS.
+        out_dir: Directory for PNG files.
+        path: LMS sqlite path used by the running dev server.
+        state_path: Playwright storage for the staff login that closes it.
+
+    Returns:
+        Written screenshot paths.
+
+    Raises:
+        SystemExit: A row or Submit still answered a tap after the close.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    prepared = prepare_mck272(path)
+    class_id = int(prepared["class_id"])
+    session_id = int(prepared["session_id"])
+    visit = str(prepared["tokens"].get("Maple") or "")  # type: ignore[union-attr]
+    if not visit:
+        raise SystemExit("Maple visit token missing.")
+    login_state(origin, state_path, teacher_email=staff_shawn_email(path))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shots: list[Path] = []
+    probe = """() => {
+        const card = document.querySelector('.student-live-card');
+        if (!card) return null;
+        const rows = [...card.querySelectorAll('[data-rank-id]')];
+        const submit = card.querySelector('[data-live-submit]');
+        return {
+            status: card.dataset.liveCardStatus,
+            liveRows: rows.filter((r) => !r.closest('[inert]')
+                && getComputedStyle(r).pointerEvents !== 'none').length,
+            tabbable: rows.filter((r) => r.getAttribute('tabindex') === '0').length,
+            submitOn: Boolean(submit && !submit.disabled),
+        };
+    }"""
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        staff = browser.new_context(storage_state=str(state_path)).request
+        added = staff.post(
+            f"{origin}/api/staff/class/{class_id}/live-lessons/M1/C1/add-question",
+            data={
+                "type": "rank",
+                "text": "Order these from least to greatest.",
+                "options": ["Two points", "A graph", "An equation", "A table"],
+                "page_number": 3,
+                "stage": "round",
+                "save_to_bank": False,
+            },
+        )
+        if not added.ok:
+            raise SystemExit(f"add-question failed: {added.status}")
+        item_id = str(added.json()["placement"]["item"]["id"])
+        school = _mck208_school(path)
+        school.ensure_live_session_items(session_id)
+        row = next(
+            item
+            for item in school.list_live_session_items(session_id)
+            if str(item.get("item_id") or "") == item_id
+        )
+        live_id = int(row["id"])
+        published = staff.post(
+            f"{origin}/api/live-sessions/{session_id}/items/{live_id}/publish",
+            data={"publish_mode": "individual"},
+        )
+        if not published.ok:
+            raise SystemExit(f"publish failed: {published.status}")
+        ctx = browser.new_context(
+            viewport={"width": 390, "height": 844}, has_touch=True
+        )
+        page = ctx.new_page()
+        _mck272_open_student(page, origin, visit)
+        page.locator(".student-live-card [data-rank-id]").first.wait_for(
+            state="visible", timeout=60000
+        )
+        rows = page.locator(".student-live-card [data-rank-id]")
+        for index in range(rows.count()):
+            rows.nth(index).tap()
+            page.wait_for_timeout(200)
+        before = out_dir / "mck615-close-lock-before-close-390.png"
+        page.screenshot(path=str(before))
+        shots.append(before)
+        page.route(
+            "**/api/student/state*",
+            lambda route: route.abort()
+            if route.request.method == "GET"
+            else route.continue_(),
+        )
+        closed = staff.post(f"{origin}/api/live-sessions/{session_id}/items/{live_id}/close", data={})
+        if not closed.ok:
+            raise SystemExit(f"close failed: {closed.status}")
+        page.wait_for_timeout(2500)
+        after = out_dir / "mck615-close-lock-after-close-push-390.png"
+        page.screenshot(path=str(after))
+        shots.append(after)
+        pushed = page.evaluate(probe)
+        rows = page.locator(".student-live-card [data-rank-id]")
+        for index in range(rows.count()):
+            rows.nth(index).tap(force=True, timeout=1000)
+        page.wait_for_timeout(500)
+        tapped = page.evaluate(probe)
+        tapped_shot = out_dir / "mck615-close-lock-after-taps-390.png"
+        page.screenshot(path=str(tapped_shot))
+        shots.append(tapped_shot)
+        ctx.close()
+        browser.close()
+    print(f"mck615 after push: {pushed}; after taps: {tapped}")
+    for seen in (pushed, tapped):
+        if seen and (seen["liveRows"] or seen["tabbable"] or seen["submitOn"]):
+            raise SystemExit(f"Card still answers taps after close: {seen}")
+    return shots
+
+
 def shoot_mck280(base: str, out_dir: Path, path: Path, state_path: Path) -> list[Path]:
     """MCK-280: legend colours, no on-board names, show to class, no send.
 
@@ -9421,6 +9543,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck558",
             "mck572",
             "mck612",
+            "mck615",
             "mck607",
             "mck609",
             "mck596",
@@ -9561,6 +9684,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck529(args.base, out, path))
         if args.scenario == "mck612":
             written.extend(shoot_mck612(args.base, out, path, state))
+        if args.scenario == "mck615":
+            written.extend(shoot_mck615(args.base, out, path, state))
         if args.scenario == "mck572":
             written.extend(shoot_mck572(args.base, out, path))
         if args.scenario == "mck596":
