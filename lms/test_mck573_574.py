@@ -66,6 +66,7 @@ class BoardStudentImageTests(unittest.TestCase):
 
     def test_store_rejects_svg_and_reencodes_jpeg(self) -> None:
         tmp = tempfile.TemporaryDirectory()
+        from board_contribution import TEAM_BOARD_IMAGE_LINE
 
         class Stub:
             data_dir = tmp.name
@@ -74,6 +75,9 @@ class BoardStudentImageTests(unittest.TestCase):
         board_key = "solo:1"
         with self.assertRaises(ValueError):
             store_student_board_image(school, 1, "rk", board_key, b"<svg></svg>")
+        with self.assertRaises(ValueError) as team_blocked:
+            store_student_board_image(school, 1, "rk", "team:0", _tiny_jpeg())
+        self.assertEqual(str(team_blocked.exception), TEAM_BOARD_IMAGE_LINE)
         out = store_student_board_image(school, 1, "rk", board_key, _tiny_jpeg())
         self.assertIn("board-images", out["image_url"])
         self.assertIn("/solo~1/", out["image_url"])
@@ -324,21 +328,27 @@ class BoardImageHttpE2ETests(QuestionBoardTests):
         client.environ_base["HTTP_X_STUDENT_VISIT_TOKEN"] = str(attendee["visit_token"])
         return client
 
-    def test_teammate_get_team_board_image_returns_200(self) -> None:
-        """Team board images are readable by teammates (live_session_prompts lookup)."""
-        prompt_id = self._add("Team image", answer_with="board", group=True)
+    def test_team_board_image_upload_is_rejected_solo_still_allowed(self) -> None:
+        """Team boards refuse new pictures; solo boards still accept them (MCK-611)."""
+        from board_contribution import TEAM_BOARD_IMAGE_LINE
+
+        group_id = self._add("Team image blocked", answer_with="board", group=True)
         lead = self._phone_for(0)
-        rv = lead.post(
-            f"/api/student/question-board/{prompt_id}/image",
+        blocked = lead.post(
+            f"/api/student/question-board/{group_id}/image",
             data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
             content_type="multipart/form-data",
         )
-        self.assertEqual(rv.status_code, 200, rv.get_json())
-        url = str((rv.get_json() or {}).get("image_url") or "")
-        mate = self._phone_for(1)
-        image_rv = mate.get(url)
-        self.assertEqual(image_rv.status_code, 200, image_rv.status_code)
-        self.assertIn("image/jpeg", image_rv.content_type or "")
+        self.assertEqual(blocked.status_code, 400, blocked.get_json())
+        self.assertEqual((blocked.get_json() or {}).get("error"), TEAM_BOARD_IMAGE_LINE)
+        solo_id = self._add("Solo image ok", answer_with="board")
+        solo = self._phone_for(0)
+        ok = solo.post(
+            f"/api/student/question-board/{solo_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(ok.status_code, 200, ok.get_json())
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ Synthetic roster labels only. Assertions do not print names, emails, or join cod
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -28,7 +29,9 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from app import create_app  # noqa: E402
 from board_ops import BoardSessionClosed  # noqa: E402
+from board_contribution import TEAM_BOARD_IMAGE_LINE  # noqa: E402
 from question_board import DOWN_LINE, LOCKED_LINE, QuestionBoardError  # noqa: E402
+from test_mck573_574 import _tiny_jpeg  # noqa: E402
 
 
 def _stroke(stroke_id: str, salt: int = 0) -> list[dict]:
@@ -255,6 +258,71 @@ class QuestionBoardSubmitLockTests(unittest.TestCase):
         self.assertIn("kept", shown)
         self.assertIn("mark", shown)
         self.assertNotIn("late", shown)
+
+    def test_team_board_image_write_paths_are_rejected(self) -> None:
+        """Every team-board writer refuses board_image ops and uploads (MCK-611)."""
+        prompt_id = self._add("Team image paths", group=True)
+        solo_id = self._add("Solo url donor")
+        phone = self._phone(0)
+        uploaded = phone.post(
+            f"/api/student/question-board/{solo_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.get_json())
+        url = str((uploaded.get_json() or {}).get("image_url") or "")
+        view = self.school.read_student_question_board(
+            self.session_id, prompt_id, self.ids[0]
+        )
+        board_key = str(view["board_key"])
+        run_key = str(view["run_key"])
+        encoded = quote(board_key, safe="")
+        image_op = {
+            "type": "board_image_set",
+            "id": "board-image",
+            "url": url,
+            "x": 0.1,
+            "y": 0.1,
+            "w": 0.4,
+            "h": 0.3,
+        }
+        posts = [
+            (
+                "question-ops",
+                f"/api/student/question-board/{prompt_id}/ops",
+                {"ops": [image_op]},
+            ),
+            (
+                "student-board",
+                f"/api/student/board/{encoded}/ops",
+                {"ops": [image_op], "run_key": run_key},
+            ),
+            (
+                "session-board",
+                f"/api/live-sessions/{self.session_id}/board/{encoded}/ops",
+                {"ops": [image_op], "run_key": run_key},
+            ),
+            (
+                "presence-image",
+                f"/api/student/question-board/{prompt_id}/ops",
+                {**image_op, "client_batch_id": "img-presence"},
+            ),
+        ]
+        for label, path, payload in posts:
+            reply = phone.post(path, json=payload)
+            self.assertIn(reply.status_code, (400, 403), (label, reply.get_json()))
+            self.assertEqual(
+                (reply.get_json() or {}).get("error"),
+                TEAM_BOARD_IMAGE_LINE,
+                label,
+            )
+        blocked = phone.post(
+            f"/api/student/question-board/{prompt_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny2.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(blocked.status_code, 400, blocked.get_json())
+        self.assertEqual((blocked.get_json() or {}).get("error"), TEAM_BOARD_IMAGE_LINE)
 
     def test_group_board_locks_for_every_teammate(self) -> None:
         """One Submit stops the other teammate's strokes and the shared draft."""

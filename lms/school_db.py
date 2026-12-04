@@ -41864,12 +41864,17 @@ class SchoolDB(LovesDB):
                 from board_student_images import sanitize_board_image_ops
             except ImportError:
                 from lms.board_student_images import sanitize_board_image_ops
-            ops = sanitize_board_image_ops(
-                list(ops),
-                class_id,
-                str(run_key),
-                str(board_key),
-            )
+            try:
+                ops = sanitize_board_image_ops(
+                    list(ops),
+                    class_id,
+                    str(run_key),
+                    str(board_key),
+                )
+            except ValueError as exc:
+                from board_ops import BoardOpRejected
+
+                raise BoardOpRejected(str(exc)) from exc
         try:
             from board_student_images import finish_board_image_ops
         except ImportError:

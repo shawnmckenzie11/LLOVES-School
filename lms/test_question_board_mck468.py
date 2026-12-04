@@ -25,6 +25,16 @@ from app import create_app  # noqa: E402
 from participation_weight import participation_fraction  # noqa: E402
 
 
+def _equation(eq_id: str = "eq-a", *, latex: str = r"a+b") -> list[dict]:
+    """One visible equation on the board.
+
+    Args:
+        eq_id: Client equation id.
+        latex: Non-empty math text.
+    """
+    return [{"type": "equation_upsert", "id": eq_id, "latex": latex, "x": 0.25, "y": 0.35}]
+
+
 def _stroke(stroke_id: str, salt: int = 0) -> list[dict]:
     """One finished stroke inside the unit square.
 
@@ -730,6 +740,45 @@ class QuestionBoardFollowupTests(unittest.TestCase):
         self.assertEqual(submitted.status_code, 200, submitted.get_json())
         self.assertEqual(self._fraction(self.ids[1]), "1/1")
         self.assertNotEqual(self._fraction(self.ids[0]), "0/1")
+
+    def test_group_submit_unlocks_when_teammate_added_only_equation(self) -> None:
+        """A teammate who only inserts an equation counts toward the Submit gate (MCK-611)."""
+        prompt_id, _item_id = self._add("Equation gate", group=True)
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _stroke("stroke-a")
+        )
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[1], _equation("eq-b")
+        )
+        phone = self.school.read_student_question_board(self.session_id, prompt_id, self.ids[0])
+        self.assertTrue(phone["submit_ready"])
+        sent = self.school.submit_question_board(self.session_id, prompt_id, self.ids[0], "")
+        self.assertTrue(sent["ok"])
+        earned = self.school.conn.execute(
+            """
+            SELECT earned FROM group_engagement
+            WHERE student_id = ? AND question_key != ''
+            """,
+            (self.ids[1],),
+        ).fetchall()
+        self.assertTrue(any(int(row["earned"]) == 1 for row in earned))
+
+    def test_solo_equation_ops_award_board_poll_credit(self) -> None:
+        """An equation-only solo board note counts as a contribution (MCK-611)."""
+        prompt_id, _item_id = self._add("Equation credit")
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _equation()
+        )
+        row = self.school.conn.execute(
+            """
+            SELECT completed FROM board_poll_credit
+            WHERE prompt_id = ? AND student_id = ?
+            """,
+            (prompt_id, self.ids[0]),
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(int(row["completed"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
