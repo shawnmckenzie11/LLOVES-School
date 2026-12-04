@@ -763,8 +763,8 @@ class Mck569PrefetchTests(unittest.TestCase):
         body = second.get_json() or {}
         self.assertTrue(body.get("unchanged"))
         size = len(second.get_data() or b"")
-        # MCK-594 adds media, placement, and slides_json tokens to ``stamp``.
-        self.assertLessEqual(size, 280, msg=f"steady poll {size} B exceeds steady budget")
+        # MCK-594 stamp tokens; MCK-607 adds engagement_rev/epoch on steady unchanged.
+        self.assertLessEqual(size, 290, msg=f"steady poll {size} B exceeds steady budget")
 
     def test_prefetch_build_skips_list_live_session_items(self) -> None:
         """Prefetch card build uses readonly lifecycle rows."""
