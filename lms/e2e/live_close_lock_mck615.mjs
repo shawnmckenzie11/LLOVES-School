@@ -22,7 +22,11 @@ await context.addCookies(
 );
 const page = await context.newPage();
 const errors = [];
-page.on("pageerror", (err) => errors.push(String(err).slice(0, 180)));
+// A CSP EvalError comes from a third-party script on some runners, not from
+// the card code under test, so it is not counted.
+page.on("pageerror", (err) => {
+  if (!/Content Security Policy/.test(String(err))) errors.push(String(err).slice(0, 180));
+});
 if (cfg.shotDir) mkdirSync(cfg.shotDir, { recursive: true });
 
 /**
