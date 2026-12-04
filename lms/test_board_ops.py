@@ -2530,33 +2530,42 @@ class Mck612TextRunsTests(unittest.TestCase):
 
     def test_runs_json_byte_cap_drops_highlight_storage(self) -> None:
         """Oversized serialized ``runs`` JSON omits the runs key (append path)."""
-        from board_ops import MAX_TEXT_RUNS, MAX_TEXT_RUNS_JSON_BYTES
+        import json
+        from unittest import mock
 
-        segment_len = max(1, MAX_TEXT_RUNS_JSON_BYTES // (MAX_TEXT_RUNS * 8))
-        text = "z" * (segment_len * MAX_TEXT_RUNS)
-        runs = [
-            {
-                "len": segment_len,
-                "bold": True,
-                "underline": True,
-                "script": "super",
-                "size": "L",
-            }
-            for _ in range(MAX_TEXT_RUNS)
-        ]
-        self.store.append_text(
-            620,
-            "solo:3",
-            owner="3",
-            name="A",
-            text_id="fatjson",
-            text=text,
-            x=0.1,
-            y=0.2,
-            color="#12202e",
-            team_id=None,
-            runs=runs,
+        from board_ops import MAX_TEXT_RUNS, MAX_TEXT_RUNS_JSON_BYTES
+        import board_ops as board_ops_mod
+
+        runs = []
+        for index in range(MAX_TEXT_RUNS):
+            row = {"len": 10}
+            if index % 2 == 0:
+                row.update({"bold": True, "script": "super", "size": "L"})
+            else:
+                row.update({"underline": True, "script": "sub", "size": "S"})
+            runs.append(row)
+        text = "z" * (10 * MAX_TEXT_RUNS)
+        encoded = json.dumps(runs, separators=(",", ":"), ensure_ascii=True)
+        self.assertGreater(
+            len(encoded.encode("utf-8")),
+            MAX_TEXT_RUNS_JSON_BYTES - 400,
+            "fixture should stay near the byte cap with varied spans",
         )
+        cap = len(encoded.encode("utf-8")) - 1
+        with mock.patch.object(board_ops_mod, "MAX_TEXT_RUNS_JSON_BYTES", cap):
+            self.store.append_text(
+                620,
+                "solo:3",
+                owner="3",
+                name="A",
+                text_id="fatjson",
+                text=text,
+                x=0.1,
+                y=0.2,
+                color="#12202e",
+                team_id=None,
+                runs=runs,
+            )
         stored = self._ops(620, "solo:3")[0]
         self.assertNotIn("runs", stored)
 

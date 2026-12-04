@@ -473,6 +473,7 @@ export function paintLabelRuns(ctx, opts) {
 
   let runIndex = 0;
   let runOffset = 0;
+  let bodyIndex = 0;
   /**
    * @param {number} count
    * @returns {{char: string, bold: boolean, underline: boolean, script: string, size: string}[]}
@@ -488,14 +489,14 @@ export function paintLabelRuns(ctx, opts) {
       const size = textSizeToken(run.size);
       const script = run.script === "super" || run.script === "sub" ? run.script : "";
       for (let i = 0; i < take; i += 1) {
-        const charIndex = runOffset + i;
         out.push({
-          char: text[charIndex] ?? "",
+          char: text[bodyIndex] ?? "",
           bold: Boolean(run.bold),
           underline: Boolean(run.underline),
           script,
           size,
         });
+        bodyIndex += 1;
       }
       runOffset += take;
       need -= take;
