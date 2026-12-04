@@ -938,7 +938,7 @@ function paintMe(payload) {
     if (answeredStackHost) answeredStackHost.hidden = true;
     if (answeredList instanceof HTMLElement) {
       answeredList.hidden = true;
-      answeredList.innerHTML = "";
+      answeredList.replaceChildren();
     }
     return;
   }
@@ -5178,7 +5178,14 @@ function ensureAnsweredStackUi() {
     const id = row.getAttribute("data-answered-id") || "";
     const kind = action.getAttribute("data-answered-action") || "";
     if (kind === "restore") {
-      if (id) studentReopenedMinimized.add(id);
+      if (id) {
+        studentReopenedMinimized.add(id);
+        const dockToken = [...dockedLiveCardKeys].find(
+          (token) => dockedQuestionLiveId(token) === (Number(id) || 0)
+        );
+        if (dockToken) dockedLiveCardKeys.delete(dockToken);
+        writeDockedQuestionKeys(lastStudentPayload);
+      }
       writeAnsweredStackExpanded(false, answeredListRunKey(lastStudentPayload));
       answeredStackExpandedRowId = "";
       if (lastStudentPayload) paintLifecycleQuestionStack(lastStudentPayload);
@@ -5584,9 +5591,7 @@ function paintLifecycleQuestionStack(payload) {
           : status;
       const qLabel = questionPushLabel(item, all);
       const minimizeControl =
-        status === "closed"
-          ? `<button type="button" class="student-live-dismiss" data-dismiss-live-card="${escapeText(dockKey)}" aria-label="Minimize">×</button>`
-          : "";
+        `<button type="button" class="student-live-dismiss" data-dismiss-live-card="${escapeText(dockKey)}" aria-label="Minimize">×</button>`;
       const layout = questionCardLayout(item, focusId);
       return `<article class="student-live-card ${layout} is-${escapeText(shown)}" data-live-card-id="${Number(
         item.id
@@ -8741,7 +8746,7 @@ document.getElementById("live-response")?.addEventListener("click", (event) => {
   if (dismissCard instanceof HTMLButtonElement) {
     event.stopPropagation();
     const floating = dismissCard.closest(".student-live-card");
-    if (!(floating instanceof HTMLElement) || floating.dataset.liveCardStatus !== "closed") {
+    if (!(floating instanceof HTMLElement)) {
       return;
     }
     minimizeLiveQuestion(dismissCard.dataset.dismissLiveCard || "");

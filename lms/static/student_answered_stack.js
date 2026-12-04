@@ -77,9 +77,7 @@ export function partitionAnsweredStack(items, focusId, hasAnswered, reopenedMini
       }
       continue;
     }
-    if (status !== "closed" && !answered) {
-      stack.push(item);
-    }
+    onScreen.push(item);
   }
   return { onScreen, stack, openMinimizedUnanswered };
 }

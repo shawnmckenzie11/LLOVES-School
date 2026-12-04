@@ -132,4 +132,15 @@ assert.deepEqual(mixedFinal.onScreen.map((row) => row.id), []);
 assert.deepEqual(mixedFinal.stack.map((row) => row.id).sort(), [1, 2]);
 assert.equal(mixedSplit.openMinimizedUnanswered, true);
 
+
+// Two open unanswered questions stay on screen; only answered / minimized go in the list.
+const twoOpen = [
+  { id: 1, status: "active", content: { type: "mc" } },
+  { id: 2, status: "active", content: { type: "numeric" } },
+];
+const twoSplit = partitionAnsweredStack(twoOpen, 2, hasAnswered, reopened);
+assert.deepEqual(twoSplit.onScreen.map((row) => row.id), [1, 2]);
+assert.deepEqual(twoSplit.stack.map((row) => row.id), []);
+assert.equal(twoSplit.openMinimizedUnanswered, false);
+
 console.log("ok");
