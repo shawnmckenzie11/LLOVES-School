@@ -192,6 +192,9 @@ class CloseLockDomTests(unittest.TestCase):
                 "/student/character",
                 data={"visit_token": visit, "character": pick.group(1)},
             )
+        # Testing mode ends each news stream after 0.2 s; a real phone holds it
+        # open, so the close push must not wait on a reconnect.
+        self.app.config["TESTING"] = False
         self.server = make_server("127.0.0.1", 0, self.app, threaded=True)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{self.server.server_port}"
