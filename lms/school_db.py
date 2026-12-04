@@ -2770,12 +2770,18 @@ def access_campaign_tags(source: Any) -> dict[str, str]:
 
 #: MCK-613: significant-digit cap for a numeric group pick.
 _GROUP_PICK_MAX_DIGITS = 15
+#: Upper bound on stored plain text for a numeric group pick.
+_GROUP_PICK_MAX_TEXT = 40
 
 
 def _decimal_plain_text(number: Decimal) -> str:
     """Return exact, normalized plain text for a finite Decimal ("3.14", "42")."""
+    if number == 0:
+        return "0"
     text = format(number.normalize(), "f")
-    return "0" if text in {"-0", ""} else text
+    if len(text) > _GROUP_PICK_MAX_TEXT:
+        raise ValueError("Enter a number with at most 15 digits.")
+    return text
 
 
 class LovesDB:
@@ -27490,12 +27496,20 @@ class SchoolDB(LovesDB):
                 raise ValueError("Enter a number.")
             # Individual Numeric has no digit cap; group picks allow 15
             # significant digits so stored text stays exact and float-safe.
-            number_digits = number.as_tuple().digits
-            if len(number_digits) > _GROUP_PICK_MAX_DIGITS or (
-                number != 0
-                and number.adjusted() >= _GROUP_PICK_MAX_DIGITS
-            ):
-                raise ValueError("Enter a number with at most 15 digits.")
+            # Bound size before any formatting: a tiny value like 1e-999999999
+            # would otherwise expand to a huge plain string.
+            if number == 0:
+                number = Decimal(0)
+            else:
+                number_digits = number.as_tuple().digits
+                exponent = int(number.as_tuple().exponent)
+                if (
+                    len(number_digits) > _GROUP_PICK_MAX_DIGITS
+                    or number.adjusted() >= _GROUP_PICK_MAX_DIGITS
+                    or number.adjusted() < -_GROUP_PICK_MAX_DIGITS
+                    or abs(exponent) > _GROUP_PICK_MAX_DIGITS + 5
+                ):
+                    raise ValueError("Enter a number with at most 15 digits.")
             prompt_payload: dict[str, Any] = {}
             if item.get("prompt_id"):
                 with self._lock:
@@ -46131,7 +46145,7 @@ class SchoolDB(LovesDB):
         1. A group multiple-choice or Numeric send stores 1 on a maximum
         of 1. When nobody sent, End still writes the items row and stores
         0/offered for each present member of every team with a response
-        row (skipped members excluded), so Catch-Up can lift it to 1/1.
+        row (skipped members store 0/1), so Catch-Up can lift it to 1/1.
         A team that never sent stores 0/offered for the members still on
         the live roster. The send-time snapshot wins when the team did
         send. Existing ``live`` and ``catchup`` rows keep their earned,

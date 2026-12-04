@@ -433,6 +433,24 @@ class McK613EndParityTests(ChallengeHarness):
                 self.assertEqual(rv.status_code, 400, rv.get_data(as_text=True)[:200])
                 self.assertIsNone(self._stored_pick(item, "Ava"))
 
+    def test_group_numeric_pick_rejects_tiny_values_without_formatting(self) -> None:
+        for flag in (False, True):
+            item = self._numeric_group_flag(flag)
+            for bad in ("1e-50000", "1e-999999999", "1e-16", "1.5e-30"):
+                with self.subTest(flag=flag, choice=bad):
+                    rv = self._post("Ava", item, "group-pick", {"choice": bad})
+                    self.assertEqual(rv.status_code, 400, rv.get_data(as_text=True)[:200])
+                    self.assertIsNone(self._stored_pick(item, "Ava"))
+
+    def test_group_numeric_pick_zero_forms_store_zero(self) -> None:
+        for flag in (False, True):
+            item = self._numeric_group_flag(flag)
+            for zero in ("0", "0.0", "0e-999999999", "-0"):
+                with self.subTest(flag=flag, choice=zero):
+                    rv = self._post("Ava", item, "group-pick", {"choice": zero})
+                    self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:200])
+                    self.assertEqual(self._stored_pick(item, "Ava"), "0")
+
     def test_group_numeric_pick_rejects_sixty_digit_integer_flag_on(self) -> None:
         item = self._numeric_group_flag(True)
         rv = self._post("Ava", item, "group-pick", {"choice": "9" * 60})
