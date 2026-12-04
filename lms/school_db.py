@@ -57680,6 +57680,12 @@ class SchoolDB(LovesDB):
                                  SELECT COUNT(*) FROM live_question_skips s
                                  WHERE s.live_item_id = g.live_item_id
                                    AND s.team_id = g.team_id
+                                   AND s.question_key = (
+                                       'item:' || COALESCE(
+                                           NULLIF(TRIM(i.placement_key), ''),
+                                           CAST(i.id AS TEXT)
+                                       )
+                                   )
                             ), 0)
                             || '|' || length(COALESCE(g.final_answer_json, ''))
                             || ':' || lloves_md5(g.final_answer_json)

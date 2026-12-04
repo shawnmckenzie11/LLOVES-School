@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -244,6 +245,120 @@ class Mck615LiveCardFixTests(unittest.TestCase):
         self.assertEqual(skipped, set())
         waits = self.school._question_wait_rows(new_item, 1, self.class_id)
         self.assertEqual(waits, [])
+
+
+    def test_recycled_live_item_id_skip_stamp_is_zero(self) -> None:
+        """Fan-out digest: stale skip rows do not count after id recycle."""
+        item1, _placement1 = self._publish_mc("Recycle skip stamp", ["a", "b", "c", "d"])
+        live_item_id = int(item1["id"])
+        run_key = self.school._session_run_key(
+            self.school.get_live_session(self.session_id) or {}
+        )
+        stale_key = "item:placement-before-sqlite-recycle"
+        now = "2026-12-04T12:00:00"
+        with self.school._lock:
+            self.school.conn.execute(
+                """
+                INSERT INTO live_question_skips (
+                    live_session_id, question_key, student_id, class_id, run_key,
+                    live_item_id, team_id, prompt_kind, item_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.session_id,
+                    stale_key,
+                    int(self.student_ids[0]),
+                    self.class_id,
+                    run_key,
+                    live_item_id,
+                    1,
+                    "mc",
+                    "{}",
+                    now,
+                ),
+            )
+            item_row = self.school.conn.execute(
+                "SELECT * FROM live_session_items WHERE id = ?",
+                (live_item_id,),
+            ).fetchone()
+            members = self.school.conn.execute(
+                """
+                SELECT team_id, student_id, joined_at FROM live_group_members
+                WHERE live_item_id = ?
+                """,
+                (live_item_id,),
+            ).fetchall()
+            responses = self.school.conn.execute(
+                "SELECT * FROM live_group_responses WHERE live_item_id = ?",
+                (live_item_id,),
+            ).fetchall()
+            self.school.conn.execute(
+                "DELETE FROM live_session_items WHERE id = ?",
+                (live_item_id,),
+            )
+            cols = [c for c in item_row.keys() if c != "id"]
+            placeholders = ", ".join("?" for _ in cols)
+            col_names = ", ".join(cols)
+            new_placement = "mck615-reinserted-placement-key"
+            values = [item_row[c] for c in cols]
+            idx = cols.index("placement_key")
+            values[idx] = new_placement
+            self.school.conn.execute(
+                f"INSERT INTO live_session_items (id, {col_names}) VALUES (?, {placeholders})",
+                (live_item_id, *values),
+            )
+            for member in members:
+                self.school.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO live_group_members (
+                        live_item_id, team_id, student_id, joined_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        live_item_id,
+                        int(member["team_id"]),
+                        int(member["student_id"]),
+                        str(member["joined_at"]),
+                    ),
+                )
+            for response in responses:
+                self.school.conn.execute(
+                    """
+                    INSERT INTO live_group_responses (
+                        live_item_id, team_id, status, vote_summary_json,
+                        proposed_answer_json, final_answer_json, finalizer_student_id,
+                        awarded_points, voting_ended_at, finalized_at, why_text,
+                        submit_count, last_submitter_student_id, submitter_ids_json,
+                        last_editor_student_id, editor_ids_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        live_item_id,
+                        int(response["team_id"]),
+                        str(response["status"]),
+                        str(response["vote_summary_json"]),
+                        response["proposed_answer_json"],
+                        response["final_answer_json"],
+                        response["finalizer_student_id"],
+                        response["awarded_points"],
+                        response["voting_ended_at"],
+                        response["finalized_at"],
+                        str(response["why_text"]),
+                        int(response["submit_count"]),
+                        response["last_submitter_student_id"],
+                        str(response["submitter_ids_json"]),
+                        response["last_editor_student_id"],
+                        str(response["editor_ids_json"]),
+                        str(response["created_at"]),
+                        str(response["updated_at"]),
+                    ),
+                )
+            self.school.conn.commit()
+        rev = self.school._team_group_response_rev(
+            self.session_id, int(self.student_ids[0]), self.class_id
+        )
+        skip_total = sum(int(match) for match in re.findall(r"\|k(\d+)\|", rev or ""))
+        self.assertEqual(skip_total, 0, rev)
 
     def test_teacher_results_cache_uses_placement_key(self) -> None:
         """Item 7: staff JS keys lifecycleResults by placement_key."""
