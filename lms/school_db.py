@@ -40187,11 +40187,13 @@ class SchoolDB(LovesDB):
         underline: bool | None = None,
         script: str | None = None,
         size: str | int | None = None,
+        runs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Persist one whiteboard text label for this live session.
 
         ``size`` is ``S``, ``M``, or ``L`` on the existing text op. Omit it
-        to leave an older op without a size field.
+        to leave an older op without a size field. Highlight ``runs`` are
+        stored when at least two styled segments apply.
 
         Group-shared boards stamp the writer's team so the group sees
         the label. Individual boards keep the label on that writer only.
@@ -40252,6 +40254,7 @@ class SchoolDB(LovesDB):
             underline=underline,
             script=script,
             size=size,
+            runs=runs,
         )
         # Callers (and the text test) expect the full session blob, the
         # same shape ``_write_canvas_sync`` used to return.
