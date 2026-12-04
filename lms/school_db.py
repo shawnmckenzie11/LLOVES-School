@@ -186,6 +186,7 @@ try:
         match_tally,
         member_ids_from_json,
         send_earned,
+        team_member_engagement_rows,
     )
     from live_rank import (
         borda_class_order,
@@ -373,6 +374,7 @@ except ImportError:  # ``python3 lms/app.py`` package import
         match_tally,
         member_ids_from_json,
         send_earned,
+        team_member_engagement_rows,
     )
     from lms.live_rank import (
         borda_class_order,
@@ -3911,33 +3913,36 @@ class LovesDB:
                 """,
                 (int(item["id"]),),
             ).fetchall()
+            skipped = self._skipped_ids_for_live_item(int(item["id"]))
             seen: set[int] = set()
             for response in responses:
                 team_id = int(response["team_id"])
                 submitted = int(response["submit_count"] or 0) > 0
+                engaged: list[int] = []
                 if submitted:
-                    members = member_ids_from_json(response["engagement_member_ids_json"])
-                    if not members:
-                        skipped = self._skipped_ids_for_live_item(int(item["id"]))
-                        members = [
+                    raw_members = response["engagement_member_ids_json"]
+                    if raw_members in (None, ""):
+                        engaged = [
                             sid
                             for sid in live_members.get(team_id, [])
                             if sid not in skipped
                         ]
-                else:
-                    skipped = self._skipped_ids_for_live_item(int(item["id"]))
-                    members = [
-                        sid
-                        for sid in live_members.get(team_id, [])
-                        if sid not in skipped
-                    ]
+                    else:
+                        engaged = member_ids_from_json(raw_members)
                 points, offered = self._group_engagement_points(kind, stored, response)
-                for sid in members:
+                for sid, row_earned, row_possible in team_member_engagement_rows(
+                    team_member_ids=live_members.get(team_id, []),
+                    skipped_ids=skipped,
+                    engaged_member_ids=engaged,
+                    submitted=submitted,
+                    earned=points,
+                    possible=offered,
+                ):
                     if sid in seen:
                         continue
                     seen.add(sid)
                     got = totals.get(sid) or (0, 0)
-                    totals[sid] = (got[0] + points, got[1] + offered)
+                    totals[sid] = (got[0] + row_earned, got[1] + row_possible)
         return totals
 
     def _live_group_engagement_totals(
@@ -4167,7 +4172,6 @@ class LovesDB:
         cid = int(class_id)
         sid_session = int(live_session_id)
         who = int(student_id)
-        gen = int(getattr(self, "_live_card_gen", 0))
         game = getattr(self, "game", None)
         by_student: dict[Any, Any] = {}
         if game is not None:
@@ -4189,17 +4193,21 @@ class LovesDB:
             "engagement_rev": 0,
         }
         with self._live_card_session_lock(sid_session):
-            return self._live_student_card_locked(
-                cid,
-                sid_session,
-                who,
-                gen,
-                team_sig,
-                bundles,
-                game,
-                by_student,
-                empty,
-            )
+            while True:
+                gen = int(getattr(self, "_live_card_gen", 0))
+                card = self._live_student_card_locked(
+                    cid,
+                    sid_session,
+                    who,
+                    gen,
+                    team_sig,
+                    bundles,
+                    game,
+                    by_student,
+                    empty,
+                )
+                if int(getattr(self, "_live_card_gen", 0)) == gen:
+                    return card
 
     def _live_student_card_locked(
         self,
@@ -25719,7 +25727,7 @@ class SchoolDB(LovesDB):
         stamp_params: tuple[Any, ...] = ()
         if (
             response_mode == "group_submit"
-            and self._question_answer_kind(item) == "mc"
+            and self._question_answer_kind(item) in {"mc", "numeric"}
             and not (
                 item["status"] == "active"
                 and str(item.get("response_mode") or "") == "group_submit"
@@ -26540,8 +26548,8 @@ class SchoolDB(LovesDB):
         """
 
         kind = self._question_answer_kind(item)
-        if kind not in {"mc", "rank", "team_draw"}:
-            raise ValueError("Group submission is multiple choice only.")
+        if kind not in {"mc", "numeric", "rank", "team_draw"}:
+            raise ValueError("Group submission is not supported for this question type.")
         teacher = self.live_session_teacher_state_payload(session_id)
         if not teacher.get("groups_configured"):
             raise ValueError("Set up groups before Group submission.")
@@ -27314,7 +27322,7 @@ class SchoolDB(LovesDB):
         """
         if not (
             str(item.get("response_mode") or "") == "group_submit"
-            and self._question_answer_kind(item) == "mc"
+            and self._question_answer_kind(item) in {"mc", "numeric"}
         ):
             return False
         # MCK-155 gate MED-2: Publish stamps the flow on the item. An item
@@ -27448,9 +27456,13 @@ class SchoolDB(LovesDB):
         self._reject_question_skipped(item, int(student_id))
         team_id = self._require_group_submit_member(item, student_id)
         choice_text = str(choice or "").strip()[:500]
-        labels = self._mc_option_labels(item)
-        if not choice_text or (labels and choice_text not in labels):
-            raise ValueError("Choose one of the options.")
+        if self._question_answer_kind(item) == "numeric":
+            if not choice_text:
+                raise ValueError("Enter a number.")
+        else:
+            labels = self._mc_option_labels(item)
+            if not choice_text or (labels and choice_text not in labels):
+                raise ValueError("Choose one of the options.")
         if not self._group_mc_pick_step_open(item, team_id):
             return self.student_group_submit_state(item, student_id) or {}
         now = _now()
@@ -45846,6 +45858,8 @@ class SchoolDB(LovesDB):
                 token = str(body.get("type") or body.get("kind") or "").strip().lower()
                 if token in {"mc", "poll"}:
                     return "mc", body
+                if token in {"numeric", "integer_only"}:
+                    return "numeric", body
         return "", {}
 
     def _catalogue_group_catchup_kind(
@@ -45969,7 +45983,7 @@ class SchoolDB(LovesDB):
             response: ``live_group_responses`` row.
         """
         submitted = int(response["submit_count"] or 0) > 0
-        if kind == "mc":
+        if kind in {"mc", "numeric"}:
             return (MC_EARNED if submitted else 0, MC_POSSIBLE)
         if not submitted:
             return (0, RANK_POSSIBLE)
@@ -46120,7 +46134,76 @@ class SchoolDB(LovesDB):
                 """,
                 (int(item["id"]),),
             ).fetchall()
+            member_rows = self.conn.execute(
+                """
+                SELECT team_id, student_id FROM live_group_members
+                WHERE live_item_id = ?
+                """,
+                (int(item["id"]),),
+            ).fetchall()
+            live_members: dict[int, list[int]] = {}
+            for member in member_rows:
+                live_members.setdefault(int(member["team_id"]), []).append(
+                    int(member["student_id"])
+                )
+            skipped_ids = self._skipped_ids_for_live_item(int(item["id"]))
             if not any(int(response["submit_count"] or 0) > 0 for response in responses):
+                if skipped_ids:
+                    on_item = {sid for ids in live_members.values() for sid in ids}
+                    for student_id in sorted(skipped_ids & on_item):
+                        self.conn.execute(
+                            """
+                            INSERT OR IGNORE INTO group_engagement (
+                                class_id, run_key, question_key, student_id,
+                                earned, possible, source, recorded_at
+                            ) VALUES (?, ?, ?, ?, 0, 1, 'live', ?)
+                            """,
+                            (
+                                class_id,
+                                run_key,
+                                question_key,
+                                int(student_id),
+                                now,
+                            ),
+                        )
+                    wrote = True
+                if kind == "numeric":
+                    stored_catalogue = dict(payload)
+                    if placement and not stored_catalogue.get("placement_key"):
+                        stored_catalogue["placement_key"] = placement
+                    self.conn.execute(
+                        """
+                        INSERT INTO group_engagement_items (
+                            class_id, run_key, question_key, live_module, live_slot,
+                            item_json, prompt_kind, offered_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(class_id, run_key, question_key) DO UPDATE SET
+                            live_module = excluded.live_module,
+                            live_slot = excluded.live_slot,
+                            item_json = excluded.item_json,
+                            prompt_kind = excluded.prompt_kind
+                        """,
+                        (
+                            class_id,
+                            run_key,
+                            question_key,
+                            module,
+                            slot,
+                            json.dumps(stored_catalogue),
+                            kind,
+                            now,
+                        ),
+                    )
+                    wrote = True
+                elif self._write_catalogue_group_catchup_item(
+                    item,
+                    class_id=class_id,
+                    run_key=run_key,
+                    module=module,
+                    slot=slot,
+                    now=now,
+                ):
+                    wrote = True
                 continue
             self.conn.execute(
                 """
@@ -46146,39 +46229,48 @@ class SchoolDB(LovesDB):
                 ),
             )
             wrote = True
-            member_rows = self.conn.execute(
-                """
-                SELECT team_id, student_id FROM live_group_members
-                WHERE live_item_id = ?
-                """,
-                (int(item["id"]),),
-            ).fetchall()
-            live_members: dict[int, list[int]] = {}
-            for member in member_rows:
-                live_members.setdefault(int(member["team_id"]), []).append(
-                    int(member["student_id"])
-                )
             for response in responses:
                 team_id = int(response["team_id"])
                 submitted = int(response["submit_count"] or 0) > 0
+                engaged: list[int] = []
                 if submitted:
-                    members = member_ids_from_json(response["engagement_member_ids_json"])
-                    if not members:
-                        skipped = self._skipped_ids_for_live_item(int(item["id"]))
-                        members = [
+                    raw_members = response["engagement_member_ids_json"]
+                    if raw_members in (None, ""):
+                        engaged = [
                             sid
                             for sid in live_members.get(team_id, [])
-                            if sid not in skipped
+                            if sid not in skipped_ids
                         ]
-                else:
-                    skipped = self._skipped_ids_for_live_item(int(item["id"]))
-                    members = [
-                        sid
-                        for sid in live_members.get(team_id, [])
-                        if sid not in skipped
-                    ]
+                    else:
+                        engaged = member_ids_from_json(raw_members)
                 earned, _offered = self._group_engagement_points(kind, stored, response)
-                for student_id in sorted(set(members)):
+                for student_id, row_earned, row_possible in team_member_engagement_rows(
+                    team_member_ids=live_members.get(team_id, []),
+                    skipped_ids=skipped_ids,
+                    engaged_member_ids=engaged,
+                    submitted=submitted,
+                    earned=earned,
+                    possible=_offered,
+                ):
+                    if int(student_id) in skipped_ids:
+                        self.conn.execute(
+                            """
+                            INSERT OR IGNORE INTO group_engagement (
+                                class_id, run_key, question_key, student_id,
+                                earned, possible, source, recorded_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'live', ?)
+                            """,
+                            (
+                                class_id,
+                                run_key,
+                                question_key,
+                                int(student_id),
+                                int(row_earned),
+                                int(row_possible),
+                                now,
+                            ),
+                        )
+                        continue
                     self.conn.execute(
                         """
                         INSERT INTO group_engagement (
@@ -46213,8 +46305,8 @@ class SchoolDB(LovesDB):
                             run_key,
                             question_key,
                             int(student_id),
-                            int(earned),
-                            int(offered),
+                            int(row_earned),
+                            int(row_possible),
                             now,
                         ),
                     )
@@ -47888,7 +47980,7 @@ class SchoolDB(LovesDB):
         for question in questions:
             key = str(question.get("question_key") or "")
             info = index.get(key)
-            if info and info["kind"] in {"rank", "mc"}:
+            if info and info["kind"] in {"rank", "mc", "numeric"}:
                 apply_lesson_slide_engagement_labels(
                     question,
                     kind=str(info["kind"]),
@@ -47948,7 +48040,7 @@ class SchoolDB(LovesDB):
         out: dict[str, dict[str, Any]] = {}
         for row in rows:
             kind = str(row["prompt_kind"] or "").strip().lower()
-            if kind not in {"rank", "mc"}:
+            if kind not in {"rank", "mc", "numeric"}:
                 continue
             out[str(row["question_key"])] = {
                 "kind": kind,

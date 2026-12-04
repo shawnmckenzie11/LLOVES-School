@@ -25,6 +25,7 @@ from group_engagement import (
     display_points,
     legacy_doubled_rank,
     send_earned,
+    team_member_engagement_rows,
 )
 from test_rank_challenge_mck171 import KEY_IDS, ChallengeHarness
 
@@ -41,6 +42,17 @@ FEATURE_ROOTS = (
 
 class PointRuleTests(unittest.TestCase):
     """Pure point rules. No database and no answer order."""
+
+    def test_skipped_students_are_zero_of_one(self) -> None:
+        rows = team_member_engagement_rows(
+            team_member_ids=[1, 2, 3],
+            skipped_ids={2},
+            engaged_member_ids=[1, 3],
+            submitted=True,
+            earned=2,
+            possible=1,
+        )
+        self.assertEqual(rows, [(1, 2, 1), (2, 0, 1), (3, 2, 1)])
 
     def test_bonus_only_without_the_check(self) -> None:
         self.assertEqual(send_earned(keyed=True, all_correct=True, check_used=False), 2)
