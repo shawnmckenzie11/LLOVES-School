@@ -92,12 +92,16 @@ class Mck615LiveCardFixTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_waiting_room_line_hides_when_prompt_or_lifecycle_question(self) -> None:
-        """Item 8: Minds-On or any lifecycle question hides the waiting-room copy."""
-        portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
-        block = portal.split("if (waitEl) {")[1].split("}", 1)[0]
-        self.assertIn("hasPrompt", block)
-        self.assertIn("hasLifecycleQuestion", block)
-        self.assertNotIn("keeps Wonder's line even when the Minds-On", block)
+        """Item 8: any lifecycle question hides the waiting-room copy."""
+        node = LMS_DIR / "static" / "live_waiting_room.test.mjs"
+        result = subprocess.run(
+            ["node", str(node)],
+            cwd=str(node.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
     def test_group_flow_stale_submit_guard(self) -> None:
         """Item 1b repro: older /state cannot beat a locked group_submit."""
@@ -115,14 +119,17 @@ class Mck615LiveCardFixTests(unittest.TestCase):
         self.assertIn("rememberGroupSubmitFloor", portal)
         self.assertIn("applyGroupSubmitFloors", portal)
 
-    def test_close_postcard_clears_rank_edit_state(self) -> None:
-        """Item 3: results_view close locks rank cards before the next /state."""
-        portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
-        handler = portal.split("function applyResultsView(event)")[1].split(
-            "function applySurfaceShow(event)"
-        )[0]
-        self.assertIn("rankEditing.delete", handler)
-        self.assertIn("can_submit = false", handler)
+    def test_close_postcard_locks_rank_submit_gate(self) -> None:
+        """Item 3: closed cards cannot re-enable rank Submit locally."""
+        node = LMS_DIR / "static" / "live_close_lock.test.mjs"
+        result = subprocess.run(
+            ["node", str(node)],
+            cwd=str(node.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
     def _publish_mc(self, text: str, options: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
         """Add and publish one group MC; return (lifecycle row, placement)."""
@@ -361,12 +368,100 @@ class Mck615LiveCardFixTests(unittest.TestCase):
         self.assertEqual(skip_total, 0, rev)
 
     def test_teacher_results_cache_uses_placement_key(self) -> None:
-        """Item 7: staff JS keys lifecycleResults by placement_key."""
-        staff = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
-        self.assertIn("function lifecycleResultsCacheKey(", staff)
-        self.assertIn("lifecycleResultsForRow(", staff)
-        self.assertIn('return `pk:${placement}`', staff)
+        """Item 7: staff results cache keys by placement_key, not sqlite id alone."""
+        node = LMS_DIR / "static" / "staff_lifecycle_cache.test.mjs"
+        result = subprocess.run(
+            ["node", str(node)],
+            cwd=str(node.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+
+
+    def _rank_order_from_item(self, item: dict[str, Any]) -> list[str]:
+        """Return rank option ids from one lifecycle row."""
+        content = item.get("content") or item.get("item") or {}
+        rows = content.get("rank_options") or []
+        return [str(row["id"]) for row in rows]
+
+    def _publish_group_rank(self) -> dict[str, Any]:
+        """Publish one group rank question."""
+        rv = self.client.post(
+            f"/api/staff/class/{self.class_id}/live-lessons/M1/C2/add-question",
+            json={
+                "type": "rank",
+                "text": "Team order",
+                "options": ["Two points", "A graph", "An equation", "A table"],
+                "page_number": 3,
+                "stage": "round",
+            },
+        )
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True))
+        placement = rv.get_json()["placement"]
+        row = next(
+            item
+            for item in self.school.list_live_session_items(self.session_id)
+            if str(item.get("item_id") or "") == str(placement["item"]["id"])
+        )
+        pub = self.client.post(
+            f"/api/live-sessions/{self.session_id}/items/{row['id']}/publish",
+            json={"publish_mode": "group_submit"},
+        )
+        self.assertEqual(pub.status_code, 200, pub.get_data(as_text=True))
+        return pub.get_json()["item"]
+
+    def test_server_rejects_individual_rank_after_close(self) -> None:
+        """Item 3: close rejects a late individual rank submit."""
+        row = self.client.post(
+            f"/api/staff/class/{self.class_id}/live-lessons/M1/C2/add-question",
+            json={
+                "type": "rank",
+                "text": "Order these",
+                "options": ["Two points", "A graph", "An equation", "A table"],
+                "page_number": 3,
+                "stage": "round",
+            },
+        )
+        self.assertEqual(row.status_code, 200, row.get_data(as_text=True))
+        placement = row.get_json()["placement"]
+        lifecycle = next(
+            item
+            for item in self.school.list_live_session_items(self.session_id)
+            if str(item.get("item_id") or "") == str(placement["item"]["id"])
+        )
+        published = self.school.publish_live_session_item(
+            self.session_id, int(lifecycle["id"]), publish_mode="individual"
+        )
+        live_id = int(published["id"])
+        full = self.school.get_live_session_item(self.session_id, live_id)
+        prompt_id = int(full["prompt_id"])
+        self.school.close_live_session_item(self.session_id, live_id)
+        with self.assertRaises(ValueError) as exc:
+            self.school.submit_live_prompt_response(
+                prompt_id,
+                self.student_ids[0],
+                {"order": self._rank_order_from_item(full)},
+            )
+        self.assertIn("not accepting", str(exc.exception).lower())
+
+    def test_server_rejects_group_rank_after_close(self) -> None:
+        """Item 3: close rejects a late group rank submit."""
+        item = self._publish_group_rank()
+        live_id = int(item["id"])
+        self.school.close_live_session_item(self.session_id, live_id)
+        with self.assertRaises(ValueError) as exc:
+            self.school.submit_group_mc_answer(
+                self.session_id,
+                live_id,
+                self.student_ids[0],
+                choice=None,
+                why=None,
+                order=self._rank_order_from_item(item),
+            )
+        self.assertIn("not accepting", str(exc.exception).lower())
 
 if __name__ == "__main__":
     unittest.main()

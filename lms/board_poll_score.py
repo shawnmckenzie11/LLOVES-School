@@ -384,7 +384,7 @@ def _credit_group_send_participation(school: Any, session_id: int, live_item_id:
             team_id = int(response["team_id"])
             members = member_ids_from_json(response["engagement_member_ids_json"])
             if not members:
-                skipped = school._skipped_ids_for_live_item(int(live_item_id))
+                skipped = school._skipped_ids_for_live_item(self_item)
                 members = [
                     mid
                     for mid in live_members.get(team_id, [])

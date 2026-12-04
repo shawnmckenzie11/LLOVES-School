@@ -3918,14 +3918,14 @@ class LovesDB:
                 if submitted:
                     members = member_ids_from_json(response["engagement_member_ids_json"])
                     if not members:
-                        skipped = self._skipped_ids_for_live_item(int(item["id"]))
+                        skipped = self._skipped_ids_for_live_item(item)
                         members = [
                             sid
                             for sid in live_members.get(team_id, [])
                             if sid not in skipped
                         ]
                 else:
-                    skipped = self._skipped_ids_for_live_item(int(item["id"]))
+                    skipped = self._skipped_ids_for_live_item(item)
                     members = [
                         sid
                         for sid in live_members.get(team_id, [])
@@ -27616,7 +27616,7 @@ class SchoolDB(LovesDB):
         """
         options = self._rank_option_rows(item)
         labels = {opt["id"]: opt["label"] for opt in options}
-        skipped_ids = self._skipped_ids_for_live_item(int(item["id"]))
+        skipped_ids = self._skipped_ids_for_live_item(item)
         active = self._present_without_skips(item, int(team_id))
         placers = [
             (int(event[0]), str(event[2]))
@@ -27933,23 +27933,25 @@ class SchoolDB(LovesDB):
         Args:
             item: Lifecycle row, or legacy ``live_session_items.id``.
         """
-        if isinstance(item, dict):
-            live_item_id = int(item["id"])
-            question_key = self._live_question_key(item)
-        else:
-            live_item_id = int(item)
-            row = self.conn.execute(
-                """
-                SELECT id, placement_key FROM live_session_items WHERE id = ?
-                """,
-                (live_item_id,),
-            ).fetchone()
-            question_key = (
-                self._live_question_key(dict(row))
-                if row is not None
-                else f"item:{live_item_id}"
-            )
+        if not isinstance(item, (dict, int)):
+            item = dict(item)
         with self._lock:
+            if isinstance(item, dict):
+                live_item_id = int(item["id"])
+                question_key = self._live_question_key(item)
+            else:
+                live_item_id = int(item)
+                row = self.conn.execute(
+                    """
+                    SELECT id, placement_key FROM live_session_items WHERE id = ?
+                    """,
+                    (live_item_id,),
+                ).fetchone()
+                question_key = (
+                    self._live_question_key(dict(row))
+                    if row is not None
+                    else f"item:{live_item_id}"
+                )
             rows = self.conn.execute(
                 """
                 SELECT student_id FROM live_question_skips
@@ -31211,7 +31213,7 @@ class SchoolDB(LovesDB):
             for sid in self._teammate_ids_for_class(
                 int(session_row["class_id"]), int(team_id)
             )
-            if sid not in self._skipped_ids_for_live_item(int(item["id"]))
+            if sid not in self._skipped_ids_for_live_item(item)
         ]
         game = None
         for student_id in student_ids:
@@ -46184,14 +46186,14 @@ class SchoolDB(LovesDB):
                 if submitted:
                     members = member_ids_from_json(response["engagement_member_ids_json"])
                     if not members:
-                        skipped = self._skipped_ids_for_live_item(int(item["id"]))
+                        skipped = self._skipped_ids_for_live_item(item)
                         members = [
                             sid
                             for sid in live_members.get(team_id, [])
                             if sid not in skipped
                         ]
                 else:
-                    skipped = self._skipped_ids_for_live_item(int(item["id"]))
+                    skipped = self._skipped_ids_for_live_item(item)
                     members = [
                         sid
                         for sid in live_members.get(team_id, [])

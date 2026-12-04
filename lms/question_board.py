@@ -1349,7 +1349,7 @@ def _live_award_ids(
         item: Lifecycle row.
         member_ids: Roster ids on the board at submit time.
     """
-    skipped = school._skipped_ids_for_live_item(int(item["id"]))
+    skipped = school._skipped_ids_for_live_item(item)
     mode = str(item.get("response_mode") or item.get("publish_mode") or "")
     group = mode == "group_shared" or str(item.get("publish_mode") or "") == "group_shared"
     session_id = int(item.get("live_session_id") or 0)
@@ -1378,7 +1378,7 @@ def _gate_members(
         member_ids: Roster ids on this board.
         rows: Stored ink for the board.
     """
-    skipped = school._skipped_ids_for_live_item(int(item["id"]))
+    skipped = school._skipped_ids_for_live_item(item)
     session_id = int(item.get("live_session_id") or 0)
     present = _present_roster_ids(school, session_id) if session_id else None
     contributed = contributor_ids(rows)
