@@ -67,7 +67,7 @@ function rankCatchupHtml(content) {
   const buttons = options
     .map(
       (row) =>
-        `<button type="button" class="prompt-choice" data-catchup-rank="${escapeText(row.id)}">${escapeText(
+        `<button type="button" class="prompt-choice" data-catchup-rank="${escapeText(row.id)}" data-catchup-rank-label="${escapeText(row.label)}">${escapeText(
           row.label
         )}</button>`
     )
@@ -167,6 +167,29 @@ function cardAnswer(card) {
 }
 
 /**
+ * Readable plain text for an option label: drops $ delimiters, turns
+ * \frac{a}{b} into a/b, removes other LaTeX commands and braces, strips
+ * invisible characters, and collapses whitespace.
+ * @param {string} source
+ * @returns {string}
+ */
+function rankSpokenLabel(source) {
+  let text = String(source || "").replace(/[\u200B-\u200F\u2060\uFEFF]/g, "");
+  let prev = "";
+  while (prev !== text) {
+    prev = text;
+    text = text.replace(/\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, "$1/$2");
+  }
+  return text
+    .replace(/\$/g, "")
+    .replace(/\\[a-zA-Z]+\s*/g, "")
+    .replace(/\\./g, "")
+    .replace(/[{}]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
  * Tap a rank option into the next spot. A placed option leaves the pool;
  * tapping its row (or its x) puts it back. The pool hides once full.
  * Reset clears the order. Submit stays off until every option has a spot.
@@ -194,12 +217,13 @@ function toggleCatchupRank(card, button) {
       badge.className = "catchup-rank-badge";
       const label = document.createElement("span");
       label.className = "catchup-rank-label";
-      label.textContent = button.textContent || "";
+      // Clone the rendered option (KaTeX included) so the row matches the pool.
+      label.append(...[...button.childNodes].map((node) => node.cloneNode(true)));
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "catchup-rank-remove";
-      // setAttribute escapes the value; textContent is already plain text.
-      const item = (button.textContent || "").replace(/\s+/g, " ").trim();
+      // Built from the option's source text, never KaTeX's MathML. setAttribute escapes it.
+      const item = rankSpokenLabel(button.getAttribute("data-catchup-rank-label") || "");
       remove.setAttribute("aria-label", item ? `Remove ${item} from your order` : "Remove from your order");
       remove.textContent = "×";
       row.append(badge, label, remove);
