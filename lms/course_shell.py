@@ -46,6 +46,8 @@ PROTECTED_TABLES = (
     "grade_module_rules",
     "participation_items",
     "participation_answers",
+    "participation_record_items",
+    "participation_record_answers",
     "participation_cell_changes",
     "participation_module_marks",
     "participation_module_settings",

@@ -931,12 +931,22 @@ def live_card_bonus(
     student_id: int,
     events: list[dict[str, Any]],
     run_key: str | None = None,
+    *,
+    ended_at: str | None = None,
 ) -> int:
     """Points to add on the live card beyond the event rollup.
 
     A logged completion already includes the question's points. This
     adds that value only when the log missed it, plus the teacher's
     up/down steps.
+
+    After End, only board_poll_credit rows whose updated_at is at or
+    before the session's ended_at count. The table has no created_at
+    or session_id; updated_at is the only timestamp that can tell
+    in-class credit from a later course-column grant on the same
+    run_key. A row written in class and UPSERTed again after End will
+    have its updated_at moved past ended_at and will drop off the
+    ended chip and Explore.
 
     Args:
         school: Open school database.
@@ -945,19 +955,31 @@ def live_card_bonus(
         events: Engagement events for this run.
         run_key: Live run uuid already loaded by the caller. Empty
             skips the session read.
+        ended_at: Session end stamp already loaded by the caller. ``None``
+            falls back to one ``live_class_sessions`` read. An empty
+            string means the session is still open.
     """
     if run_key is None:
         run_key = _run_key(school, int(session_id))
     if not run_key:
         return 0
     with school._lock:
+        if ended_at is None:
+            session = school.conn.execute(
+                "SELECT ended_at FROM live_class_sessions WHERE id = ?",
+                (int(session_id),),
+            ).fetchone()
+            ended_at = str(session["ended_at"] or "").strip() if session is not None else ""
+        else:
+            ended_at = str(ended_at or "").strip()
         stored = school.conn.execute(
             """
             SELECT prompt_id, worth, completed, delta
             FROM board_poll_credit
             WHERE run_key = ? AND student_id = ?
+              AND (? = '' OR updated_at <= ?)
             """,
-            (run_key, int(student_id)),
+            (run_key, int(student_id), ended_at, ended_at),
         ).fetchall()
     if not stored:
         return 0
@@ -1232,6 +1254,20 @@ def wipe_removed_question(school: Any, class_id: int, item_id: str) -> None:
                 school.conn.execute(
                     f"""
                     DELETE FROM participation_answers
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
+                    DELETE FROM participation_record_answers
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
+                    DELETE FROM participation_record_items
                     WHERE class_id = ? AND question_key IN ({marks})
                     """,
                     (int(class_id), *keys),

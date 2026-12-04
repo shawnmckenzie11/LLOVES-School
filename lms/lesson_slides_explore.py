@@ -176,10 +176,52 @@ def answer_text(bucket: str, payload: dict[str, Any], answer: dict[str, Any] | N
     return ""
 
 
-def run_questions(school: Any, class_id: int, run_key: str) -> list[dict[str, Any]]:
-    """Questions offered in one run, in offer order. No answer keys leave this module."""
+def _question_row(
+    *,
+    question_key: str,
+    item_json: str,
+    prompt_kind: str,
+    offered_at: str,
+    record_only: bool,
+) -> dict[str, Any]:
+    """Build one Explore grid column from stored participation or record JSON."""
     from participation_weight import item_participation_weight
 
+    payload = _loads(item_json)
+    bucket = _bucket(payload, str(prompt_kind or ""))
+    try:
+        from vote_build import is_vote_mc
+    except ImportError:
+        from lms.vote_build import is_vote_mc
+
+    is_vote = record_only or is_vote_mc(payload)
+    weight = 0 if is_vote else item_participation_weight(
+        str(prompt_kind or ""), item_json=item_json
+    )
+    editable = (not record_only) and bucket in EDITABLE_BUCKETS and not is_vote
+    return {
+        "question_key": str(question_key),
+        "bucket": bucket,
+        "stem": str(payload.get("text") or payload.get("prompt") or "").strip()[:300],
+        "weight": int(weight),
+        "editable": editable,
+        "has_correct": bucket in CORRECT_BUCKETS,
+        "record_only": bool(record_only),
+        "offered_at": str(offered_at or ""),
+        "_payload": payload,
+    }
+
+
+def run_questions(school: Any, class_id: int, run_key: str) -> list[dict[str, Any]]:
+    """Graded participation questions plus vote record columns for one run.
+
+    Counted weights come from ``participation_items`` only. Vote MCs captured
+    at End in ``participation_record_items`` appear as read-only review cells
+    and never enter catch-up or participation denominators.
+    """
+    cid = int(class_id)
+    key = str(run_key)
+    graded: list[dict[str, Any]] = []
     with school._lock:
         rows = school.conn.execute(
             """
@@ -188,27 +230,44 @@ def run_questions(school: Any, class_id: int, run_key: str) -> list[dict[str, An
             WHERE class_id = ? AND run_key = ?
             ORDER BY offered_at, rowid
             """,
-            (int(class_id), str(run_key)),
+            (cid, key),
         ).fetchall()
-    out: list[dict[str, Any]] = []
+        record_rows = school.conn.execute(
+            """
+            SELECT question_key, item_json, prompt_kind, offered_at
+            FROM participation_record_items
+            WHERE class_id = ? AND run_key = ?
+            ORDER BY offered_at, rowid
+            """,
+            (cid, key),
+        ).fetchall()
     for row in rows:
-        payload = _loads(row["item_json"])
-        bucket = _bucket(payload, str(row["prompt_kind"] or ""))
-        weight = item_participation_weight(
-            str(row["prompt_kind"] or ""), item_json=row["item_json"]
+        graded.append(
+            _question_row(
+                question_key=str(row["question_key"]),
+                item_json=str(row["item_json"] or "{}"),
+                prompt_kind=str(row["prompt_kind"] or ""),
+                offered_at=str(row["offered_at"] or ""),
+                record_only=False,
+            )
         )
-        out.append(
-            {
-                "question_key": str(row["question_key"]),
-                "bucket": bucket,
-                "stem": str(payload.get("text") or payload.get("prompt") or "").strip()[:300],
-                "weight": int(weight),
-                "editable": bucket in EDITABLE_BUCKETS,
-                "has_correct": bucket in CORRECT_BUCKETS,
-                "_payload": payload,
-            }
+    seen = {q["question_key"] for q in graded}
+    for row in record_rows:
+        qkey = str(row["question_key"] or "")
+        if not qkey or qkey in seen:
+            continue
+        graded.append(
+            _question_row(
+                question_key=qkey,
+                item_json=str(row["item_json"] or "{}"),
+                prompt_kind=str(row["prompt_kind"] or ""),
+                offered_at=str(row["offered_at"] or ""),
+                record_only=True,
+            )
         )
-    return out
+        seen.add(qkey)
+    graded.sort(key=lambda q: (q.get("offered_at") or "", q["question_key"]))
+    return graded
 
 
 def _board_pointer(body: dict[str, Any]) -> dict[str, Any]:
@@ -269,6 +328,25 @@ def _answers_by_cell(
             k: v for k, v in body.items() if k not in {"copy_board_key", "copy_run_key", "board_key"}
         }
         out[cell] = {"source": str(row["source"] or ""), "answer": answer, "pointer": pointer}
+    with school._lock:
+        record_rows = school.conn.execute(
+            """
+            SELECT student_id, question_key, source, answer_json
+            FROM participation_record_answers
+            WHERE class_id = ? AND run_key = ? AND student_id IS NOT NULL
+            """,
+            (cid, key),
+        ).fetchall()
+    for row in record_rows:
+        cell = (int(row["student_id"]), str(row["question_key"]))
+        if cell in out:
+            continue
+        body = _loads(row["answer_json"])
+        out[cell] = {
+            "source": str(row["source"] or "live"),
+            "answer": body,
+            "pointer": _board_pointer(body),
+        }
     return out
 
 
@@ -422,6 +500,194 @@ def _run_open_for_changes(school: Any, class_id: int, run_key: str) -> None:
         raise ExploreError("This class was discarded.", 409)
 
 
+def _run_module_slot(school: Any, class_id: int, run_key: str) -> tuple[str, str]:
+    """Module and slot labels stored on participation items for one run."""
+    with school._lock:
+        row = school.conn.execute(
+            """
+            SELECT live_module, live_slot FROM participation_items
+            WHERE class_id = ? AND run_key = ?
+            ORDER BY id ASC LIMIT 1
+            """,
+            (int(class_id), str(run_key)),
+        ).fetchone()
+    if row is None:
+        return "", ""
+    return str(row["live_module"] or "").strip().upper(), str(row["live_slot"] or "").strip().upper()
+
+
+def run_report_participation_totals(
+    school: Any, class_id: int, run_key: str, student_id: int
+) -> tuple[float | int, int] | None:
+    """Weekly-report-style participation for one run (bonuses included).
+
+    Uses ``participation_run_offered`` and the weighted ``participation_*``
+    rows for that ``run_key`` so Explore matches the teacher weekly step and
+    the student's module card. Returns ``None`` when the run has no offered
+    opportunities and no live session rows.
+    """
+    from participation_exclusion import sql_exclude_non_counted_participation_run
+    from participation_weight import item_participation_weight
+
+    try:
+        from vote_build import vote_bonus_adjustment
+    except ImportError:
+        from lms.vote_build import vote_bonus_adjustment
+
+    key = str(run_key or "").strip()
+    if not key:
+        return None
+    cid = int(class_id)
+    sid = int(student_id)
+    session_ids = _live_session_ids_for_run(school, cid, key)
+    offered = school.participation_run_offered(
+        cid, key, include_individual=True, include_group=False
+    )
+    if offered <= 0 and not session_ids:
+        return None
+    mod, slot = _run_module_slot(school, cid, key)
+    real = sql_exclude_non_counted_participation_run("p.class_id", "p.run_key")
+    pair_expr = "UPPER(p.live_slot) || char(31) || p.question_key"
+    with school._lock:
+        rows = school.conn.execute(
+            f"""
+            SELECT {pair_expr} AS pair_key, p.prompt_kind, p.item_json, p.live_slot
+            FROM participation_answers a
+            INNER JOIN participation_items p
+                ON p.class_id = a.class_id AND p.run_key = a.run_key
+               AND p.question_key = a.question_key
+            WHERE p.class_id = ? AND p.run_key = ? AND a.student_id = ?{real}
+            """,
+            (cid, key, sid),
+        ).fetchall()
+    total = 0.0
+    seen: set[str] = set()
+    for row in rows:
+        pair_key = str(row["pair_key"] or "")
+        if not pair_key or pair_key in seen:
+            continue
+        weight = item_participation_weight(
+            str(row["prompt_kind"] or ""),
+            publish_mode="individual",
+            item_json=row["item_json"],
+        )
+        if weight <= 0:
+            continue
+        seen.add(pair_key)
+        total += weight
+    total += vote_bonus_adjustment(
+        school, cid, mod, sid, run_key=key, counted_runs_only=True
+    )
+    # Per-run Explore matches the in-class chip: individual engagement and vote
+    # bonuses only, not course-column board poll credit (see module card).
+    earned = school._as_participation_count(total)
+    return earned, int(offered)
+
+
+def _parse_tier1_parts(text: str) -> tuple[float, int]:
+    """Split an ``earned/offered`` chip label into numeric parts.
+
+    Args:
+        text: Tier-1 fraction, such as ``1.25/7``.
+
+    Returns:
+        Earned points (float) and offered denominator (int).
+    """
+    raw = str(text or "0/0")
+    if "/" not in raw:
+        return 0.0, 0
+    left, right = raw.split("/", 1)
+    try:
+        earned = float(left)
+        offered = int(float(right))
+    except ValueError:
+        return 0.0, 0
+    return earned, offered
+
+
+def _live_session_ids_for_run(school: Any, class_id: int, run_key: str) -> list[int]:
+    """Every ``live_class_sessions`` row for one participation run key."""
+    key = str(run_key or "").strip()
+    if not key:
+        return []
+    with school._lock:
+        rows = school.conn.execute(
+            """
+            SELECT id FROM live_class_sessions
+            WHERE class_id = ? AND run_key = ?
+            ORDER BY id ASC
+            """,
+            (int(class_id), key),
+        ).fetchall()
+    return [int(row["id"]) for row in rows]
+
+
+def run_chip_participation_totals(
+    school: Any, class_id: int, run_key: str, student_id: int
+) -> tuple[float, int] | None:
+    """Match the in-class tier-1 chip for one ended run, when a session exists.
+
+    Uses the same ``_live_student_card`` path as the student phone, including
+    vote bonuses (not module board-poll credit). When more than one session row shares
+    the run key, keeps the tier-1 row with the highest offered count, then the
+    highest earned count. Returns ``None`` when this run was seeded without a
+    live session row (Explore fixtures keep the weighted grid).
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        run_key: Participation run key.
+        student_id: Roster id.
+
+    Returns:
+        ``(earned, offered)`` or ``None``.
+    """
+    session_ids = _live_session_ids_for_run(school, class_id, run_key)
+    if not session_ids:
+        return None
+    sid = int(student_id)
+    cid = int(class_id)
+    best: tuple[float, int] | None = None
+    for live_session_id in session_ids:
+        card = school._live_student_card(cid, live_session_id, sid)
+        earned, offered = _parse_tier1_parts(str(card.get("tier1") or "0/0"))
+        if best is None or offered > best[1] or (offered == best[1] and earned > best[0]):
+            best = (earned, offered)
+    return best if best is not None else (0.0, 0)
+
+
+def run_graded_cell_participation_delta(
+    cells: dict[tuple[int, str], dict[str, Any]],
+    questions: list[dict[str, Any]],
+    student_id: int,
+) -> float:
+    """Weighted delta from teacher Explore edits on graded question cells.
+
+    Cell edits apply on top of the chip base without rewriting stored answers.
+
+    Args:
+        cells: ``read_run_cells`` output for the run.
+        questions: ``run_questions`` list for the graded grid.
+        student_id: Roster id.
+
+    Returns:
+        Points added or removed versus the automatic participated score.
+    """
+    sid = int(student_id)
+    delta = 0.0
+    for question in questions:
+        weight = int(question.get("weight") or 0)
+        if weight <= 0:
+            continue
+        cell = cells.get((sid, str(question.get("question_key") or "")))
+        if cell is None:
+            continue
+        raw_part = 1 if cell["raw"]["participated"] else 0
+        adj_part = 1 if cell["adjusted"]["participated"] else 0
+        delta += weight * (adj_part - raw_part)
+    return delta
+
+
 def run_students(school: Any, class_id: int, run_key: str) -> list[dict[str, Any]]:
     """Students in the grid: present or answered, minus test students, sorted by name."""
     from participation_real_students import exclude_participation_answer_student_ids
@@ -436,6 +702,12 @@ def run_students(school: Any, class_id: int, run_key: str) -> list[dict[str, Any
     with school._lock:
         for row in school.conn.execute(
             "SELECT DISTINCT student_id FROM participation_answers "
+            "WHERE class_id = ? AND run_key = ? AND student_id IS NOT NULL",
+            (cid, str(run_key)),
+        ):
+            ids.add(int(row[0]))
+        for row in school.conn.execute(
+            "SELECT DISTINCT student_id FROM participation_record_answers "
             "WHERE class_id = ? AND run_key = ? AND student_id IS NOT NULL",
             (cid, str(run_key)),
         ):
@@ -463,13 +735,10 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
     for student in students:
         sid = student["student_id"]
         out_cells: list[dict[str, Any]] = []
-        part_n = part_of = score_n = score_of = 0
+        score_n = score_of = 0
         for q in qs:
             cell = cells[(sid, q["question_key"])]
             adj = cell["adjusted"]
-            if q["weight"] > 0:
-                part_of += q["weight"]
-                part_n += q["weight"] * int(adj["participated"])
             if adj["correct"] is not None:
                 score_of += 1
                 score_n += int(bool(adj["correct"]))
@@ -490,6 +759,28 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                     "board_key": board,
                 }
             )
+        cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
+        chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
+        if chip_totals is not None:
+            earned, offered = chip_totals
+            # Explore = chip at End (in-class board credit included)
+            # + teacher cell edits. Post-class board credit stays on
+            # the course column and is not added here.
+            part_n = float(earned) + cell_delta
+            part_of = int(offered)
+        else:
+            report = run_report_participation_totals(school, class_id, run_key, sid)
+            if report is not None:
+                part_n = float(report[0]) + cell_delta
+                part_of = int(report[1])
+            else:
+                part_n = part_of = 0.0
+                for q in qs:
+                    cell = cells[(sid, q["question_key"])]
+                    if q["weight"] > 0:
+                        part_of += q["weight"]
+                        part_n += q["weight"] * int(cell["adjusted"]["participated"])
+        part_n = max(0.0, float(part_n))
         rows.append(
             {
                 **student,
@@ -549,6 +840,8 @@ def _check_cell(
     )
     if q is None:
         raise ExploreError("Question not found", 404)
+    if q.get("record_only"):
+        raise ExploreError("This question type can't be changed here.")
     allowed = {s["student_id"] for s in run_students(school, class_id, run_key)}
     if int(student_id) not in allowed:
         with school._lock:
