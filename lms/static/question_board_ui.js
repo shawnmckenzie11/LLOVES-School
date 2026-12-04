@@ -52,6 +52,7 @@ export function questionBoardTextPost(label) {
     const token = String(label.size).trim().toUpperCase();
     row.size = token === "S" || token === "M" || token === "L" ? token : Number(label.size) || 2;
   }
+  if (Array.isArray(label?.runs) && label.runs.length > 1) row.runs = label.runs;
   return row;
 }
 

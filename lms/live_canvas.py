@@ -298,6 +298,9 @@ def _clean_text(raw: Any) -> dict[str, Any] | None:
         row["script"] = script
     present = "size" in raw and raw.get("size") not in (None, "")
     row["size"] = read_text_size(raw.get("size"), present=present)
+    from board_ops import _text_runs_field
+
+    row.update(_text_runs_field(raw, row["text"]))
     return row
 
 
