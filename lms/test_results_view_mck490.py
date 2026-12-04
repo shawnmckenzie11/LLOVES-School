@@ -430,6 +430,10 @@ class ResultsViewTests(unittest.TestCase):
             for name in (
                 "liveQuestionCardHosts",
                 "liveQuestionCardForItem",
+                                "lifecycleResultsCacheKey",
+                "lifecycleResultsForRow",
+                "lifecycleResultsForLiveItemId",
+                "lifecycleResultsStore",
                 "lifecycleRowIsRank",
                 "adoptLifecycleResponseCounts",
                 "adoptLifecycleChoiceTallies",
@@ -489,8 +493,8 @@ let fetched = 0;
 const ctx = {
   HTMLElement,
   $: (id) => (id === "live-question-list" ? host : null),
-  lifecycleResults: new Map([[7, { response_count: 0, eligible_count: 4, tally: {} }]]),
-  lastLiveItems: [{ id: 7, response_mode: "individual", item: { type: "mc" } }],
+  lifecycleResults: new Map([["pk:fixture-7", { placement_key: "fixture-7", response_count: 0, eligible_count: 4, tally: {} }]]),
+  lastLiveItems: [{ id: 7, placement_key: "fixture-7", response_mode: "individual", item: { type: "mc" } }],
   mcGraphItemKey: () => "item:7",
   mcGraphPref: () => ({ order: "default", showKey: false }),
   individualLifecycleResultsHtml: (tally) => {

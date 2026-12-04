@@ -1320,8 +1320,93 @@ let lastClassListFull = [];
 let lastGroups = [];
 /** @type {any} */
 let lastScoreboard = null;
-/** @type {Map<number, any>} */
+/** @type {Map<string, any>} */
 const lifecycleResults = new Map();
+
+/**
+ * Stable teacher results key: placement_key when minted, else lifecycle id.
+ * @param {number} liveItemId
+ * @param {any} [card]
+ * @param {any} [lifecycleRow]
+ * @returns {string}
+ */
+function lifecycleResultsCacheKey(liveItemId, card, lifecycleRow) {
+  const placement = String(
+    card?.placement_key || lifecycleRow?.placement_key || ""
+  ).trim();
+  if (placement) return `pk:${placement}`;
+  const id = Number(liveItemId) || 0;
+  if (id) return `id:${id}`;
+  return `q:${String(card?.id || card?.item_id || "").trim()}`;
+}
+
+/**
+ * Read cached teacher results for one card row.
+ * @param {number} liveItemId
+ * @param {any} [card]
+ * @param {any} [lifecycleRow]
+ * @returns {any}
+ */
+function lifecycleResultsForRow(liveItemId, card, lifecycleRow) {
+  const key = lifecycleResultsCacheKey(liveItemId, card, lifecycleRow);
+  const entry = lifecycleResults.get(key);
+  const placement = String(
+    card?.placement_key || lifecycleRow?.placement_key || ""
+  ).trim();
+  if (
+    entry &&
+    placement &&
+    entry.placement_key &&
+    String(entry.placement_key) !== placement
+  ) {
+    lifecycleResults.delete(key);
+    return undefined;
+  }
+  const legacy = lifecycleResults.get(String(Number(liveItemId) || 0));
+  if (!entry && legacy) {
+    if (
+      placement &&
+      legacy.placement_key &&
+      String(legacy.placement_key) !== placement
+    ) {
+      return undefined;
+    }
+    return legacy;
+  }
+  return entry;
+}
+
+/**
+ * Write cached teacher results for one lifecycle row.
+ * @param {number} liveItemId
+ * @param {any} value
+ * @param {any} [lifecycleRow]
+ */
+/**
+ * Cached results for one lifecycle id using the latest deck row.
+ * @param {number} liveItemId
+ * @returns {any}
+ */
+function lifecycleResultsForLiveItemId(liveItemId) {
+  const row = lastLiveItems.find((item) => Number(item?.id) === liveItemId);
+  return lifecycleResultsForRow(liveItemId, row?.item, row);
+}
+
+function lifecycleResultsStore(liveItemId, value, lifecycleRow) {
+  const key = lifecycleResultsCacheKey(
+    liveItemId,
+    value?.item,
+    lifecycleRow || value?.item
+  );
+  const placement = String(lifecycleRow?.placement_key || value?.item?.placement_key || "").trim();
+  const stamped =
+    value && typeof value === "object"
+      ? { ...value, ...(placement ? { placement_key: placement } : {}) }
+      : value;
+  lifecycleResults.set(key, stamped);
+  const legacyId = String(Number(liveItemId) || 0);
+  if (legacyId && legacyId !== key) lifecycleResults.delete(legacyId);
+}
 
 /**
  * Teacher-only bar-graph toggles. Default order, answer hidden.
@@ -1501,14 +1586,15 @@ function adoptLifecycleResponseCounts(counts, rankRevs, choiceTallies) {
     const liveItemId = Number(id);
     if (!liveItemId) continue;
     const n = Number(count) || 0;
-    const prev = lifecycleResults.get(liveItemId) || {};
+    const row = lastLiveItems.find((item) => Number(item?.id) === liveItemId);
+    const prev = lifecycleResultsForRow(liveItemId, row?.item, row) || {};
     const seen = Object.prototype.hasOwnProperty.call(prev, "response_count");
     const previous = Number(prev.response_count) || 0;
     const rev = Object.prototype.hasOwnProperty.call(revs, id)
       ? String(revs[id] ?? "")
       : null;
     const prevRev = prev.rank_rev == null ? null : String(prev.rank_rev);
-    lifecycleResults.set(liveItemId, {
+    lifecycleResultsStore(liveItemId, {
       ...prev,
       response_count: n,
       ...(rev == null ? {} : { rank_rev: rev }),
@@ -1517,8 +1603,7 @@ function adoptLifecycleResponseCounts(counts, rankRevs, choiceTallies) {
         responded: n,
         response_count: n,
       },
-    });
-    const row = lastLiveItems.find((item) => Number(item?.id) === liveItemId);
+    }, row);
     if (lifecycleRowIsRank(row, prev)) {
       const missingCollate = !prev.rank && String(prev?.tally?.kind || "") !== "rank";
       const revChanged = rev != null && rev !== (prevRev ?? "");
@@ -1555,9 +1640,10 @@ function adoptLifecycleChoiceTallies(tallies) {
   for (const [id, tally] of Object.entries(tallies)) {
     const liveItemId = Number(id);
     if (!liveItemId || !tally || typeof tally !== "object") continue;
-    const prev = lifecycleResults.get(liveItemId) || {};
+    const row = lastLiveItems.find((item) => Number(item?.id) === liveItemId);
+    const prev = lifecycleResultsForRow(liveItemId, row?.item, row) || {};
     const choices = Array.isArray(tally.choices) ? tally.choices : [];
-    lifecycleResults.set(liveItemId, {
+    lifecycleResultsStore(liveItemId, {
       ...prev,
       response_count: Number(tally.response_count ?? prev.response_count) || 0,
       tally: {
@@ -1565,7 +1651,7 @@ function adoptLifecycleChoiceTallies(tallies) {
         ...tally,
         choices,
       },
-    });
+    }, row);
     paintLifecycleBarsInPlace(liveItemId);
   }
 }
@@ -1627,7 +1713,7 @@ function paintLifecycleBarsInPlace(liveItemId) {
   if (!liveItemId) return;
   const card = liveQuestionCardForItem(liveItemId);
   if (!card) return;
-  const result = lifecycleResults.get(liveItemId) || {};
+  const result = lifecycleResultsForLiveItemId(liveItemId) || {};
   const tally = result.tally;
   if (!tallyHasResponses(tally)) {
     if (card.querySelector(".live-question-empty")) return;
@@ -1679,7 +1765,7 @@ function paintLifecycleProgressInPlace(liveItemId) {
   if (!card) return;
   const progress = card.querySelector(".live-question-progress");
   if (!progress) return;
-  const result = lifecycleResults.get(liveItemId) || {};
+  const result = lifecycleResultsForLiveItemId(liveItemId) || {};
   const answered = Number(result.response_count ?? result.tally?.responded ?? 0) || 0;
   const eligible = Number(result.eligible_count ?? result.tally?.present ?? 0) || 0;
   const text = `${answered} / ${Math.max(eligible, answered)} answered`;
@@ -2120,7 +2206,7 @@ function rankScoreReady(results, liveItemId) {
 function paintRankScoreDialog(opts = {}) {
   const dialog = $("rank-score-dialog");
   if (!(dialog instanceof HTMLDialogElement) || !rankScore.itemId) return;
-  const result = lifecycleResults.get(rankScore.itemId) || {};
+  const result = lifecycleResultsForLiveItemId(rankScore.itemId) || {};
   const results = result?.race?.results;
   if (!results) {
     if (dialog.open) dialog.close();
@@ -2170,7 +2256,7 @@ function openRankScoreDialog(liveItemId) {
 async function assignRankScores(teamIds) {
   const sessionId = liveSessionId || readLiveSessionId();
   const itemId = rankScore.itemId;
-  const result = lifecycleResults.get(itemId) || {};
+  const result = lifecycleResultsForLiveItemId(itemId) || {};
   const results = result?.race?.results;
   if (!sessionId || !itemId || !results || rankScore.busy) return;
   const rows = scoreTeamsRows(results, {
@@ -2191,8 +2277,13 @@ async function assignRankScores(teamIds) {
       }),
     });
     if (payload?.results) {
-      const entry = lifecycleResults.get(itemId) || {};
-      lifecycleResults.set(itemId, { ...entry, race: { ...(entry.race || {}), results: payload.results } });
+      const row = lastLiveItems.find((item) => Number(item?.id) === itemId);
+      const entry = lifecycleResultsForRow(itemId, row?.item, row) || {};
+      lifecycleResultsStore(
+        itemId,
+        { ...entry, race: { ...(entry.race || {}), results: payload.results } },
+        row
+      );
     }
     for (const row of pick) rankScore.drafts.delete(row.teamId);
     // Class list and scoring totals from the award reply itself, at once.
@@ -2343,12 +2434,16 @@ function raceStepFor(liveItemId, results) {
 function applyRankRaceStep(liveItemId, payload) {
   const step = Number(payload?.step);
   if (Number.isFinite(step)) raceStep.set(liveItemId, step);
-  const entry = lifecycleResults.get(liveItemId);
+  const entry = lifecycleResultsForLiveItemId(liveItemId);
   if (payload?.results && entry?.race) {
-    lifecycleResults.set(liveItemId, {
-      ...entry,
-      race: { ...entry.race, results: payload.results },
-    });
+    lifecycleResultsStore(
+      liveItemId,
+      {
+        ...entry,
+        race: { ...entry.race, results: payload.results },
+      },
+      lastLiveItems.find((item) => Number(item?.id) === liveItemId)
+    );
   }
 }
 
@@ -2429,7 +2524,13 @@ async function lockRankRaceTeam(liveItemId, teamId) {
     method: "POST",
     body: JSON.stringify({ team_id: teamId }),
   });
-  if (result?.view) lifecycleResults.set(liveItemId, { ...result.view, live_item_id: liveItemId });
+  if (result?.view) {
+    lifecycleResultsStore(
+      liveItemId,
+      { ...result.view, live_item_id: liveItemId },
+      lastLiveItems.find((item) => Number(item?.id) === liveItemId)
+    );
+  }
   paintLiveQuestionCards();
 }
 
@@ -2546,14 +2647,15 @@ function adoptLightGroupResults(bag) {
     if (!liveItemId || !entry || typeof entry !== "object") continue;
     const teams = Array.isArray(entry.teams) ? entry.teams : [];
     const seq = String(entry.response_seq ?? "");
-    const prev = lifecycleResults.get(liveItemId) || {};
+    const row = lastLiveItems.find((item) => Number(item?.id) === liveItemId);
+    const prev = lifecycleResultsForRow(liveItemId, row?.item, row) || {};
     if (seq && seq === String(prev.group_response_seq || "")) continue;
     const mode = String(entry.response_mode || prev.response_mode || "group_submit");
     if (mode === "team_draw") {
       const mysterySteps = Array.isArray(entry.mystery_steps)
         ? entry.mystery_steps
         : prev.mystery_steps;
-      lifecycleResults.set(liveItemId, {
+      lifecycleResultsStore(liveItemId, {
         ...prev,
         live_item_id: liveItemId,
         response_mode: "team_draw",
@@ -2571,7 +2673,7 @@ function adoptLightGroupResults(bag) {
         })),
         response_count: teams.filter((team) => team.status === "submitted").length,
         eligible_count: teams.length,
-      });
+      }, row);
     } else if (mode === "group_consensus") {
       const prevTeams = new Map(
         (Array.isArray(prev.teams) ? prev.teams : []).map((team) => [
@@ -2580,7 +2682,7 @@ function adoptLightGroupResults(bag) {
         ])
       );
       const keepAnswers = Boolean(prev.answers_revealed);
-      lifecycleResults.set(liveItemId, {
+      lifecycleResultsStore(liveItemId, {
         ...prev,
         live_item_id: liveItemId,
         response_mode: "group_consensus",
@@ -2603,7 +2705,7 @@ function adoptLightGroupResults(bag) {
             vote_summary: keepAnswers ? old.vote_summary : undefined,
           };
         }),
-      });
+      }, row);
     } else {
       const next = {
         ...prev,
@@ -2640,7 +2742,7 @@ function adoptLightGroupResults(bag) {
         })),
       };
       delete next.reveal;
-      lifecycleResults.set(liveItemId, next);
+      lifecycleResultsStore(liveItemId, next, row);
     }
     changed = true;
   }
@@ -2660,7 +2762,7 @@ function paintGroupResultsInPlace(force = false) {
   host.querySelectorAll(".live-question-card[data-live-item-id]").forEach((card) => {
     const liveItemId = Number(card.getAttribute("data-live-item-id")) || 0;
     if (!liveItemId) return;
-    const result = lifecycleResults.get(liveItemId);
+    const result = lifecycleResultsForLiveItemId(liveItemId);
     if (!result) return;
     const mode = String(result.response_mode || "");
     if (mode !== "group_submit" && mode !== "group_consensus" && mode !== "team_draw") return;
@@ -6937,7 +7039,7 @@ function paintLiveQuestionCards() {
             status !== "closed" &&
             groupStyle === "submit" &&
             groupPick === "group"));
-      const result = lifecycleResults.get(liveItemId);
+      const result = lifecycleResultsForRow(liveItemId, card, lifecycle);
       const drawResult =
         result ||
         (drawQuestion
@@ -7329,7 +7431,7 @@ function restoreParkedLiveSurfaces(host, parked) {
     if (graph) {
       parked.graphs.delete(id);
       const liveItemId = Number(id) || 0;
-      const tally = lifecycleResults.get(liveItemId)?.tally;
+      const tally = lifecycleResultsForLiveItemId(liveItemId)?.tally;
       const fresh = card.querySelector(".mc-results-graph");
       const opts = mcLiveBarOpts(liveItemId);
       if (fresh && tally && mcResultsBarsMatch(graph, tally, opts)) {
@@ -7749,7 +7851,11 @@ async function clearTeamDrawBoards(liveItemId) {
     { method: "POST", body: "{}" }
   );
   if (res?.team_draw) {
-    lifecycleResults.set(liveItemId, { ...res.team_draw, live_item_id: liveItemId });
+    lifecycleResultsStore(
+      liveItemId,
+      { ...res.team_draw, live_item_id: liveItemId },
+      lastLiveItems.find((item) => Number(item?.id) === liveItemId)
+    );
     paintGroupResultsInPlace(true);
   }
 }
@@ -7882,7 +7988,8 @@ async function closeLifecycleItem(liveItemId) {
   closedHereAt.set(Number(liveItemId), Date.now());
   adoptLiveItem(result?.item);
   if (result?.results) {
-    lifecycleResults.set(liveItemId, result.results);
+    const row = lastLiveItems.find((item) => Number(item?.id) === liveItemId);
+    lifecycleResultsStore(liveItemId, result.results, row);
     skipTeacherRaceRevealFor(liveItemId, result.results);
   }
   paintLiveQuestionCards();
@@ -7901,15 +8008,23 @@ async function endLifecycleVoting(liveItemId) {
   );
   if (result?.group_submit) {
     // MCK-155 PR C option B: Start group step returns the staff group view.
-    lifecycleResults.set(liveItemId, { ...result.group_submit, live_item_id: liveItemId });
+    lifecycleResultsStore(
+      liveItemId,
+      { ...result.group_submit, live_item_id: liveItemId },
+      lastLiveItems.find((item) => Number(item?.id) === liveItemId)
+    );
     paintLiveQuestionCards();
     return;
   }
-  lifecycleResults.set(liveItemId, {
-    ...(result && typeof result === "object" ? result : {}),
-    live_item_id: liveItemId,
-    answers_revealed: true,
-  });
+  lifecycleResultsStore(
+    liveItemId,
+    {
+      ...(result && typeof result === "object" ? result : {}),
+      live_item_id: liveItemId,
+      answers_revealed: true,
+    },
+    lastLiveItems.find((item) => Number(item?.id) === liveItemId)
+  );
   paintLiveQuestionCards();
 }
 
@@ -7930,7 +8045,13 @@ async function skipQuestionForStudent(liveItemId, studentId) {
     `/api/live-sessions/${sessionId}/items/${liveItemId}/question-skip`,
     { method: "POST", body: JSON.stringify({ student_id: studentId }) }
   );
-  if (result?.view) lifecycleResults.set(liveItemId, { ...result.view, live_item_id: liveItemId });
+  if (result?.view) {
+    lifecycleResultsStore(
+      liveItemId,
+      { ...result.view, live_item_id: liveItemId },
+      lastLiveItems.find((item) => Number(item?.id) === liveItemId)
+    );
+  }
   paintLiveQuestionCards();
 }
 
@@ -7941,7 +8062,13 @@ async function skipRankTurn(liveItemId, teamId) {
     `/api/live-sessions/${sessionId}/items/${liveItemId}/rank-turn/skip`,
     { method: "POST", body: JSON.stringify({ team_id: teamId }) }
   );
-  if (result?.view) lifecycleResults.set(liveItemId, { ...result.view, live_item_id: liveItemId });
+  if (result?.view) {
+    lifecycleResultsStore(
+      liveItemId,
+      { ...result.view, live_item_id: liveItemId },
+      lastLiveItems.find((item) => Number(item?.id) === liveItemId)
+    );
+  }
   // Gate LOW-1: say who was skipped, on that group's row.
   const who = skipNameList(result?.skipped);
   if (who) {
@@ -8026,7 +8153,8 @@ async function refreshLifecycleResults() {
           `/api/live-sessions/${sessionId}/items/${id}/results`
         );
         if (payload?.results) {
-          lifecycleResults.set(id, payload.results);
+          const row = lastLiveItems.find((item) => Number(item?.id) === id);
+          lifecycleResultsStore(id, payload.results, row);
           skipTeacherRaceRevealFor(id, payload.results);
         }
       } catch (_) {
@@ -15556,7 +15684,7 @@ async function handleLiveQuestionCardClick(event) {
     }
     if (raceNext instanceof HTMLButtonElement) {
       const itemId = Number(raceNext.dataset.raceNext) || 0;
-      const results = lifecycleResults.get(itemId)?.race?.results;
+      const results = lifecycleResultsForLiveItemId(itemId)?.race?.results;
       if (raceStepInFlight.has(itemId)) return;
       const next = raceStepFor(itemId, results) + 1;
       void postRankRaceStep(itemId, next);
