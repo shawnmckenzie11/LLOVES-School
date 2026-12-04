@@ -919,6 +919,8 @@ def live_card_bonus(
     student_id: int,
     events: list[dict[str, Any]],
     run_key: str | None = None,
+    *,
+    ended_at: str | None = None,
 ) -> int:
     """Points to add on the live card beyond the event rollup.
 
@@ -941,17 +943,23 @@ def live_card_bonus(
         events: Engagement events for this run.
         run_key: Live run uuid already loaded by the caller. Empty
             skips the session read.
+        ended_at: Session end stamp already loaded by the caller. ``None``
+            falls back to one ``live_class_sessions`` read. An empty
+            string means the session is still open.
     """
     if run_key is None:
         run_key = _run_key(school, int(session_id))
     if not run_key:
         return 0
     with school._lock:
-        session = school.conn.execute(
-            "SELECT ended_at FROM live_class_sessions WHERE id = ?",
-            (int(session_id),),
-        ).fetchone()
-        ended_at = str(session["ended_at"] or "").strip() if session is not None else ""
+        if ended_at is None:
+            session = school.conn.execute(
+                "SELECT ended_at FROM live_class_sessions WHERE id = ?",
+                (int(session_id),),
+            ).fetchone()
+            ended_at = str(session["ended_at"] or "").strip() if session is not None else ""
+        else:
+            ended_at = str(ended_at or "").strip()
         stored = school.conn.execute(
             """
             SELECT prompt_id, worth, completed, delta

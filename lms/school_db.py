@@ -4148,7 +4148,7 @@ class LovesDB:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT run_key, status FROM live_class_sessions
+                SELECT run_key, status, ended_at FROM live_class_sessions
                 WHERE id = ? AND class_id = ?
                 """,
                 (sid_session, cid),
@@ -4158,6 +4158,7 @@ class LovesDB:
             return empty
         run_key = str(row["run_key"])
         active = str(row["status"] or "") == "active"
+        ended_at = str(row["ended_at"] or "").strip()
         events = self.list_engagement_events(cid, live_session=sid_session, run_key=run_key)
         student_ids: list[int] = []
         team_for: dict[int, int | None] = {}
@@ -4208,7 +4209,9 @@ class LovesDB:
         for sid in student_ids:
             tier = shift_fraction(
                 tier1_engagement_display(rollup_rows, sid),
-                live_card_bonus(self, sid_session, sid, events, run_key=run_key)
+                live_card_bonus(
+                    self, sid_session, sid, events, run_key=run_key, ended_at=ended_at
+                )
                 + vote_bonus_adjustment(
                     self,
                     cid,

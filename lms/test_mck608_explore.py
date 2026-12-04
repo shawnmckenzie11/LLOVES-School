@@ -517,6 +517,47 @@ class Mck608ExploreTests(VotePickerFixture):
         self.assertAlmostEqual(combined[0], single[0], places=2)
         self.assertEqual(combined[1], single[1])
 
+    def test_thirty_student_card_build_statement_count_matches_95106c04(self) -> None:
+        """A 30-student card rebuild issues the same school statements as 95106c04.
+
+        ended_at is read once from the session row already loaded for the
+        bundle, then passed into live_card_bonus, so the per-student
+        live_class_sessions lookup is gone.
+        """
+        # Counted on 95106c04 with this same 30-seat cold _live_student_card path.
+        baseline = 65
+        game = self.school.game
+        with game._lock:
+            have = int(
+                game.conn.execute(
+                    "SELECT COUNT(*) FROM students WHERE class_id = ?",
+                    (self.class_id,),
+                ).fetchone()[0]
+                or 0
+            )
+        extra = 1
+        while have < 30:
+            game.add_student(self.class_id, codename=f"X{extra}")
+            have += 1
+            extra += 1
+        self.assertEqual(have, 30)
+        self.school.bump_live_card_cache()
+        seen: list[str] = []
+        self.school.conn.set_trace_callback(seen.append)
+        try:
+            self.school._live_student_card(self.class_id, self.session_id, self.ids[0])
+        finally:
+            self.school.conn.set_trace_callback(None)
+        standalone = [
+            sql
+            for sql in seen
+            if "live_class_sessions" in sql.lower()
+            and "ended_at" in sql.lower()
+            and "run_key" not in sql.lower()
+        ]
+        self.assertEqual(standalone, [])
+        self.assertEqual(len(seen), baseline)
+
 
 class Mck608StandaloneGameShowDeleteTests(unittest.TestCase):
     """GameShowDB.delete_student must not require LMS record tables."""
