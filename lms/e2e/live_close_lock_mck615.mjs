@@ -73,6 +73,11 @@ async function liveControls() {
   });
 }
 
+// The push only reaches a phone whose news stream is open, which a slow
+// runner can take seconds to do. Close only after it is.
+const newsStream = page.waitForResponse((res) => /\/api\/live\/session\/\d+\/events/.test(res.url()), {
+  timeout: 30000,
+});
 await page.goto(`${cfg.base}${cfg.path}`, { waitUntil: "domcontentloaded" });
 await page.locator(".student-live-card").first().waitFor({ timeout: 15000 });
 await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
@@ -91,6 +96,9 @@ for (let i = 0; i < (await preChoices.count()); i += 1) {
 await page.waitForTimeout(500);
 const before = await liveControls();
 await shot("before-close");
+
+await newsStream;
+await page.waitForTimeout(500);
 
 // Only the push may lock the card: no /state poll can repair it.
 let stateBlocked = 0;
