@@ -52012,7 +52012,7 @@ class SchoolDB(LovesDB):
             t1 = COPY_TIER_DONE
         else:
             t1 = f"{answered}/{offered}"
-        t2 = COPY_TIER_NA
+        t2 = self._catchup_group_tier_cell(cid, sid, run_key) or COPY_TIER_NA
         mc_total = 0
         mc_correct = 0
         for row in item_rows:
@@ -52039,6 +52039,33 @@ class SchoolDB(LovesDB):
         else:
             t3 = f"{round(100.0 * mc_correct / mc_total):.0f}%"
         return {"t1": t1, "t2": t2, "t3": t3}
+
+    def _catchup_group_tier_cell(self, class_id: int, student_id: int, run_key: str) -> str:
+        """MCK-614 Group cell: Explore's stored sum over the run's group items.
+
+        Earned is the same ``group_engagement_fractions`` total Explore
+        shows, with 2/1 rank bonuses as stored. N counts
+        ``group_engagement_items`` so a student with no rows reads 0/N.
+        Returns "" when the run has no group items. Read-only.
+        """
+        if not run_key:
+            return ""
+        with self._lock:
+            offered = int(
+                self.conn.execute(
+                    """
+                    SELECT COUNT(*) AS n FROM group_engagement_items
+                    WHERE class_id = ? AND run_key = ?
+                    """,
+                    (int(class_id), run_key),
+                ).fetchone()["n"]
+            )
+        if offered <= 0:
+            return ""
+        text = self.group_engagement_fractions(int(class_id), run_key=run_key).get(
+            int(student_id), "0/0"
+        )
+        return f"{text.split('/', 1)[0]}/{offered}"
 
     def _catchup_board_feedback(
         self, link: dict[str, Any], student_id: int, item_id: int, question_key: str

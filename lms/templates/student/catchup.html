@@ -47,6 +47,18 @@
     }
     .catchup .catchup-tab-count { font-weight: 400; }
     .catchup .student-live-card[hidden] { display: none; }
+    /* MCK-614: tap-to-order rank rows, 44px targets with numbered badges. */
+    .catchup .catchup-rank-order { list-style: none; padding: 0; margin: 0 0 .6rem; display: grid; gap: .4rem; }
+    .catchup .catchup-rank-order li { display: flex; align-items: center; gap: .6rem; min-height: 44px;
+      padding: 0 .75rem; border-radius: .5rem; background: rgba(45,212,191,.12); }
+    .catchup .catchup-rank-badge { display: inline-grid; place-items: center; min-width: 1.75rem; height: 1.75rem;
+      border-radius: 50%; background: var(--accent, #2dd4bf); color: #0b1220; font-weight: 700; }
+    .catchup .catchup-rank-options { display: grid; gap: .4rem; margin-bottom: .6rem; }
+    .catchup .catchup-rank-options .prompt-choice,
+    .catchup .catchup-rank-reset { min-height: 44px; }
+    .catchup .catchup-rank-options .prompt-choice.is-selected { opacity: .45; }
+    .catchup .catchup-rank-reset { background: transparent; border: 1px solid currentColor; border-radius: .5rem;
+      color: inherit; font: inherit; padding: 0 1rem; margin-right: .5rem; cursor: pointer; }
     .catchup-pin-dialog { max-width: 22rem; border: none; border-radius: .5rem; padding: 1rem 1.1rem; }
     .catchup-pin-dialog::backdrop { background: rgba(0,0,0,.45); }
     .catchup-pin-actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .75rem; }

@@ -95,6 +95,38 @@ class CatchupLandingFlowTests(Base):
         self.assertEqual(tiers["t2"], COPY_TIER_NA)
         self.assertIn("/", tiers["t1"])
 
+    def test_tier_cells_group_reads_stored_sum_over_run_items(self) -> None:
+        """MCK-614: Group cell is the Explore sum over group_engagement_items N."""
+        cid, run_key = self.class_id, str(self.link["run_key"])
+        now = "2026-10-14T12:00:00"
+        for key, kind in (("item:g1", "rank"), ("item:g2", "mc"), ("item:g3", "mc")):
+            self.school.conn.execute(
+                """
+                INSERT INTO group_engagement_items (
+                    class_id, run_key, question_key, item_json, prompt_kind, offered_at
+                ) VALUES (?, ?, ?, '{}', ?, ?)
+                """,
+                (cid, run_key, key, kind, now),
+            )
+        # Student 0: a 2/1 no-check rank bonus and a 0/1 MC; no row for g3.
+        for key, earned in (("item:g1", 2), ("item:g2", 0)):
+            self.school.conn.execute(
+                """
+                INSERT INTO group_engagement (
+                    class_id, run_key, question_key, student_id,
+                    earned, possible, source, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, 1, 'live', ?)
+                """,
+                (cid, run_key, key, self.students[0], earned, now),
+            )
+        self.school.conn.commit()
+        explore = self.school.group_engagement_fractions(cid, run_key=run_key)
+        tiers = self.school.catchup_landing_tier_cells(cid, self.students[0], self.link)
+        self.assertEqual(explore[self.students[0]].split("/")[0], "2")
+        self.assertEqual(tiers["t2"], "2/3")
+        other = self.school.catchup_landing_tier_cells(cid, self.students[1], self.link)
+        self.assertEqual(other["t2"], "0/3")
+
     def test_tier_cells_count_only_questions_with_live_responses(self) -> None:
         """Deck items without live student answers do not inflate T1 (MCK-230)."""
         run_key = self.run_class("M3", "C1", 2, 0, {self.students[0]: 1})
@@ -163,6 +195,8 @@ class CatchupLandingFlowTests(Base):
         self.assertIn("Individual", html)
         self.assertIn("Group", html)
         self.assertIn("Formative", html)
+        # MCK-614: no group questions in this run, so the Group cell is a muted NA.
+        self.assertIn(f'cl-tier-val is-na">{COPY_TIER_NA}<', html)
         self.assertNotIn("YOUR CODE MATCHED", html)
         self.assertNotIn("your_code_matched", html)
         self.assertNotIn(">New<", html)

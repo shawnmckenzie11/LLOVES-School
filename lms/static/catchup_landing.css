@@ -163,6 +163,11 @@ body.catchup-landing-page {
   font-size: 0.8rem;
 }
 
+.catchup-landing .cl-tier-val.is-na {
+  color: #7f95ad;
+  font-weight: 400;
+}
+
 .catchup-landing .cl-show-older {
   display: block;
   margin: 1rem auto 0;
