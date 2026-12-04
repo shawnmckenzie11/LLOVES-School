@@ -88,8 +88,9 @@ class GenericOpsAllowlistTests(QuestionBoardTests):
         phone = self._phone(0)
         base, _gen = self.school._live_board_base_run_key(self.session_id)
         hostile = _hostile_urls(self.class_id)[0]
+        solo_key = f"solo:{self.ids[0]}"
         rv = phone.post(
-            "/api/student/board/mine/ops",
+            f"/api/student/board/{solo_key}/ops",
             json={
                 "run_key": base,
                 "client_batch_id": "hostile-img",
@@ -107,8 +108,7 @@ class GenericOpsAllowlistTests(QuestionBoardTests):
             },
         )
         self.assertEqual(rv.status_code, 200, rv.get_json())
-        key = f"solo:{self.ids[0]}"
-        rows = self.school.boards.load_keys(base, [key])
+        rows = self.school.boards.load_keys(base, [solo_key])
         kinds = []
         for row in rows:
             import json

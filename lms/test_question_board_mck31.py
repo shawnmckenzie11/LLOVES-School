@@ -797,7 +797,7 @@ class QuestionBoardTests(unittest.TestCase):
         self.assertNotIn("paintBoardThumb", js)
         self.assertIn(">Text<", js)
         self.assertIn(">Undo<", js)
-        phone_toolbar = js.split("function toolBar()")[1].split("export function paintBoardFeedback")[0]
+        phone_toolbar = js.split("function toolBar(")[1].split("export function paintBoardFeedback")[0]
         self.assertNotIn(">Redo<", phone_toolbar)
         self.assertIn('aria-label="Clear board"', phone_toolbar)
         self.assertIn("WHITEBOARD_TOOL_SVG.clear", phone_toolbar)

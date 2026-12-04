@@ -863,9 +863,15 @@ def store_student_board_image(
 
     Raises:
         ValueError: The upload is missing or invalid, the class is gone,
-            or this board already has its never-attached pictures
-            (five on a solo board, ten on a team board).
+            team boards refused the upload, or this board already has its
+            never-attached pictures (five on a solo board, ten on a team board).
     """
+    try:
+        from board_contribution import is_team_board_key, refuse_team_board_image_writes
+    except ImportError:
+        from lms.board_contribution import is_team_board_key, refuse_team_board_image_writes
+    if is_team_board_key(str(board_key)):
+        refuse_team_board_image_writes(str(board_key), [{"type": "board_image_set"}])
     raw = b""
     if hasattr(uploaded, "read"):
         raw = uploaded.read() or b""
@@ -1063,8 +1069,15 @@ def sanitize_board_image_ops(
     class_id: int,
     run_key: str,
     board_key: str,
+    *,
+    owner: str = "",
 ) -> list[dict[str, Any]]:
     """Drop hostile board image ops before any store append."""
+    try:
+        from board_contribution import refuse_team_board_image_writes
+    except ImportError:
+        from lms.board_contribution import refuse_team_board_image_writes
+    refuse_team_board_image_writes(str(board_key), ops, owner=str(owner or ""))
     cleaned: list[dict[str, Any]] = []
     for raw in ops:
         if not isinstance(raw, dict):
