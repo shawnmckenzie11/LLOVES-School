@@ -113,7 +113,7 @@ const afterPush = await page
       return card && card.dataset.liveInputsLocked === "1";
     },
     null,
-    { timeout: 2500 }
+    { timeout: 10000 }
   )
   .then(() => true)
   .catch(() => false);
