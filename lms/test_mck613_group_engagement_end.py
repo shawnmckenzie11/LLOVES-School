@@ -436,11 +436,17 @@ class McK613EndParityTests(ChallengeHarness):
     def test_group_numeric_pick_rejects_tiny_values_without_formatting(self) -> None:
         for flag in (False, True):
             item = self._numeric_group_flag(flag)
-            for bad in ("1e-50000", "1e-999999999", "1e-16", "1.5e-30"):
+            for bad in ("1e-50000", "1e-999999999", "1e-16", "0.00000000000000000001", "1.5e-30"):
                 with self.subTest(flag=flag, choice=bad):
                     rv = self._post("Ava", item, "group-pick", {"choice": bad})
                     self.assertEqual(rv.status_code, 400, rv.get_data(as_text=True)[:200])
                     self.assertIsNone(self._stored_pick(item, "Ava"))
+
+    def test_group_numeric_pick_accepts_one_e_minus_fifteen(self) -> None:
+        item = self._numeric_group_flag(False)
+        rv = self._post("Ava", item, "group-pick", {"choice": "0.000000000000001"})
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:200])
+        self.assertEqual(self._stored_pick(item, "Ava"), "0.000000000000001")
 
     def test_group_numeric_pick_zero_forms_store_zero(self) -> None:
         for flag in (False, True):
