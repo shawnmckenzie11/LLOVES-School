@@ -40,6 +40,11 @@ MAX_DELTA_OPS = 200
 MAX_OPS_PER_BATCH = 32
 MAX_EQUATIONS = 40
 MAX_LATEX_LEN = 240
+# Stored whiteboard label body. Matches ``question_board.TEXT_CAP``.
+MAX_TEXT_BODY_LEN = 500
+# Highlight runs are omitted when a label exceeds either cap.
+MAX_TEXT_RUNS = 32
+MAX_TEXT_RUNS_JSON_BYTES = 2048
 # Stable lock id for board_ops DDL. Not a presence-table lock.
 _BOARD_DDL_LOCK = 87421301
 _BOARD_KEY = re.compile(
@@ -392,36 +397,45 @@ def feedback_released(rows: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _text_runs_field(op: dict[str, Any], text: str) -> dict[str, Any]:
-    """Normalize optional highlight ``runs`` on a ``text_upsert`` op.
-
-    Runs are stored only when there are at least two styled segments that
-    cover the full label body. A missing or invalid list is omitted so older
-    rows are never rewritten on read.
+def _stored_text_body(raw: Any) -> str:
+    """Strip and cap one label body for storage on ``text_upsert``.
 
     Args:
-        op: One ``text_upsert`` object.
-        text: Label body the runs must cover.
+        raw: Client or folded text.
+
+    Returns:
+        At most ``MAX_TEXT_BODY_LEN`` characters.
     """
-    raw = op.get("runs")
-    if not isinstance(raw, list) or len(raw) < 2:
-        return {}
-    body = str(text or "")
-    if not body:
-        return {}
+    return str(raw or "").strip()[:MAX_TEXT_BODY_LEN]
+
+
+def _clip_runs_list(raw: list[Any], target_chars: int) -> list[dict[str, Any]]:
+    """Trim run-length segments to ``target_chars`` code units.
+
+    Args:
+        raw: Client ``runs`` list.
+        target_chars: Stored label length the runs must cover after clipping.
+
+    Returns:
+        Parsed segments, possibly shorter than ``raw``.
+    """
+    if target_chars < 1:
+        return []
     cleaned: list[dict[str, Any]] = []
-    total = 0
+    remaining = int(target_chars)
     for row in raw:
+        if remaining < 1:
+            break
         if not isinstance(row, dict):
-            return {}
+            return []
         try:
             length = int(row.get("len") or 0)
         except (TypeError, ValueError):
-            return {}
+            return []
         if length < 1:
-            return {}
-        total += length
-        item: dict[str, Any] = {"len": length}
+            return []
+        take = min(length, remaining)
+        item: dict[str, Any] = {"len": take}
         if bool(row.get("bold")):
             item["bold"] = True
         if bool(row.get("underline")):
@@ -433,10 +447,72 @@ def _text_runs_field(op: dict[str, Any], text: str) -> dict[str, Any]:
             stored = stored_text_size(row.get("size"))
             if stored is not None:
                 item["size"] = stored
-        cleaned.append(item)
-    if total != len(body):
+        if cleaned and _runs_same_style(cleaned[-1], item):
+            cleaned[-1]["len"] += take
+        else:
+            cleaned.append(item)
+        remaining -= take
+    if remaining != 0:
+        return []
+    return cleaned
+
+
+def _runs_same_style(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """True when two run dicts carry the same optional style keys."""
+    for key in ("bold", "underline", "script", "size"):
+        if bool(left.get(key)) != bool(right.get(key)):
+            return False
+        if left.get(key) and right.get(key) and str(left.get(key)) != str(right.get(key)):
+            return False
+    return True
+
+
+def _text_runs_field(op: dict[str, Any], stored_text: str) -> dict[str, Any]:
+    """Normalize optional highlight ``runs`` for one stored label body.
+
+    Runs are stored only when there are at least two styled segments that
+    cover ``stored_text``. A missing, invalid, or over-cap list is omitted so
+    older rows are never rewritten on read.
+
+    Args:
+        op: One ``text_upsert`` object.
+        stored_text: Label body after strip and ``MAX_TEXT_BODY_LEN`` cap.
+    """
+    raw = op.get("runs")
+    if not isinstance(raw, list) or len(raw) < 2:
+        return {}
+    body = str(stored_text or "")
+    if not body:
+        return {}
+    cleaned = _clip_runs_list(raw, len(body))
+    if len(cleaned) < 2:
+        return {}
+    if len(cleaned) > MAX_TEXT_RUNS:
+        return {}
+    encoded = json.dumps(cleaned, separators=(",", ":"), ensure_ascii=True)
+    if len(encoded.encode("utf-8")) > MAX_TEXT_RUNS_JSON_BYTES:
         return {}
     return {"runs": cleaned}
+
+
+def _finalize_text_upsert_fields(
+    text_op: dict[str, Any], *, runs_source: dict[str, Any] | None = None
+) -> None:
+    """Cap label text and normalize highlight runs on one ``text_upsert`` op.
+
+    Args:
+        text_op: Op dict mutated in place.
+        runs_source: Object carrying ``runs`` when it is not already on ``text_op``.
+    """
+    stored = _stored_text_body(text_op.get("text"))
+    text_op["text"] = stored
+    source = runs_source if runs_source is not None else text_op
+    text_op.update(_text_style_fields(source))
+    runs_patch = _text_runs_field(source, stored)
+    if runs_patch:
+        text_op.update(runs_patch)
+    else:
+        text_op.pop("runs", None)
 
 
 def _text_style_fields(op: dict[str, Any]) -> dict[str, Any]:
@@ -808,7 +884,7 @@ def _fold_text(
     sid = str(op.get("id") or "").strip()
     if not sid:
         return
-    body = str(op.get("text") or "").strip()
+    body = _stored_text_body(op.get("text"))
     if not body:
         texts.pop(sid, None)
         return
@@ -831,7 +907,7 @@ def _fold_text(
         "x": point[0],
         "y": point[1],
         "team_id": team_n,
-        "text": body[:240],
+        "text": body,
     }
     row.update(_text_style_fields(op))
     row.update(_text_runs_field(op, body))
@@ -1298,8 +1374,7 @@ class _BoardStore:
                     }
                     if isinstance(runs, list):
                         style_seed["runs"] = runs
-                    text_op.update(_text_style_fields(style_seed))
-                    text_op.update(_text_runs_field(style_seed, text_op["text"]))
+                    _finalize_text_upsert_fields(text_op, runs_source=style_seed)
                     ops = [text_op]
             return self._insert_ops(
                 exec_,
@@ -2399,8 +2474,7 @@ class _BoardStore:
                     "color": str(raw.get("color") or "") or cursor_color_for(owner),
                     "team_id": raw.get("team_id"),
                 }
-                text_op.update(_text_style_fields(raw))
-                text_op.update(_text_runs_field(raw, text_op["text"]))
+                _finalize_text_upsert_fields(text_op, runs_source=raw)
                 if layer:
                     text_op["layer"] = layer
                 prepared.append(text_op)

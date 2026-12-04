@@ -24,6 +24,8 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 from app import create_app  # noqa: E402
 from board_ops import (  # noqa: E402
     MAX_DELTA_OPS,
+    MAX_TEXT_BODY_LEN,
+    MAX_TEXT_RUNS,
     BoardOpRejected,
     BoardSessionClosed,
     SqliteBoardOps,
@@ -2422,6 +2424,140 @@ class Mck612TextRunsTests(unittest.TestCase):
             runs=bad,
         )
         stored = self._ops(614, "solo:3")[0]
+        self.assertNotIn("runs", stored)
+
+    def test_three_hundred_char_label_keeps_runs_on_fold(self) -> None:
+        """Runs are validated against the stored body, not a shorter fold slice."""
+        text = ("a" * 150) + ("b" * 150)
+        runs = [{"len": 150, "bold": True}, {"len": 150, "underline": True}]
+        self.assertEqual(len(text), 300)
+        self.store.append_text(
+            616,
+            "solo:3",
+            owner="3",
+            name="A",
+            text_id="long300",
+            text=text,
+            x=0.1,
+            y=0.2,
+            color="#12202e",
+            team_id=None,
+            runs=runs,
+        )
+        stored = self._ops(616, "solo:3")[0]
+        self.assertEqual(stored["text"], text)
+        self.assertEqual(stored["runs"], runs)
+        view = fold_one_board(self.store.load_keys(616, ["solo:3"]))
+        label = view["texts"][0]
+        self.assertEqual(label["text"], text)
+        self.assertEqual(label["runs"], runs)
+
+    def test_five_hundred_char_question_board_cap_round_trips(self) -> None:
+        """Stored label length matches the 500-character question-board cap."""
+        text = "x" * MAX_TEXT_BODY_LEN
+        runs = [{"len": 250, "bold": True}, {"len": 250, "size": "L"}]
+        self.assertEqual(MAX_TEXT_BODY_LEN, 500)
+        self.store.append_text(
+            617,
+            "solo:3",
+            owner="3",
+            name="A",
+            text_id="cap500",
+            text=text,
+            x=0.1,
+            y=0.2,
+            color="#12202e",
+            team_id=None,
+            runs=runs,
+        )
+        stored = self._ops(617, "solo:3")[0]
+        self.assertEqual(len(stored["text"]), 500)
+        self.assertEqual(stored["runs"], runs)
+        label = fold_one_board(self.store.load_keys(617, ["solo:3"]))["texts"][0]
+        self.assertEqual(len(label["text"]), 500)
+        self.assertEqual(label["runs"], runs)
+
+    def test_runs_clip_when_text_is_capped(self) -> None:
+        """Runs longer than the stored body are trimmed to ``MAX_TEXT_BODY_LEN``."""
+        over = MAX_TEXT_BODY_LEN + 25
+        text = "y" * over
+        runs = [
+            {"len": 300, "bold": True},
+            {"len": 226, "underline": True},
+        ]
+        self.store.append_text(
+            618,
+            "solo:3",
+            owner="3",
+            name="A",
+            text_id="clip",
+            text=text,
+            x=0.1,
+            y=0.2,
+            color="#12202e",
+            team_id=None,
+            runs=runs,
+        )
+        stored = self._ops(618, "solo:3")[0]
+        self.assertEqual(len(stored["text"]), MAX_TEXT_BODY_LEN)
+        self.assertEqual(
+            stored["runs"],
+            [{"len": 300, "bold": True}, {"len": 200, "underline": True}],
+        )
+        label = fold_one_board(self.store.load_keys(618, ["solo:3"]))["texts"][0]
+        self.assertEqual(label["runs"], stored["runs"])
+        self.assertEqual(sum(r["len"] for r in label["runs"]), len(label["text"]))
+
+    def test_run_span_cap_drops_highlight_storage(self) -> None:
+        """More than ``MAX_TEXT_RUNS`` segments omits the runs key."""
+        text = "a" * (MAX_TEXT_RUNS + 4)
+        runs = [{"len": 1, "bold": bool(index % 2)} for index in range(MAX_TEXT_RUNS + 4)]
+        self.store.append_text(
+            619,
+            "solo:3",
+            owner="3",
+            name="A",
+            text_id="many",
+            text=text,
+            x=0.1,
+            y=0.2,
+            color="#12202e",
+            team_id=None,
+            runs=runs,
+        )
+        stored = self._ops(619, "solo:3")[0]
+        self.assertNotIn("runs", stored)
+
+    def test_runs_json_byte_cap_drops_highlight_storage(self) -> None:
+        """Oversized serialized ``runs`` JSON omits the runs key (append path)."""
+        from board_ops import MAX_TEXT_RUNS, MAX_TEXT_RUNS_JSON_BYTES
+
+        segment_len = max(1, MAX_TEXT_RUNS_JSON_BYTES // (MAX_TEXT_RUNS * 8))
+        text = "z" * (segment_len * MAX_TEXT_RUNS)
+        runs = [
+            {
+                "len": segment_len,
+                "bold": True,
+                "underline": True,
+                "script": "super",
+                "size": "L",
+            }
+            for _ in range(MAX_TEXT_RUNS)
+        ]
+        self.store.append_text(
+            620,
+            "solo:3",
+            owner="3",
+            name="A",
+            text_id="fatjson",
+            text=text,
+            x=0.1,
+            y=0.2,
+            color="#12202e",
+            team_id=None,
+            runs=runs,
+        )
+        stored = self._ops(620, "solo:3")[0]
         self.assertNotIn("runs", stored)
 
     def test_postgres_text_op_shape_matches_sqlite(self) -> None:

@@ -968,16 +968,20 @@ export function mountTeacherGrid(root, options = {}) {
       if (!openKey) return;
       const norm = normalizeBoardPoint(canvas, label);
       if (!norm) return;
-      postFeedback([
-        {
-          type: "text_upsert",
-          id: label.id,
-          text: label.text,
-          x: norm.x,
-          y: norm.y,
-          color: TEACHER_INK,
-        },
-      ]);
+      const op = {
+        type: "text_upsert",
+        id: label.id,
+        text: label.text,
+        x: norm.x,
+        y: norm.y,
+        color: TEACHER_INK,
+      };
+      if (label.bold) op.bold = true;
+      if (label.underline) op.underline = true;
+      if (label.script === "super" || label.script === "sub") op.script = label.script;
+      if (label.size != null && label.size !== "") op.size = label.size;
+      if (Array.isArray(label.runs) && label.runs.length > 1) op.runs = label.runs;
+      postFeedback([op]);
     },
     onUndo: (stroke) => {
       if (!openKey || !stroke?.id) return;
