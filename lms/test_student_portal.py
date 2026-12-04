@@ -1774,7 +1774,9 @@ class StudentPortalTests(unittest.TestCase):
         self.assertIn('id="student-winner-players"', html)
         self.assertIn("payload.celebrate", js)
         self.assertIn("Waiting for the next question…", js)
-        self.assertIn("celebrating || welcomeOn", js)
+        self.assertIn("celebrating ||", js)
+        self.assertIn("welcomeOn ||", js)
+        self.assertIn("hasLifecycleQuestion", js)
         self.assertNotIn("iframeOwnsAsk", js)
 
     def test_teams_welcome_screen_is_wired_on_student_home(self) -> None:

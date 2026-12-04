@@ -127,6 +127,8 @@ import {
   mcFlowStep,
   mcLockedHtml,
   mcMatchHtml,
+  groupSubmitCardIsStale,
+  mergeGroupSubmitState,
   turnsCardIsStale,
 } from "/static/group_flows.js";
 import {
@@ -2873,11 +2875,21 @@ function applyLayout(payload) {
     body.classList.toggle("is-reward-shut", !payload.reward_window);
   }
   const hasPrompt = Boolean(payload.prompt && payload.prompt.kind && payload.prompt.kind !== "idle");
+  const hasLifecycleQuestion =
+    Array.isArray(payload.active_questions) && payload.active_questions.length > 0;
   if (waitEl) {
-    // Waiting-room keeps Wonder's line even when the Minds-On question is showing.
+    // Hide the waiting-room line whenever a question card is on screen (Minds-On
+    // included). Keep it for idle pre-class when no question is showing.
     // MEET hides leftover scoring-wait chrome — the Question frame holds the chain.
     // TEAMS swaps the whole live-response face for the VLC welcome card.
-    if (celebrating || welcomeOn || (!waitingRoom && (hasPrompt || hasMedia)) || meetOn) {
+    if (
+      celebrating ||
+      welcomeOn ||
+      hasPrompt ||
+      hasLifecycleQuestion ||
+      (!waitingRoom && hasMedia) ||
+      meetOn
+    ) {
       waitEl.hidden = true;
       waitEl.textContent = "";
       waitEl.innerHTML = "";
@@ -4653,6 +4665,64 @@ registerLiveSubmitRefreshAfterImageGate(syncLifecycleSubmitAfterImageGate);
  */
 const groupFlowNotes = new Map();
 
+/** Locally confirmed group_submit rows that beat an older /state. */
+/** @type {Map<number, any>} */
+const groupSubmitFloors = new Map();
+
+/**
+ * Remember a submit this phone will not roll back on a stale resync.
+ * @param {number} itemId
+ * @param {any} groupSubmit
+ */
+function rememberGroupSubmitFloor(itemId, groupSubmit) {
+  const id = Number(itemId) || 0;
+  if (!id || !groupSubmit || typeof groupSubmit !== "object") return;
+  if (!groupSubmit.submitted && !groupSubmit.locked) return;
+  const prev = groupSubmitFloors.get(id);
+  groupSubmitFloors.set(id, mergeGroupSubmitState(prev, groupSubmit));
+}
+
+/**
+ * Merge one lifecycle row's group_submit against this phone's floor.
+ * @param {any} row
+ * @returns {any}
+ */
+function applyGroupSubmitFloorToRow(row) {
+  if (!row || typeof row !== "object") return row;
+  const id = Number(row.id) || 0;
+  const incoming = row.group_submit;
+  if (!id || !incoming) return row;
+  const merged = mergeGroupSubmitState(groupSubmitFloors.get(id), incoming);
+  if (merged === incoming) return row;
+  return { ...row, group_submit: merged };
+}
+
+/**
+ * Apply group_submit floors across every lifecycle pool on a payload.
+ * @param {any} payload
+ * @returns {any}
+ */
+function applyGroupSubmitFloors(payload) {
+  if (!payload || typeof payload !== "object") return payload;
+  let touched = false;
+  const touch = (rows) => {
+    if (!Array.isArray(rows)) return rows;
+    let poolTouched = false;
+    const next = rows.map((row) => {
+      const patched = applyGroupSubmitFloorToRow(row);
+      if (patched !== row) poolTouched = true;
+      return patched;
+    });
+    if (poolTouched) touched = true;
+    return poolTouched ? next : rows;
+  };
+  const active = touch(payload.active_questions);
+  const closed = touch(payload.closed_results);
+  const live = touch(payload.live_items);
+  if (!touched) return payload;
+  return { ...payload, active_questions: active, closed_results: closed, live_items: live };
+}
+
 /**
  * MCK-155 PR C: POST a pick / turn and repaint from the returned card.
  * A 409 carries the fresh card and a calm line; it is not an error toast.
@@ -4691,8 +4761,9 @@ async function postGroupFlow(card, path, body) {
         if (!Array.isArray(pool)) continue;
         const row = pool.find((row) => Number(row.id) === itemId);
         // MCK-184: a slow reply must not repaint over a newer turn.
-        if (row && !turnsCardIsStale(row.group_submit, data.group_submit)) {
-          row.group_submit = data.group_submit;
+        if (row) {
+          row.group_submit = mergeGroupSubmitState(row.group_submit, data.group_submit);
+          rememberGroupSubmitFloor(itemId, row.group_submit);
         }
       }
     }
@@ -5692,7 +5763,11 @@ function mergeLifecycleSubmitResponse(payload, item, data) {
       tally && Array.isArray(tally.choices) && tally.choices.length
         ? { kind: tally.kind || "mc", choices: tally.choices }
         : row.results;
-    const groupSubmit = data.group_submit || row.group_submit;
+    const groupSubmit = mergeGroupSubmitState(
+      row.group_submit,
+      data.group_submit || row.group_submit
+    );
+    rememberGroupSubmitFloor(rowItemId, groupSubmit);
     return {
       ...row,
       my_response: myResponse || row.my_response,
@@ -7708,6 +7783,13 @@ function applyResultsView(event) {
       if (isClosed) {
         item.status = "closed";
         item.can_submit = false;
+        const closedId = Number(item.id) || 0;
+        if (closedId) {
+          rankEditing.delete(closedId);
+          liveCardDrafts.delete(`${closedId}:individual`);
+          liveCardDrafts.delete(`${closedId}:group-pick`);
+          groupSubmitFloors.delete(closedId);
+        }
       }
       applyResultsViewToTally(item.results, reveal, answer);
     }
@@ -8195,8 +8277,8 @@ async function tick() {
     if (data.live_session_id) {
       document.documentElement.dataset.liveSessionId = String(data.live_session_id);
     }
-    lastStudentPayload = data;
-    applyTeacherProjection(data);
+    lastStudentPayload = applyGroupSubmitFloors(data);
+    applyTeacherProjection(lastStudentPayload);
     studentNewsWire?.noteSeq(lastStateSeq);
     applyLayout(data);
     paintCelebrate(data);

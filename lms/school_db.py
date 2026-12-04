@@ -27920,23 +27920,42 @@ class SchoolDB(LovesDB):
             return key
         return f"session:{int(session_row['id'])}:{session_row.get('started_at')}"
 
-    def _skipped_ids_for_live_item(self, live_item_id: int) -> set[int]:
+    def _skipped_ids_for_live_item(self, item: dict[str, Any] | int) -> set[int]:
         """Roster ids already skipped on this lifecycle item.
+
+        Skips are keyed by ``question_key`` (``item:<placement_key>``) so a
+        reused sqlite row id cannot attach an old skip to a new question.
 
         The school connection is shared by every thread in one worker.
         This read takes the same lock as a rank tap's write so two
         teammates placing at once cannot use that connection together.
 
         Args:
-            live_item_id: ``live_session_items.id``.
+            item: Lifecycle row, or legacy ``live_session_items.id``.
         """
+        if isinstance(item, dict):
+            live_item_id = int(item["id"])
+            question_key = self._live_question_key(item)
+        else:
+            live_item_id = int(item)
+            row = self.conn.execute(
+                """
+                SELECT id, placement_key FROM live_session_items WHERE id = ?
+                """,
+                (live_item_id,),
+            ).fetchone()
+            question_key = (
+                self._live_question_key(dict(row))
+                if row is not None
+                else f"item:{live_item_id}"
+            )
         with self._lock:
             rows = self.conn.execute(
                 """
                 SELECT student_id FROM live_question_skips
-                WHERE live_item_id = ?
+                WHERE live_item_id = ? AND question_key = ?
                 """,
-                (int(live_item_id),),
+                (live_item_id, question_key),
             ).fetchall()
         return {int(row["student_id"]) for row in rows}
 
@@ -27950,7 +27969,7 @@ class SchoolDB(LovesDB):
         Raises:
             ValueError: This student was skipped for this question.
         """
-        if int(student_id) in self._skipped_ids_for_live_item(int(item["id"])):
+        if int(student_id) in self._skipped_ids_for_live_item(item):
             raise ValueError("This question was skipped. Finish it in catch-up.")
 
     def _is_group_board(self, item: dict[str, Any]) -> bool:
@@ -28025,7 +28044,7 @@ class SchoolDB(LovesDB):
             item: Lifecycle row.
             team_id: Team.
         """
-        skipped = self._skipped_ids_for_live_item(int(item["id"]))
+        skipped = self._skipped_ids_for_live_item(item)
         return [
             sid
             for sid in self._active_team_member_ids(int(item["live_session_id"]), int(team_id))
@@ -28099,13 +28118,14 @@ class SchoolDB(LovesDB):
             class_id: Game-show class id, for display names.
         """
         waiting = self._waiting_student_ids(item, int(team_id))
+        question_key = self._live_question_key(item)
         skipped_rows = self.conn.execute(
             """
             SELECT student_id FROM live_question_skips
-            WHERE live_item_id = ? AND team_id = ?
+            WHERE live_item_id = ? AND team_id = ? AND question_key = ?
             ORDER BY student_id
             """,
-            (int(item["id"]), int(team_id)),
+            (int(item["id"]), int(team_id), question_key),
         ).fetchall()
         out: list[dict[str, Any]] = []
         for sid in waiting:
