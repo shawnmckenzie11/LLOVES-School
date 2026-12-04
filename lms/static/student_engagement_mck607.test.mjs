@@ -66,6 +66,40 @@ guard.noteEngagementEpoch({
 assert.equal(guard.snapshot().epoch, "1|0/0");
 assert.equal(guard.snapshot().rev, 1);
 
+// A news-wire push uses the same guard as /state (top-level postcard fields).
+const pushGuard = createEngagementEpochGuard();
+pushGuard.noteEngagementEpoch({
+  live_session_id: 10,
+  live_run_key: "run-a",
+  me: { engagement_epoch: "5|1/1", engagement_rev: 5 },
+});
+assert.equal(
+  pushGuard.engagementEpochAdvances({
+    type: "engagement_self",
+    student_id: 1,
+    engagement: "0/1",
+    group_engagement: "0/0",
+    engagement_epoch: "4|0/1",
+    engagement_rev: 4,
+    live_session_id: 10,
+    live_run_key: "run-a",
+  }),
+  false
+);
+assert.equal(
+  pushGuard.engagementEpochAdvances({
+    type: "engagement_self",
+    student_id: 1,
+    engagement: "1/1",
+    group_engagement: "0/0",
+    engagement_epoch: "6|1/1",
+    engagement_rev: 6,
+    live_session_id: 10,
+    live_run_key: "run-a",
+  }),
+  true
+);
+
 let fetches = 0;
 let aborts = 0;
 
@@ -121,5 +155,27 @@ void hangPoller.runOnce();
 await new Promise((r) => setTimeout(r, STUDENT_STATE_FETCH_MS + 80));
 assert.equal(hungAborts, 1);
 assert.ok(busyCalls >= 1);
+
+
+let retryFetches = 0;
+const retryStarted = Date.now();
+const retryPoller = createStudentStatePoller({
+  fetchState() {
+    retryFetches += 1;
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({}),
+    });
+  },
+  onJson() {},
+  noteBusy() {},
+  getBackoffMs: () => 0,
+});
+retryPoller.setBackoffMs(3000);
+retryPoller.reissueOnce();
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(retryFetches, 1);
+assert.ok(Date.now() - retryStarted < 200, "Retry must fetch immediately");
+assert.equal(retryPoller.getBackoffMs(), 0);
 
 console.log("ok");

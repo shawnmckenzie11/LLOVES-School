@@ -129,9 +129,18 @@ _FIELDS: dict[str, frozenset[str]] = {
     "google_slide": frozenset(
         {"type", "index", "shared", "page_count", "image_url", "rev"}
     ),
-    # One student's own fractions. No name, email, or PIN.
+    # One student's own fractions plus the chip paint guard. No name, email, or PIN.
     "engagement_self": frozenset(
-        {"type", "student_id", "engagement", "group_engagement"}
+        {
+            "type",
+            "student_id",
+            "engagement",
+            "group_engagement",
+            "engagement_rev",
+            "engagement_epoch",
+            "live_session_id",
+            "live_run_key",
+        }
     ),
     "busy": frozenset({"type", "retry"}),
     "ping": frozenset({"type"}),
@@ -954,6 +963,23 @@ def _clean_event(raw: dict[str, Any]) -> dict[str, Any] | None:
             if not _FRACTION.fullmatch(text):
                 return None
             event[field] = text
+        if "engagement_rev" in event:
+            event["engagement_rev"] = max(0, _as_int(event.get("engagement_rev"), 0))
+        epoch = str(event.get("engagement_epoch") or "").strip()
+        if epoch:
+            event["engagement_epoch"] = epoch[:80]
+        else:
+            event.pop("engagement_epoch", None)
+        live_sid = _as_int(event.get("live_session_id"), 0)
+        if live_sid > 0:
+            event["live_session_id"] = live_sid
+        else:
+            event.pop("live_session_id", None)
+        run = str(event.get("live_run_key") or "").strip()[:80]
+        if run:
+            event["live_run_key"] = run
+        else:
+            event.pop("live_run_key", None)
     if kind == "prompt":
         card = _public_card(event.get("card"))
         if card is None:
@@ -2065,7 +2091,8 @@ def event_visible(event: dict[str, Any], audience: NewsAudience) -> bool:
         return audience.role == "student"
     if kind == "engagement_self":
         # Only the student whose points moved. Staff and every other
-        # phone stay on the slow poll. The body is two fractions.
+        # phone stay on the slow poll. The body is the fractions plus
+        # the engagement paint guard (rev, epoch, session/run).
         if audience.role != "student":
             return False
         return _as_int(event.get("student_id"), -1) == _as_int(

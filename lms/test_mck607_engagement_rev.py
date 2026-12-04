@@ -28,6 +28,7 @@ from live_engagement_rev import (  # noqa: E402
     live_card_engagement_epoch,
     read_session_engagement_rev,
 )
+from live_news_wire import _clean_event  # noqa: E402
 from school_db import SchoolDB  # noqa: E402
 from test_live_class_backend_state import metadata_fixture  # noqa: E402
 from test_mck556_votable_picker import VotePickerFixture  # noqa: E402
@@ -536,6 +537,37 @@ class Mck607ListForClassTests(Mck607LiveFixture):
         self.assertIn("hit limit", str(warned.call_args))
 
 
+class Mck607EngagementSelfWireTests(unittest.TestCase):
+    """News-wire engagement_self keeps the chip paint guard fields."""
+
+    def test_cleaned_engagement_self_keeps_rev_and_epoch(self) -> None:
+        """_clean_event must not strip engagement_rev or engagement_epoch."""
+        event = _clean_event(
+            {
+                "type": "engagement_self",
+                "student_id": 7,
+                "engagement": "1/1",
+                "group_engagement": "0/0",
+                "engagement_rev": 5,
+                "engagement_epoch": "5|1/1",
+                "live_session_id": 99,
+                "live_run_key": "run-a",
+                "codename": "Aspen",
+                "email": "hidden@example.com",
+            }
+        )
+        assert event is not None
+        self.assertEqual(event["type"], "engagement_self")
+        self.assertEqual(int(event["student_id"]), 7)
+        self.assertEqual(event["engagement"], "1/1")
+        self.assertEqual(event["engagement_rev"], 5)
+        self.assertEqual(event["engagement_epoch"], "5|1/1")
+        self.assertEqual(int(event["live_session_id"]), 99)
+        self.assertEqual(event["live_run_key"], "run-a")
+        self.assertNotIn("codename", event)
+        self.assertNotIn("email", event)
+
+
 class Mck607StudentPortalSourceTests(unittest.TestCase):
     """Static guards on student ``/state`` polling and retry."""
 
@@ -553,6 +585,7 @@ class Mck607StudentPortalSourceTests(unittest.TestCase):
         )[0]
         self.assertIn("studentPollInFlight", reissue)
         self.assertIn("studentStateAbort.abort()", reissue)
+        self.assertIn("studentBackoffMs = 0", reissue)
         tick = js.split("async function tick()")[1].split(
             'document.getElementById("live-response")'
         )[0]

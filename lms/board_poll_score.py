@@ -827,6 +827,8 @@ def _emit_engagement_self(school: Any, session_id: int, student_id: int) -> None
                 "group_engagement": str(group or "0/0"),
                 "engagement_rev": rev,
                 "engagement_epoch": epoch,
+                "live_session_id": int(session_id),
+                "live_run_key": str(session.get("run_key") or "").strip(),
             }
         ],
     )

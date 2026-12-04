@@ -28,6 +28,7 @@ export function armStudentStateAbort(controller) {
 export function createStudentStatePoller(deps) {
   let inFlight = false;
   let reissueQueued = false;
+  let manualRetry = false;
   /** @type {AbortController | null} */
   let abort = null;
   let timer = 0;
@@ -50,7 +51,7 @@ export function createStudentStatePoller(deps) {
   try {
       const res = await deps.fetchState(abort?.signal);
       if (abort?.signal?.aborted) {
-        noteBusy(0);
+        if (!manualRetry) noteBusy(0);
         return;
       }
       if (!res.ok) {
@@ -61,22 +62,29 @@ export function createStudentStatePoller(deps) {
       deps.onJson(data);
       backoffMs = 0;
     } catch (_err) {
-      if (abort?.signal?.aborted) noteBusy(0);
+      if (abort?.signal?.aborted && !manualRetry) noteBusy(0);
     } finally {
       if (abortTimer) clearTimeout(abortTimer);
       abort = null;
       inFlight = false;
       if (reissueQueued) {
         reissueQueued = false;
+        manualRetry = false;
         void runOnce();
+      } else {
+        manualRetry = false;
       }
     }
   }
 
   /**
-   * Retry while a poll is in flight: abort it and send exactly one replacement.
+   * Manual Retry: reset backoff to 0 and fetch now.
+   * If a poll is in flight, abort it and send exactly one replacement.
    */
   function reissueOnce() {
+    backoffMs = 0;
+    manualRetry = true;
+    if (typeof deps.onManualRetry === "function") deps.onManualRetry();
     if (inFlight && abort) {
       reissueQueued = true;
       try {

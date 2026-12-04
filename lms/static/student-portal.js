@@ -647,6 +647,8 @@ let lastTallyTouch = "";
 let lastSlideRev = null;
 /** One student /state at a time. A second tick waits until it finishes. */
 let studentPollInFlight = false;
+/** True when the in-flight /state abort came from a manual Retry. */
+let studentManualRetry = false;
 /**
  * One coalesced follow-up. A healthy overlap may run it once.
  * Busy / 503 keeps the backoff timer instead of firing immediately.
@@ -7826,7 +7828,11 @@ function ensureStudentNewsWire(sessionId) {
       if (event && event.type === "engagement_self") {
         const meId = Number(lastStudentPayload?.me?.id) || 0;
         if (Number(event.student_id) !== meId) return;
-        applySelfEngagement(event);
+        applySelfEngagement({
+          ...event,
+          live_session_id: event.live_session_id ?? lastStudentPayload?.live_session_id,
+          live_run_key: event.live_run_key ?? lastStudentPayload?.live_run_key,
+        });
         return;
       }
       if (event && (event.type === "board_ink" || event.type === "board_show")) {
@@ -7955,11 +7961,13 @@ function scheduleStudentPoll() {
 }
 
 /**
- * User Retry: one /state when none is in flight, plus one heartbeat.
- * Does not reload, does not queue a second request, and does not
- * pull the busy delay back to 0.
+ * User Retry: reset busy backoff to 0 and fetch /state now.
+ * If a poll is in flight, abort it and send exactly one replacement.
+ * Does not reload.
  */
 function reissueStudentStateOnce() {
+  studentBackoffMs = 0;
+  studentManualRetry = true;
   if (studentPollInFlight) {
     if (studentStateAbort) {
       try {
@@ -7968,14 +7976,14 @@ function reissueStudentStateOnce() {
         /* already finished */
       }
     }
-    studentPollQueued = false;
+    studentPollQueued = true;
   }
   if (studentPollTimer) {
     window.clearTimeout(studentPollTimer);
     studentPollTimer = 0;
   }
   document.dispatchEvent(new CustomEvent("lloves-live-retry"));
-  void tick();
+  if (!studentPollInFlight) void tick();
 }
 
 if (window.__llovesLiveLinkOk === false) setStudentReconnectBanner(true);
@@ -8053,7 +8061,7 @@ async function tick() {
       res = await fetch(`/api/student/state${qs}`, fetchInit);
     } catch (err) {
       if (studentStateAbort?.signal?.aborted) {
-        noteStudentPollBusy(0);
+        if (!studentManualRetry) noteStudentPollBusy(0);
         return;
       }
       throw err;
@@ -8279,7 +8287,9 @@ async function tick() {
     studentNewsFetch = false;
     const queued = studentPollQueued;
     studentPollQueued = false;
+    studentManualRetry = false;
     // Busy already scheduled the next poll. Do not stampede another /state.
+    // A manual Retry has backoff 0, so the one replacement runs now.
     if (queued && studentBackoffMs <= 0) return tick();
     if (!studentPollTimer) scheduleStudentPoll();
   }
