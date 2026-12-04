@@ -4,6 +4,9 @@
 
 import { STUDENT_STATE_FETCH_MS } from "./student_engagement_epoch.js";
 
+/** Ignore a second manual Retry inside this window (ms). */
+export const STUDENT_RETRY_FLOOR_MS = 2000;
+
 /**
  * Abort one in-flight ``/state`` after the shared fetch cap.
  * @param {AbortController | null} controller
@@ -33,6 +36,7 @@ export function createStudentStatePoller(deps) {
   let abort = null;
   let timer = 0;
   let backoffMs = 0;
+  let lastManualRetryAt = -1;
 
   /**
    * @param {number} [retryAfterMs]
@@ -80,8 +84,14 @@ export function createStudentStatePoller(deps) {
   /**
    * Manual Retry: reset backoff to 0 and fetch now.
    * If a poll is in flight, abort it and send exactly one replacement.
+   * A second tap inside ``STUDENT_RETRY_FLOOR_MS`` is ignored.
    */
   function reissueOnce() {
+    const now = typeof deps.now === "function" ? Number(deps.now()) || 0 : Date.now();
+    if (lastManualRetryAt >= 0 && now - lastManualRetryAt < STUDENT_RETRY_FLOOR_MS) {
+      return;
+    }
+    lastManualRetryAt = now;
     backoffMs = 0;
     manualRetry = true;
     if (typeof deps.onManualRetry === "function") deps.onManualRetry();

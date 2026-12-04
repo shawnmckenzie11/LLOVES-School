@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { createEngagementEpochGuard, STUDENT_STATE_FETCH_MS } from "./student_engagement_epoch.js";
-import { createStudentStatePoller } from "./student_state_poll_mck607.js";
+import { createStudentStatePoller, STUDENT_RETRY_FLOOR_MS } from "./student_state_poll_mck607.js";
 
 assert.equal(STUDENT_STATE_FETCH_MS, 10000);
 
@@ -157,7 +157,10 @@ assert.equal(hungAborts, 1);
 assert.ok(busyCalls >= 1);
 
 
+assert.equal(STUDENT_RETRY_FLOOR_MS, 2000);
+
 let retryFetches = 0;
+let retryNow = 0;
 const retryStarted = Date.now();
 const retryPoller = createStudentStatePoller({
   fetchState() {
@@ -170,12 +173,23 @@ const retryPoller = createStudentStatePoller({
   onJson() {},
   noteBusy() {},
   getBackoffMs: () => 0,
+  now: () => retryNow,
 });
 retryPoller.setBackoffMs(3000);
-retryPoller.reissueOnce();
+retryPoller.reissueOnce(); // t=0
 await new Promise((r) => setTimeout(r, 20));
 assert.equal(retryFetches, 1);
 assert.ok(Date.now() - retryStarted < 200, "Retry must fetch immediately");
 assert.equal(retryPoller.getBackoffMs(), 0);
+
+retryNow = 500;
+retryPoller.reissueOnce();
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(retryFetches, 1, "Retry inside the 2s floor must not fetch again");
+
+retryNow = 2100;
+retryPoller.reissueOnce();
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(retryFetches, 2, "Retry after the 2s floor must fetch once more");
 
 console.log("ok");

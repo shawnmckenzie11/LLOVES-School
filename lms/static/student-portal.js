@@ -74,7 +74,7 @@ import {
   createEngagementEpochGuard,
   STUDENT_STATE_FETCH_MS,
 } from "/static/student_engagement_epoch.js";
-import { armStudentStateAbort } from "/static/student_state_poll_mck607.js";
+import { armStudentStateAbort, STUDENT_RETRY_FLOOR_MS } from "/static/student_state_poll_mck607.js";
 import {
   answeredStackAriaLabel,
   partitionAnsweredStack,
@@ -649,6 +649,8 @@ let lastSlideRev = null;
 let studentPollInFlight = false;
 /** True when the in-flight /state abort came from a manual Retry. */
 let studentManualRetry = false;
+/** Epoch ms of the last accepted manual Retry. */
+let lastStudentManualRetryAt = -1;
 /**
  * One coalesced follow-up. A healthy overlap may run it once.
  * Busy / 503 keeps the backoff timer instead of firing immediately.
@@ -7963,9 +7965,15 @@ function scheduleStudentPoll() {
 /**
  * User Retry: reset busy backoff to 0 and fetch /state now.
  * If a poll is in flight, abort it and send exactly one replacement.
+ * A second tap inside ``STUDENT_RETRY_FLOOR_MS`` is ignored.
  * Does not reload.
  */
 function reissueStudentStateOnce() {
+  const now = Date.now();
+  if (lastStudentManualRetryAt >= 0 && now - lastStudentManualRetryAt < STUDENT_RETRY_FLOOR_MS) {
+    return;
+  }
+  lastStudentManualRetryAt = now;
   studentBackoffMs = 0;
   studentManualRetry = true;
   if (studentPollInFlight) {

@@ -586,6 +586,7 @@ class Mck607StudentPortalSourceTests(unittest.TestCase):
         self.assertIn("studentPollInFlight", reissue)
         self.assertIn("studentStateAbort.abort()", reissue)
         self.assertIn("studentBackoffMs = 0", reissue)
+        self.assertIn("STUDENT_RETRY_FLOOR_MS", reissue)
         tick = js.split("async function tick()")[1].split(
             'document.getElementById("live-response")'
         )[0]
