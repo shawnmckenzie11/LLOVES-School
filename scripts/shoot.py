@@ -4926,6 +4926,115 @@ def shoot_mck290(base: str, state_path: Path, out_dir: Path, path: Path, widths:
     return written
 
 
+def shoot_mck612(base: str, out_dir: Path, path: Path, state_path: Path) -> list[Path]:
+    """MCK-612: highlight runs paint on teacher and student boards.
+
+    Args:
+        base: Loopback origin for the running LMS.
+        out_dir: Directory for PNG files.
+        path: LMS sqlite path.
+        state_path: Playwright storage for staff login when capturing the teacher board.
+
+    Returns:
+        Written screenshot paths.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    prepared = prepare_mck272(path)
+    class_id = int(prepared["class_id"])
+    session_id = int(prepared["session_id"])
+    tokens = prepared["tokens"]
+    if not isinstance(tokens, dict):
+        raise SystemExit("Demo visit tokens were not prepared.")
+    publish_mck272_whiteboard(path, session_id)
+    sys.path.insert(0, str(LMS_DIR))
+    os.environ["LLOVES_DB"] = str(path)
+    os.environ.setdefault("LOCAL_DEV_LOGIN", "1")
+    from app import create_app
+    from board_ops import fold_one_board
+
+    app = create_app(db_path=path, testing=True)
+    school = app.config["SCHOOL_DB"]
+    maple = school.game.find_student_by_codename(class_id, "Maple")
+    if maple is None:
+        raise SystemExit("Maple is missing from the demo roster.")
+    session = school.get_live_session(session_id)
+    run_key = str(session.get("run_key") or "")
+    if not run_key:
+        raise SystemExit("Live session is missing a run key.")
+    text = "Hello"
+    runs = [{"len": 2, "bold": True}, {"len": 3, "underline": True, "size": "L"}]
+    school.append_live_board_ops(
+        int(session_id),
+        "team:0",
+        owner=str(int(maple["id"])),
+        ops=[
+            {
+                "type": "text_upsert",
+                "id": "mck612",
+                "text": text,
+                "x": 0.28,
+                "y": 0.38,
+                "color": "#0b3d91",
+                "runs": runs,
+            }
+        ],
+    )
+    folded = fold_one_board(school.boards.load_keys(run_key, ["team:0"]))
+    labels = folded.get("texts") or []
+    match = next((row for row in labels if str(row.get("id") or "") == "mck612"), None)
+    if match is None or match.get("runs") != runs:
+        raise SystemExit("Fixture label did not store mixed highlight runs on team:0.")
+    visit = str(tokens.get("Maple") or "")
+    if not visit:
+        raise SystemExit("Maple visit token missing.")
+    teacher_email = staff_shawn_email(path)
+    login_state(origin, state_path, teacher_email=teacher_email)
+    staff_url = f"{origin}/staff/class/{class_id}?tab=live"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shots: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        staff_ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            storage_state=str(state_path),
+        )
+        staff = staff_ctx.new_page()
+        staff.goto(staff_url, wait_until="domcontentloaded", timeout=60000)
+        canvas_tab = staff.locator('.live-content-tab[data-tab="canvas"]')
+        if canvas_tab.count():
+            canvas_tab.click(timeout=30000)
+        staff.locator("#formative-live-board:not([hidden])").wait_for(
+            state="visible", timeout=60000
+        )
+        staff.locator("#formative-live-board:not([hidden]) .wb-live-tile").first.wait_for(
+            state="visible", timeout=60000
+        )
+        staff.locator("#formative-live-board .wb-live-tile").first.click(timeout=15000)
+        staff.locator("#wb-live-panel:not([hidden]) #wb-live-panel-canvas").wait_for(
+            state="visible", timeout=45000
+        )
+        teacher_shot = out_dir / "mck612-text-format-teacher-desktop.png"
+        staff.locator("#wb-live-panel").screenshot(path=str(teacher_shot))
+        shots.append(teacher_shot)
+        staff_ctx.close()
+        for label, size in (("desktop", {"width": 1280, "height": 800}), ("phone", {"width": 390, "height": 844})):
+            ctx = browser.new_context(viewport=size)
+            page = ctx.new_page()
+            _mck272_open_student(page, origin, visit)
+            page.locator("#canvas-pane:not([hidden]) #student-canvas").wait_for(
+                state="visible", timeout=45000
+            )
+            page.wait_for_timeout(1200)
+            dest = out_dir / f"mck612-text-format-{label}.png"
+            page.locator(".live-canvas-workspace").first.screenshot(path=str(dest))
+            shots.append(dest)
+            ctx.close()
+        browser.close()
+    return shots
+
+
 def shoot_mck280(base: str, out_dir: Path, path: Path, state_path: Path) -> list[Path]:
     """MCK-280: legend colours, no on-board names, show to class, no send.
 
@@ -9311,6 +9420,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck556",
             "mck558",
             "mck572",
+            "mck612",
             "mck607",
             "mck609",
             "mck596",
@@ -9349,6 +9459,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck529",
             "mck558",
             "mck572",
+            "mck612",
         }
         needs_login = (
             not student_only
@@ -9448,6 +9559,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck526(args.base, state, out, path))
         if args.scenario == "mck529":
             written.extend(shoot_mck529(args.base, out, path))
+        if args.scenario == "mck612":
+            written.extend(shoot_mck612(args.base, out, path, state))
         if args.scenario == "mck572":
             written.extend(shoot_mck572(args.base, out, path))
         if args.scenario == "mck596":

@@ -6,6 +6,18 @@ import {
   safeBoardImageUrl,
   safeStudentBoardImageUrl,
 } from "./board_background.js";
+import {
+  applyFormatPatch,
+  coalesceRuns,
+  legacyRunsForLabel,
+  paintLabelRuns,
+  runsForLabel,
+  runsForStore,
+  selectionFormatState,
+  syncRunsAfterEdit,
+  toggleFormatKey,
+  toggleScriptKey,
+} from "./label_text_runs.js";
 
 const KATEX_LOCAL = "/static/vendor/katex";
 const KATEX_CDN = "https://cdn.jsdelivr.net/npm/katex@0.16.22/dist";
@@ -1096,6 +1108,11 @@ export function bindWhiteboard(canvas, opts = {}) {
   let collab = false;
   let tool = "draw";
   let editingId = "";
+  /** @type {{len: number, bold?: boolean, underline?: boolean, script?: string, size?: string}[]} */
+  let editingRuns = [];
+  /** @type {Record<string, unknown>} */
+  let typingStyle = {};
+  let lastEditorValue = "";
   let flushTimer = 0;
   let paintQueued = false;
   let fitting = false;
@@ -1409,37 +1426,31 @@ export function bindWhiteboard(canvas, opts = {}) {
    */
   const drawLabelBody = (label, body, xLogical, yLogical) => {
     const scale = boardScale();
-    const px = Math.max(1, Math.round(textSizePx(label?.size, logicalH) * scale.y));
+    const textBody = String(body || "");
+    const runs = runsForLabel({ ...label, text: textBody });
+    const maxWidth = (isFormative() ? formativeTextBoxLogical() : logicalW) * scale.x;
+    const wrapLine = isFormative()
+      ? (line, width) => {
+          const px = Math.max(1, Math.round(textSizePx("M", logicalH) * scale.y));
+          ctx.font = `${px}px sans-serif`;
+          return wrapTextLines(ctx, line, width);
+        }
+      : null;
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.font = `${label?.bold ? "bold " : ""}${px}px sans-serif`;
-    ctx.fillStyle = label?.color || color;
-    ctx.textBaseline = "top";
-    const x = xLogical * scale.x;
-    let y = yLogical * scale.y;
-    if (label?.script === "super") y -= px * 0.45;
-    if (label?.script === "sub") y += px * 0.2;
-    const lineHeight = px * 1.35;
-    const maxWidth = (isFormative() ? formativeTextBoxLogical() : logicalW) * scale.x;
-    let row = 0;
-    for (const chunk of String(body || "").split("\n")) {
-      const lines = isFormative() ? wrapTextLines(ctx, chunk, maxWidth) : [chunk];
-      for (const line of lines) {
-        if (!line) continue;
-        ctx.fillText(line, x, y + row * lineHeight);
-        row += 1;
-      }
-    }
-    if (!isFormative() && label?.underline && body) {
-      const width = ctx.measureText(String(body)).width;
-      const lineY = y + px + scale.y;
-      ctx.beginPath();
-      ctx.moveTo(x, lineY);
-      ctx.lineTo(x + width, lineY);
-      ctx.lineWidth = Math.max(1, scale.y);
-      ctx.strokeStyle = label?.color || color;
-      ctx.stroke();
-    }
+    paintLabelRuns(ctx, {
+      text: textBody,
+      runs,
+      label,
+      x: xLogical * scale.x,
+      y: yLogical * scale.y,
+      boardHeight: logicalH,
+      color: label?.color || color,
+      scaleX: scale.x,
+      scaleY: scale.y,
+      wrapLine,
+      maxWidth,
+    });
     ctx.restore();
   };
 
@@ -1490,6 +1501,7 @@ export function bindWhiteboard(canvas, opts = {}) {
         underline: Boolean(raw.underline),
         script: raw.script === "super" || raw.script === "sub" ? raw.script : "",
         size: textSizeForStore(raw.size),
+        runs: Array.isArray(raw.runs) ? raw.runs : undefined,
       });
       ownIds.add(id);
     }
@@ -1607,14 +1619,42 @@ export function bindWhiteboard(canvas, opts = {}) {
     selectedTextId = label.id;
     textFormatBar.hidden = false;
     textFormatBar.removeAttribute("hidden");
-    fmtBold.classList.toggle("is-on", Boolean(label.bold));
-    fmtUnderline.classList.toggle("is-on", Boolean(label.underline));
-    fmtSuper.classList.toggle("is-on", label.script === "super");
-    fmtSub.classList.toggle("is-on", label.script === "sub");
-    const currentSize = textSizeToken(label.size);
+    refreshFormatBar();
+  };
+
+  const refreshFormatBar = () => {
+    if (textFormatBar.hidden) return;
+    const state = editor.hidden
+      ? {
+          bold: Boolean(selectedText()?.bold),
+          underline: Boolean(selectedText()?.underline),
+          script:
+            selectedText()?.script === "super" || selectedText()?.script === "sub"
+              ? selectedText().script
+              : "",
+          size: textSizeToken(selectedText()?.size),
+          mixed: { bold: false, underline: false, script: false, size: false },
+        }
+      : selectionFormatState(
+          editingRuns,
+          editor.selectionStart,
+          editor.selectionEnd,
+          typingStyle
+        );
+    fmtBold.classList.toggle("is-on", state.bold && !state.mixed.bold);
+    fmtBold.setAttribute("aria-pressed", state.bold && !state.mixed.bold ? "true" : "false");
+    fmtUnderline.classList.toggle("is-on", state.underline && !state.mixed.underline);
+    fmtUnderline.setAttribute(
+      "aria-pressed",
+      state.underline && !state.mixed.underline ? "true" : "false"
+    );
+    fmtSuper.classList.toggle("is-on", state.script === "super");
+    fmtSuper.setAttribute("aria-pressed", state.script === "super" ? "true" : "false");
+    fmtSub.classList.toggle("is-on", state.script === "sub");
+    fmtSub.setAttribute("aria-pressed", state.script === "sub" ? "true" : "false");
     for (const token of ["S", "M", "L"]) {
       const btn = fmtSize[token];
-      const on = token === currentSize;
+      const on = token === textSizeToken(state.size) && !state.mixed.size;
       btn.classList.toggle("is-on", on);
       btn.setAttribute("aria-pressed", on ? "true" : "false");
     }
@@ -1622,19 +1662,29 @@ export function bindWhiteboard(canvas, opts = {}) {
 
   const selectedText = () => texts.find((label) => label.id === selectedTextId && label.mine) || null;
 
-  const pushSelectedText = () => {
-    const label = selectedText();
-    if (!label || typeof opts.onText !== "function") return;
-    opts.onText({
+  const labelPayload = (label) => {
+    const body = String(label.text || "");
+    const runs = runsForLabel(label);
+    const primary = runs[0] || {};
+    const payload = {
       id: label.id,
       x: label.x,
       y: label.y,
-      text: label.text,
-      bold: Boolean(label.bold),
-      underline: Boolean(label.underline),
-      script: label.script === "super" || label.script === "sub" ? label.script : "",
-      size: textSizeForStore(label.size),
-    });
+      text: body,
+      bold: Boolean(primary.bold),
+      underline: Boolean(primary.underline),
+      script: primary.script === "super" || primary.script === "sub" ? primary.script : "",
+      size: textSizeForStore(primary.size),
+    };
+    const storedRuns = runsForStore(body, runs);
+    if (storedRuns) payload.runs = storedRuns;
+    return payload;
+  };
+
+  const pushSelectedText = () => {
+    const label = selectedText();
+    if (!label || typeof opts.onText !== "function") return;
+    opts.onText(labelPayload(label));
     replayCommitted();
   };
 
@@ -1688,6 +1738,7 @@ export function bindWhiteboard(canvas, opts = {}) {
             color: open?.color || color,
             script: open?.script || "",
             underline: Boolean(open?.underline),
+            runs: editingRuns.length ? editingRuns : open?.runs,
           },
           draft,
           Number(editor.dataset.nx || "0") * logicalW,
@@ -2029,37 +2080,53 @@ export function bindWhiteboard(canvas, opts = {}) {
    */
   const commitEditor = () => {
     if (editor.hidden) return;
-    const body = editor.value.trim();
+    const rawBody = editor.value;
+    const body = rawBody.trim();
     const id = editingId;
     const left = Number(editor.dataset.nx || "0");
     const top = Number(editor.dataset.ny || "0");
     const existing = texts.find((row) => row.id === id);
+    let committedRuns = coalesceRuns(
+      editingRuns.length ? editingRuns : legacyRunsForLabel(rawBody, existing || {})
+    );
+    if (body.length !== rawBody.length) {
+      committedRuns = syncRunsAfterEdit(rawBody, committedRuns, body, typingStyle);
+    }
     hideEditor();
+    editingRuns = [];
+    typingStyle = {};
+    lastEditorValue = "";
     if (!id) return;
     texts = texts.filter((label) => label.id !== id);
     dropUndo("text", id);
+    const runs = committedRuns;
+    const primary = runs[0] || {};
     const style = {
-      bold: Boolean(existing?.bold),
-      underline: Boolean(existing?.underline),
-      script: existing?.script === "super" || existing?.script === "sub" ? existing.script : "",
-      size: textSizeForStore(existing?.size ?? draftSize),
+      bold: Boolean(primary.bold),
+      underline: Boolean(primary.underline),
+      script: primary.script === "super" || primary.script === "sub" ? primary.script : "",
+      size: textSizeForStore(primary.size ?? existing?.size ?? draftSize),
     };
+    const storedRuns = runsForStore(body, runs);
     if (body) {
       texts.push({
         id,
         x: left,
         y: top,
         text: body,
-        color: strokeColor(ownerNow()),
+        color: existing?.color || strokeColor(ownerNow()),
         mine: true,
         ...style,
+        ...(storedRuns ? { runs: storedRuns } : {}),
       });
       ownIds.add(id);
       rememberUndo("text", id);
     }
     replayCommitted();
     if (typeof opts.onText === "function") {
-      opts.onText({ id, x: left, y: top, text: body, ...style });
+      const payload = { id, x: left, y: top, text: body, ...style };
+      if (storedRuns) payload.runs = storedRuns;
+      opts.onText(payload);
     }
   };
 
@@ -2073,6 +2140,9 @@ export function bindWhiteboard(canvas, opts = {}) {
     if (!(stage instanceof HTMLElement)) return;
     editingId = existing?.id || `tx-${Date.now()}`;
     editor.value = existing?.text || "";
+    lastEditorValue = editor.value;
+    editingRuns = runsForLabel(existing || { text: editor.value, size: draftSize });
+    typingStyle = {};
     editor.dataset.nx = String(nx);
     editor.dataset.ny = String(ny);
     editor.hidden = false;
@@ -2268,32 +2338,82 @@ export function bindWhiteboard(canvas, opts = {}) {
     window.setTimeout(() => commitEqEditor(), 0);
   });
 
-  const updateSelectedText = (patch) => {
-    const label = selectedText();
-    if (!label) return;
-    Object.assign(label, patch);
-    showTextFormatBar(label);
-    pushSelectedText();
+  const withEditorFormat = (fn) => {
+    if (editor.hidden) return false;
+    const applied = fn();
+    editingRuns = applied.runs;
+    typingStyle = applied.typingStyle;
+    refreshFormatBar();
+    replayCommitted();
+    return true;
   };
+
+  const persistOpenEditor = () => {
+    if (editor.hidden || typeof opts.onText !== "function") return;
+    const body = editor.value.trim();
+    if (!body || !editingId) return;
+    const runs = coalesceRuns(editingRuns);
+    const primary = runs[0] || {};
+    const payload = {
+      id: editingId,
+      x: Number(editor.dataset.nx || "0"),
+      y: Number(editor.dataset.ny || "0"),
+      text: body,
+      bold: Boolean(primary.bold),
+      underline: Boolean(primary.underline),
+      script: primary.script === "super" || primary.script === "sub" ? primary.script : "",
+      size: textSizeForStore(primary.size ?? draftSize),
+    };
+    const storedRuns = runsForStore(body, runs);
+    if (storedRuns) payload.runs = storedRuns;
+    opts.onText(payload);
+  };
+
   fmtBold.addEventListener("click", () => {
-    const label = selectedText();
-    if (!label) return;
-    updateSelectedText({ bold: !label.bold });
+    if (
+      withEditorFormat(() =>
+        toggleFormatKey(editingRuns, editor.selectionStart, editor.selectionEnd, "bold", typingStyle)
+      )
+    ) {
+      persistOpenEditor();
+      return;
+    }
   });
   fmtUnderline.addEventListener("click", () => {
-    const label = selectedText();
-    if (!label) return;
-    updateSelectedText({ underline: !label.underline });
+    if (
+      withEditorFormat(() =>
+        toggleFormatKey(
+          editingRuns,
+          editor.selectionStart,
+          editor.selectionEnd,
+          "underline",
+          typingStyle
+        )
+      )
+    ) {
+      persistOpenEditor();
+      return;
+    }
   });
   fmtSuper.addEventListener("click", () => {
-    const label = selectedText();
-    if (!label) return;
-    updateSelectedText({ script: label.script === "super" ? "" : "super" });
+    if (
+      withEditorFormat(() =>
+        toggleScriptKey(editingRuns, editor.selectionStart, editor.selectionEnd, "super", typingStyle)
+      )
+    ) {
+      persistOpenEditor();
+      return;
+    }
   });
   fmtSub.addEventListener("click", () => {
-    const label = selectedText();
-    if (!label) return;
-    updateSelectedText({ script: label.script === "sub" ? "" : "sub" });
+    if (
+      withEditorFormat(() =>
+        toggleScriptKey(editingRuns, editor.selectionStart, editor.selectionEnd, "sub", typingStyle)
+      )
+    ) {
+      persistOpenEditor();
+      return;
+    }
   });
   /**
    * Light the S/M/L button that matches ``token``.
@@ -2308,23 +2428,52 @@ export function bindWhiteboard(canvas, opts = {}) {
       btn.setAttribute("aria-pressed", on ? "true" : "false");
     }
   };
-  for (const token of ["S", "M", "L"]) {
-    const btn = fmtSize[token];
+  const holdEditorFocus = (btn) => {
     btn.addEventListener("mousedown", (event) => {
       event.preventDefault();
     });
+    btn.addEventListener(
+      "touchstart",
+      (event) => {
+        event.preventDefault();
+      },
+      { passive: false }
+    );
+  };
+  for (const btn of [
+    fmtBold,
+    fmtUnderline,
+    fmtSuper,
+    fmtSub,
+    fmtSize.S,
+    fmtSize.M,
+    fmtSize.L,
+  ]) {
+    holdEditorFocus(btn);
+  }
+
+  for (const token of ["S", "M", "L"]) {
+    const btn = fmtSize[token];
     btn.addEventListener("click", () => {
       draftSize = token;
-      highlightSize(token);
-      applyEditorFont(token);
-      const label =
-        selectedText() || texts.find((row) => row.id === editingId && row.mine) || null;
-      if (!label) {
-        replayCommitted();
+      if (
+        withEditorFormat(() =>
+          applyFormatPatch(
+            editingRuns,
+            editor.selectionStart,
+            editor.selectionEnd,
+            { size: token },
+            typingStyle
+          )
+        )
+      ) {
+        applyEditorFont(token);
+        persistOpenEditor();
         return;
       }
-      selectedTextId = label.id;
-      updateSelectedText({ size: token });
+      highlightSize(token);
+      applyEditorFont(token);
+      replayCommitted();
     });
   }
 
@@ -2435,6 +2584,7 @@ export function bindWhiteboard(canvas, opts = {}) {
         underline: Boolean(label.underline),
         script: label.script === "super" || label.script === "sub" ? label.script : "",
         size: textSizeForStore(label.size),
+        runs: Array.isArray(label.runs) ? label.runs : undefined,
         mine:
           Boolean(label.mine) ||
           String(label.owner || "") === ownerNow() ||
@@ -2444,7 +2594,7 @@ export function bindWhiteboard(canvas, opts = {}) {
     const liveTextIds = new Set(next.map((label) => label.id));
     undoStack = undoStack.filter((row) => row.kind !== "text" || liveTextIds.has(row.id));
     const sig = (label) =>
-      `${label.id}|${label.text}|${label.x}|${label.y}|${label.size}|${label.bold}|${label.underline}|${label.script}`;
+      `${label.id}|${label.text}|${label.x}|${label.y}|${label.size}|${label.bold}|${label.underline}|${label.script}|${JSON.stringify(label.runs || null)}`;
     const prevSig = texts.map(sig).join("\n");
     const nextSig = next.map(sig).join("\n");
     if (prevSig === nextSig) return false;
@@ -2479,10 +2629,20 @@ export function bindWhiteboard(canvas, opts = {}) {
   };
 
   editor.addEventListener("input", () => {
-    if (!isFormative()) return;
+    const prev = lastEditorValue;
+    lastEditorValue = editor.value;
+    editingRuns = syncRunsAfterEdit(prev, editingRuns, editor.value, typingStyle);
+    refreshFormatBar();
+    if (!isFormative()) {
+      replayCommitted();
+      return;
+    }
     layoutFormativeEditor();
     replayCommitted();
   });
+  editor.addEventListener("select", () => refreshFormatBar());
+  editor.addEventListener("keyup", () => refreshFormatBar());
+  editor.addEventListener("mouseup", () => refreshFormatBar());
   editor.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && isFormative() && event.shiftKey) {
       return;
@@ -2863,6 +3023,7 @@ commitEditor();
               underline: Boolean(op.underline),
               script: op.script === "super" || op.script === "sub" ? op.script : "",
               size: textSizeForStore(op.size),
+              runs: Array.isArray(op.runs) ? op.runs : undefined,
               mine: Boolean(op.mine) || String(op.owner || "") === ownerNow(),
             });
           }
