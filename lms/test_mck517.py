@@ -293,9 +293,9 @@ if (!same.keepScroll || same.showPill) fail(`same plan ${JSON.stringify(same)}`)
 const show = readFileSync("./lms/static/poll_board_show.js", "utf8");
 const tile = readFileSync("./lms/static/formative_live_board.js", "utf8");
 const board = readFileSync("./lms/static/live_whiteboard.js", "utf8");
-if (!show.includes("textFontCss(label && label.size")) fail("show on board drops size");
-if (!tile.includes("textFontCss(label.size")) fail("projector tile drops size");
-if (!board.includes("textSizePx(label?.size")) fail("board paint drops size");
+if (!show.includes("paintLabelRuns")) fail("show on board paints highlight runs");
+if (!tile.includes("paintLabelRuns")) fail("projector tile paints highlight runs");
+if (!board.includes("paintLabelRuns")) fail("board paint uses highlight runs");
 if (!board.includes('canvas.setPointerCapture') ) fail("drawing capture missing");
 const down = board.slice(board.indexOf('canvas.addEventListener("pointerdown"'), board.indexOf('canvas.addEventListener("pointermove"'));
 const place = down.indexOf('tool === "equation" || tool === "text"');
