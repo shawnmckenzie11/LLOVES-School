@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -43,15 +45,71 @@ def _shoot_ready() -> bool:
     return True
 
 
+def _configured_shoot_base() -> str | None:
+    """Return an explicit loopback base URL from the environment, if set."""
+    raw = (os.environ.get("SHOOT_BASE") or os.environ.get("LMS_SHOOT_BASE") or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return raw.rstrip("/")
+
+
 @unittest.skipUnless(_shoot_ready(), "Chrome and Playwright are required for shoot mck612")
 class Mck612HighlightFormatShootTests(unittest.TestCase):
-    """Headless desktop and phone capture mixed highlight runs on a board tile."""
+    """Headless capture mixed highlight runs on teacher and student boards."""
+
+    def setUp(self) -> None:
+        """Start a throwaway LMS unless ``SHOOT_BASE`` already points at one."""
+        logging.disable(logging.WARNING)
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="mck612-lms-")
+        root = Path(self._tmpdir.name)
+        self.db_path = root / "lloves.sqlite"
+        self.data_dir = root / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["ALLOW_DEV_VERIFICATION_CODE"] = "1"
+        os.environ["LOCAL_DEV_LOGIN"] = "1"
+        os.environ["LLOVES_DB"] = str(self.db_path)
+        from app import create_app
+        from local_dev_seed import seed_local_dev_school
+
+        self.app = create_app(
+            db_path=self.db_path, data_dir=self.data_dir, testing=True
+        )
+        seed_local_dev_school(self.app.config["SCHOOL_DB"])
+        explicit = _configured_shoot_base()
+        if explicit:
+            self.base = explicit
+            self.server = None
+            return
+        from werkzeug.serving import make_server
+
+        self.server = make_server("127.0.0.1", 0, self.app, threaded=True)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self) -> None:
+        """Stop the embedded dev server and remove temp storage."""
+        try:
+            if getattr(self, "server", None) is not None:
+                self.server.shutdown()
+                self.server.server_close()
+            if getattr(self, "app", None) is not None:
+                self.app.config["SCHOOL_DB"].close()
+        finally:
+            logging.disable(logging.NOTSET)
+            self._tmpdir.cleanup()
 
     def test_highlight_runs_paint_desktop_and_phone(self) -> None:
-        """The shared shoot script saves desktop and phone board screenshots."""
+        """The shared shoot script saves teacher and student board screenshots."""
         out = Path(tempfile.mkdtemp(prefix="mck612-shoot-"))
         try:
-            env = {**os.environ, "ALLOW_DEV_VERIFICATION_CODE": "1", "LOCAL_DEV_LOGIN": "1"}
+            env = {
+                **os.environ,
+                "ALLOW_DEV_VERIFICATION_CODE": "1",
+                "LOCAL_DEV_LOGIN": "1",
+                "LLOVES_DB": str(self.db_path),
+            }
             node_path = os.environ.get("LLOVES_E2E_NODE_PATH", "").strip()
             if node_path:
                 env["NODE_PATH"] = node_path
@@ -60,7 +118,7 @@ class Mck612HighlightFormatShootTests(unittest.TestCase):
                     sys.executable,
                     str(_SHOOT),
                     "--base",
-                    "http://127.0.0.1:8787",
+                    self.base,
                     "--out",
                     str(out),
                     "--scenario",
@@ -70,7 +128,7 @@ class Mck612HighlightFormatShootTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=240,
+                timeout=300,
                 check=False,
             )
             self.assertEqual(
@@ -78,8 +136,10 @@ class Mck612HighlightFormatShootTests(unittest.TestCase):
                 0,
                 result.stderr or result.stdout or "shoot mck612 failed",
             )
+            teacher = out / "mck612-text-format-teacher-desktop.png"
             desktop = out / "mck612-text-format-desktop.png"
             phone = out / "mck612-text-format-phone.png"
+            self.assertTrue(teacher.is_file(), "teacher screenshot missing")
             self.assertTrue(desktop.is_file(), "desktop screenshot missing")
             self.assertTrue(phone.is_file(), "phone screenshot missing")
         finally:
