@@ -2602,11 +2602,9 @@ class Mck612TextRunsTests(unittest.TestCase):
                 team_id=None,
                 runs=runs,
             )
-            row = presence.fetchone(
-                "SELECT op FROM board_ops WHERE run_key = %s AND board_key = %s ORDER BY board_seq DESC LIMIT 1",
-                ("615", "solo:4"),
-            )
-            op = row["op"]
+            rows = pg.load_keys(str(615), ["solo:4"])
+            self.assertEqual(len(rows), 1)
+            op = rows[0]["op"]
             if isinstance(op, str):
                 op = json.loads(op)
             self.assertEqual(op["runs"], runs)
