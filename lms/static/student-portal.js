@@ -5377,7 +5377,9 @@ function paintLifecycleQuestionStack(payload) {
     legacy &&
     !unpublishedTeamsSparkPrompt(payload) &&
     (welcomeOn || !active.length) &&
-    !active.some((item) => sameCatalogueQuestion(item, legacyPromptId, legacyAlias))
+    ![...active, ...closed, ...saved].some((item) =>
+      sameCatalogueQuestion(item, legacyPromptId, legacyAlias)
+    )
   ) {
     active = [legacy, ...active];
   }
@@ -5645,6 +5647,10 @@ function paintLifecycleQuestionStack(payload) {
   });
   // After the card HTML, so a lifted card is not replaced out from under the board.
   mountStudentQuestionBoards();
+  // Every paint of a closed card is dead to taps, so no re-render or poll can revive it.
+  document.querySelectorAll(".student-live-card").forEach((card) => {
+    if (card instanceof HTMLElement && liveCardInputsLocked(card)) inertLiveCardInputs(card);
+  });
   const lockClosedQuestionBoards = () => {
     for (const item of all) {
       if (String(item?.status || "") !== "closed") continue;
@@ -7881,11 +7887,6 @@ function applyResultsView(event) {
     if (promptId) void lockStudentQuestionBoardClosed(promptId);
   }
   paintLifecycleQuestionStack(lastStudentPayload);
-  if (isClosed) {
-    document.querySelectorAll(`[data-live-card-id="${itemId}"]`).forEach((node) => {
-      if (node instanceof HTMLElement) inertLiveCardInputs(node);
-    });
-  }
   liveTiming.noteResultsView(event);
 }
 

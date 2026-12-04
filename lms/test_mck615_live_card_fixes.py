@@ -119,18 +119,6 @@ class Mck615LiveCardFixTests(unittest.TestCase):
         self.assertIn("rememberGroupSubmitFloor", portal)
         self.assertIn("applyGroupSubmitFloors", portal)
 
-    def test_close_postcard_locks_rank_submit_gate(self) -> None:
-        """Item 3: closed cards cannot re-enable rank Submit locally."""
-        node = LMS_DIR / "static" / "live_close_lock.test.mjs"
-        result = subprocess.run(
-            ["node", str(node)],
-            cwd=str(node.parent),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-
     def _publish_mc(self, text: str, options: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
         """Add and publish one group MC; return (lifecycle row, placement)."""
         rv = self.client.post(

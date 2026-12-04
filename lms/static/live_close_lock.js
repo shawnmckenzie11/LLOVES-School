@@ -15,30 +15,32 @@ export function liveCardInputsLocked(card) {
   return status === "closed" || status === "saved";
 }
 
+/** Everything on a card that can change an answer or light Submit. */
+const ANSWER_INPUTS =
+  "[data-rank-id], [data-live-choice], [data-rank-clear], [data-rank-change], " +
+  "[data-live-submit], .rank-input, .student-live-answer-controls, .student-group-card";
+
 /**
- * Disable every control that can change an answer or re-enable Submit.
+ * Make every answer input on a closed card dead to taps, keys, and screen
+ * readers. Safe to call on every paint: a rebuilt card is locked again.
+ * Leaves the Minimize button and the results alone.
  * @param {HTMLElement} card
  */
 export function inertLiveCardInputs(card) {
   if (!(card instanceof HTMLElement)) return;
   card.dataset.liveInputsLocked = "1";
-  card.querySelectorAll("[data-rank-id]").forEach((row) => {
-    if (!(row instanceof HTMLElement)) return;
-    row.classList.add("is-input-locked");
-    row.setAttribute("aria-disabled", "true");
-    row.removeAttribute("tabindex");
-    row.style.pointerEvents = "none";
-  });
-  card.querySelectorAll("button, input, textarea, select").forEach((node) => {
-    if (
-      node instanceof HTMLButtonElement ||
-      node instanceof HTMLInputElement ||
-      node instanceof HTMLTextAreaElement ||
-      node instanceof HTMLSelectElement
-    ) {
-      node.disabled = true;
-      node.setAttribute("aria-disabled", "true");
-    }
+  card.querySelectorAll(ANSWER_INPUTS).forEach((node) => {
+    if (!(node instanceof HTMLElement)) return;
+    node.inert = true;
+    node.setAttribute("aria-disabled", "true");
+    node.style.pointerEvents = "none";
+    if (node.hasAttribute("tabindex")) node.setAttribute("tabindex", "-1");
+    if ("disabled" in node) node.disabled = true;
+    node
+      .querySelectorAll("button, input, textarea, select")
+      .forEach((field) => {
+        if ("disabled" in field) field.disabled = true;
+      });
   });
 }
 
