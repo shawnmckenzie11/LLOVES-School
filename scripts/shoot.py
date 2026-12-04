@@ -7470,6 +7470,115 @@ def shoot_mck607(base: str, state_path: Path, out_dir: Path, path: Path) -> list
     return written
 
 
+def _shoot_mck609_lone_answered_views(
+    browser,
+    school,
+    class_id: int,
+    teacher_id: int,
+    maple_id: int,
+    origin: str,
+    out_dir: Path,
+) -> list[Path]:
+    """Desktop and phone shots of one answered MC, with and without minimize.
+
+    A real student visit token is used. After the join flow, the page is not
+    clicked. The answered-stack pill must be visible and the old minimized
+    bar must not appear.
+    """
+    written: list[Path] = []
+    for label, minimized in (("answered-only", False), ("answered-minimized", True)):
+        _mck208_end_active_live(school, class_id)
+        live = school.start_live_class_session(class_id, teacher_id, is_test=True)
+        session_id = int(live["id"])
+        school.set_live_session_teacher_state(
+            session_id,
+            live_module="M1",
+            live_slot="C2",
+            stage="round",
+            page_number=4,
+            page_id="round_1",
+            class_set=True,
+        )
+        school.join_live_class_session(session_id, maple_id, codename="Maple")
+        placement = school.add_staff_question_to_class_playlist(
+            class_id,
+            "M1",
+            "C2",
+            question_type="mc",
+            text="Which sum is 10?",
+            page_number=4,
+            stage="round",
+            options=["8", "9", "10", "11"],
+            correct_index=2,
+        )
+        school.ensure_live_session_items(session_id)
+        item = next(
+            row
+            for row in school.list_live_session_items(session_id)
+            if str(row.get("item_id") or "") == str(placement.get("item_id") or "")
+        )
+        published = school.publish_live_session_item(
+            session_id, int(item["id"]), publish_mode="individual"
+        )
+        prompt = school._prompt_for_live_item(published)
+        if prompt is None:
+            raise SystemExit("published mc missing prompt")
+        school.submit_live_prompt_response(int(prompt["id"]), maple_id, {"choice": "C"})
+        if minimized:
+            school.update_live_session_item_settings(
+                session_id, int(item["id"]), students_minimized=True
+            )
+        attendees = school.list_live_session_attendees(session_id)
+        visit = str(next(row["visit_token"] for row in attendees if row.get("codename") == "Maple"))
+        for width, height in ((1280, 800), (390, 844)):
+            ctx = browser.new_context(viewport={"width": width, "height": height})
+            page = ctx.new_page()
+            page.goto(f"{origin}/student/s/{visit}", wait_until="domcontentloaded")
+            _mck215_reach_live_home(page)
+            page.locator("#answered-stack-pill").wait_for(state="visible", timeout=20000)
+            info = page.evaluate(
+                """() => {
+                  const pill = document.getElementById("answered-stack-pill");
+                  const bars = [...document.querySelectorAll(".student-minimized-bar")].filter(
+                    (el) => !el.closest("[hidden]")
+                  );
+                  const cards = [...document.querySelectorAll(
+                    "#live-question-stack-body > .student-live-card"
+                  )].filter((el) => !el.hidden);
+                  return {
+                    pillHidden: !pill || pill.hidden || getComputedStyle(pill).display === "none",
+                    barCount: bars.length,
+                    barText: bars.map((el) => (el.innerText || "").replace(/\\s+/g, " ").trim()),
+                    cardCount: cards.length,
+                  };
+                }"""
+            )
+            if info["pillHidden"]:
+                raise SystemExit(f"answered-stack pill hidden after one answered MC ({label} {width})")
+            if info["barCount"]:
+                raise SystemExit(
+                    f"minimized bar still visible after one answered MC ({label} {width}): {info['barText']}"
+                )
+            if info["cardCount"]:
+                raise SystemExit(
+                    f"answered MC still on the main stack ({label} {width}), cardCount={info['cardCount']}"
+                )
+            _mask_demo_identity(page)
+            page.evaluate(
+                """() => {
+                  const name = document.getElementById("me-name");
+                  if (name) name.textContent = "Ava";
+                }"""
+            )
+            shot = out_dir / f"mck609-{label}-{width}.png"
+            page.screenshot(path=str(shot))
+            written.append(shot)
+            ctx.close()
+        school.end_live_class_session(session_id, record_participation=False)
+        _mck208_end_active_live(school, class_id)
+    return written
+
+
 def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
     """MCK-609: student phone stack pill, closed SYW, and End celebration.
 
@@ -7656,6 +7765,17 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         phone2.close()
         school.end_live_class_session(sid2, record_participation=False)
         _mck208_end_active_live(school, class_id)
+        written.extend(
+            _shoot_mck609_lone_answered_views(
+                browser,
+                school,
+                class_id,
+                int(teacher["id"]),
+                maple_id,
+                origin,
+                out_dir,
+            )
+        )
 
         live_wait = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
         sid_wait = int(live_wait["id"])

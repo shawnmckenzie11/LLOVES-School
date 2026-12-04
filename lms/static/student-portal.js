@@ -77,6 +77,8 @@ import {
 import { armStudentStateAbort, STUDENT_RETRY_FLOOR_MS } from "/static/student_state_poll_mck607.js";
 import {
   answeredStackAriaLabel,
+  finalizeAnsweredStack,
+  leftoverMinimizedBars,
   partitionAnsweredStack,
   readAnsweredStackExpanded,
   writeAnsweredStackExpanded,
@@ -5267,15 +5269,10 @@ function paintLifecycleQuestionStack(payload) {
   for (const item of visible) {
     const id = String(item?.id || "");
     if (item?.students_minimized && id && !studentReopenedMinimized.has(id)) {
-      const content = item?.content || item?.prompt?.payload || {};
-      if (
-        questionBoardMode(content) &&
-        String(item?.status || "") !== "closed"
-      ) {
-        openCards.push(item);
-      }
       minimizedCards.push(item);
-    } else openCards.push(item);
+    }
+    // Include minimized cards so partition can tuck them behind the pill.
+    openCards.push(item);
   }
   const anchorCard = lifecycleStackAnchorCard(liveQuestionStackBody);
   const anchorKey =
@@ -5293,7 +5290,6 @@ function paintLifecycleQuestionStack(payload) {
         ? anchorCard.getBoundingClientRect().top
         : null;
   paintQuestionDock(all, payload);
-  paintStudentMinimizedBars(minimizedCards, all);
   const floatingCards = new Map();
   document.querySelectorAll(".student-live-card.is-floating").forEach((card) => {
     const key = card instanceof HTMLElement ? card.dataset.liveCardKey || "" : "";
@@ -5320,36 +5316,23 @@ function paintLifecycleQuestionStack(payload) {
     hasStoredIndividualAnswer,
     studentReopenedMinimized
   );
-  let stackForPill = stackSplit.stack;
-  let stacked = stackSplit.onScreen;
-  if (liveBoardOpen) {
-    stacked = visibleOpen.filter((item) => !floatingCards.has(liveCardDockKey(item)));
-    const onScreenIds = new Set(stacked.map((item) => String(item?.id || "")));
-    stackForPill = stackForPill.filter((item) => !onScreenIds.has(String(item?.id || "")));
-  } else if (!stacked.length && stackForPill.length) {
-    const hasOpenUnanswered = stackForPill.some(
-      (item) =>
-        String(item?.status || "") !== "closed" &&
-        !hasStoredIndividualAnswer(item)
-    );
-    if (!hasOpenUnanswered) {
-      stacked = stackForPill.slice();
-      stackForPill = [];
-    } else {
-      const focusRow = stackForPill.find((item) => (Number(item.id) || 0) === focusId);
-      if (focusRow) {
-        stacked = [focusRow];
-        stackForPill = stackForPill.filter((item) => item !== focusRow);
-      } else if (
-        stackForPill.length === 1 &&
-        String(stackForPill[0]?.status || "") === "closed"
-      ) {
-        stacked = [stackForPill[0]];
-        stackForPill = [];
-      }
-    }
-  }
-  paintAnsweredStackChrome(stackForPill, stackSplit.openMinimizedUnanswered, payload);
+  const finalized = finalizeAnsweredStack(stackSplit, {
+    liveBoardOpen,
+    visibleOpen,
+    focusId,
+    hasAnswered: hasStoredIndividualAnswer,
+    keepOnScreen: (item) => {
+      const content = item?.content || item?.prompt?.payload || {};
+      return String(item?.status || "") === "closed" && questionBoardMode(content);
+    },
+  });
+  const stackForPill = finalized.stack;
+  const stacked = finalized.onScreen;
+  const stackedIds = new Set(
+    [...stackForPill, ...stacked].map((item) => String(item?.id || ""))
+  );
+  paintStudentMinimizedBars(leftoverMinimizedBars(minimizedCards, stackedIds), all);
+  paintAnsweredStackChrome(stackForPill, finalized.openMinimizedUnanswered, payload);
   const renderLiveCard = (item) => {
       const content = item.content || item.prompt?.payload || {};
       const status = String(item.status || "active");

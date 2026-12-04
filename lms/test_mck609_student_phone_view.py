@@ -259,11 +259,23 @@ class Mck609AcceptanceTests(Base):
     def test_stack_partition_excludes_active_open(self) -> None:
         """Answered rows collapse; the lone open question stays on-screen in JS."""
         portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
-        self.assertIn("let stackForPill = stackSplit.stack", portal)
-        self.assertIn("const focusRow = stackForPill.find", portal)
+        self.assertIn("finalizeAnsweredStack(stackSplit", portal)
+        self.assertIn("leftoverMinimizedBars(minimizedCards", portal)
         self.assertIn("paintAnsweredStackChrome(stackForPill", portal)
+        self.assertNotIn("stacked = stackForPill.slice();", portal)
         stack_js = (LMS_DIR / "static" / "student_answered_stack.js").read_text(encoding="utf-8")
         self.assertIn("openMinimizedUnanswered", stack_js)
+        self.assertIn("export function finalizeAnsweredStack(", stack_js)
+
+    def test_minimized_answered_mc_joins_pill(self) -> None:
+        """Teacher-minimized cards still enter the stack partition and pill."""
+        portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
+        paint = portal.split("function paintLifecycleQuestionStack(")[1].split(
+            "function lifecycleAnswerFromCard("
+        )[0]
+        self.assertIn("openCards.push(item);", paint)
+        self.assertIn("leftoverMinimizedBars", paint)
+        self.assertIn("Include minimized cards so partition can tuck them behind the pill.", paint)
 
 
     def test_closed_board_read_returns_strokes(self) -> None:

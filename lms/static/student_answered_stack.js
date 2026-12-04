@@ -91,3 +91,65 @@ export function writeAnsweredStackExpanded(open) {
 }
 
 export { STACK_OPEN_KEY };
+
+/**
+ * After partition, keep answered and minimized rows in the pill.
+ *
+ * A live open board stays on screen. A lone answered MC is not pulled back.
+ * Closed Show-your-work boards may stay on screen so the ink remains visible.
+ *
+ * @param {{onScreen: any[], stack: any[], openMinimizedUnanswered: boolean}} split
+ * @param {{liveBoardOpen?: boolean, visibleOpen?: any[], focusId?: number, hasAnswered?: (row: any) => boolean, keepOnScreen?: (row: any) => boolean}} [options]
+ * @returns {{onScreen: any[], stack: any[], openMinimizedUnanswered: boolean}}
+ */
+export function finalizeAnsweredStack(split, options = {}) {
+  const liveBoardOpen = Boolean(options.liveBoardOpen);
+  const visibleOpen = Array.isArray(options.visibleOpen) ? options.visibleOpen : [];
+  const hasAnswered = typeof options.hasAnswered === "function" ? options.hasAnswered : () => false;
+  const keepOnScreen = typeof options.keepOnScreen === "function" ? options.keepOnScreen : () => false;
+  const focusId = Number(options.focusId) || 0;
+  let stacked = Array.isArray(split?.onScreen) ? split.onScreen.slice() : [];
+  let stackForPill = Array.isArray(split?.stack) ? split.stack.slice() : [];
+  if (liveBoardOpen) {
+    stacked = visibleOpen.slice();
+    const onScreenIds = new Set(stacked.map((item) => String(item?.id || "")));
+    stackForPill = stackForPill.filter((item) => !onScreenIds.has(String(item?.id || "")));
+  } else if (!stacked.length && stackForPill.length) {
+    const hasOpenUnanswered = stackForPill.some(
+      (item) => String(item?.status || "") !== "closed" && !hasAnswered(item)
+    );
+    if (hasOpenUnanswered) {
+      const focusRow = stackForPill.find((item) => (Number(item.id) || 0) === focusId);
+      if (focusRow) {
+        stacked = [focusRow];
+        stackForPill = stackForPill.filter((item) => item !== focusRow);
+      }
+    } else if (stackForPill.length && stackForPill.every((item) => keepOnScreen(item))) {
+      stacked = stackForPill.slice();
+      stackForPill = [];
+    }
+  }
+  return {
+    onScreen: stacked,
+    stack: stackForPill,
+    openMinimizedUnanswered: Boolean(split?.openMinimizedUnanswered),
+  };
+}
+
+/**
+ * Minimized bars only for rows that are not already in the pill or on screen.
+ *
+ * @param {any[]} minimizedCards
+ * @param {Set<string>|string[]} hiddenIds
+ * @returns {any[]}
+ */
+export function leftoverMinimizedBars(minimizedCards, hiddenIds) {
+  const hidden =
+    hiddenIds instanceof Set
+      ? hiddenIds
+      : new Set((Array.isArray(hiddenIds) ? hiddenIds : []).map((id) => String(id || "")));
+  return (Array.isArray(minimizedCards) ? minimizedCards : []).filter(
+    (item) => !hidden.has(String(item?.id || ""))
+  );
+}
+
