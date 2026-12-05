@@ -5855,7 +5855,11 @@ async function importLiveMcFromBank(item) {
   paintLiveQuestionCards();
   paintQuestionArtifact();
   settleTeacherDeckFollowUp(payload);
-  queueMicrotask(() => focusImportedQuestionCard(payload));
+  if (typeof queueMicrotask === "function") {
+    queueMicrotask(() => focusImportedQuestionCard(payload));
+  } else if (typeof setTimeout === "function") {
+    setTimeout(() => focusImportedQuestionCard(payload), 0);
+  }
 }
 
 /**
