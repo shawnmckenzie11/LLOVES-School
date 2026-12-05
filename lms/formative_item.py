@@ -576,7 +576,22 @@ def approve(
         )
         if school.conn.in_transaction:
             school.conn.commit()
+    _invalidate_live_memos(school, int(session_id))
     return {"ok": True, "state": "approved", "earned": earned, "possible": possible, "feedback": note}
+
+
+def _invalidate_live_memos(school: Any, session_id: int) -> None:
+    """Drop MCK-620 session memos and MCK-594 shared slices after a Formative write.
+
+    Approve updates ``formative_feedback``, ``board_poll_credit``, and
+    copy feedback that student ``/state`` and the teacher live tab read.
+    The session row itself is unchanged, but the same invalidation hook
+    used after other session-scoped writes clears memos and the shared
+    LRU so a stale in-flight build cannot keep pre-approve slices.
+    """
+    hook = getattr(school, "_invalidate_teacher_state_caches_after_raw_write", None)
+    if callable(hook):
+        hook(int(session_id))
 
 
 def purge_students(conn: Any, class_id: int, student_ids: list[int]) -> None:

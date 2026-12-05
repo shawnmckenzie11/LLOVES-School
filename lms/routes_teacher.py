@@ -2732,12 +2732,14 @@ def register_teacher(app, school, shared):
         cls = school.enrich_class(school.game.get_class(class_id))
         offering = school.get_offering(int(cls["offering_id"])) if cls.get("offering_id") else None
         if offering:
-            offering = school.ensure_offering_instance(offering)
+            # A running Live Class refresh does not need instance migration,
+            # leftover syllabus walks, or AP-profile seeding.
+            already = offering.get("instance_relpath") and offering.get("library_id")
+            if not already:
+                offering = school.ensure_offering_instance(offering)
             cls["imscc_path"] = offering.get("imscc_path")
             cls["instance_relpath"] = offering.get("instance_relpath")
         expectations = []
-        if offering:
-            expectations = school.list_expectations(str(offering["ontario_code"]))
         course_simple = _simple_course(
             (offering or {}).get("ontario_code") or cls.get("ontario_code"),
             cls.get("library_id") or (offering or {}).get("library_id"),
@@ -2824,6 +2826,8 @@ def register_teacher(app, school, shared):
             library_kind = tab
         if tab == "portfolio" and not show_portfolio_tab:
             tab = default_tab
+        if offering and tab == "expectations":
+            expectations = school.list_expectations(str(offering["ontario_code"]))
         pack_error = session.pop("pack_error", None)
         pack_ok = request.args.get("pack") == "ok"
         live_step = (request.args.get("step") or "").strip().lower()
@@ -2858,12 +2862,33 @@ def register_teacher(app, school, shared):
         if active_live is not None:
             teacher_state = school.live_session_teacher_state_payload(int(active_live["id"])) or {}
             live_on_set_class = not bool(teacher_state.get("class_set"))
-        _audit(
-            "student.record.view",
-            "class",
-            resource_id=class_id,
-            detail={"tab": tab},
-        )
+        # Live-tab reloads are event-driven, not a fixed 30s poll. Still
+        # record student.record.view, but only once per staff user and
+        # class about every 10 minutes (in memory, per worker) so a burst of
+        # reloads neither queries nor writes the audit table. Other tabs log
+        # every open.
+        if tab == "live":
+            if school.claim_student_record_view_audit(
+                actor_user_id=int(user["id"]),
+                class_id=class_id,
+            ) and not _audit(
+                "student.record.view",
+                "class",
+                resource_id=class_id,
+                detail={"tab": tab},
+            ):
+                # A failed write must not silence the view for the window.
+                school.release_student_record_view_audit(
+                    actor_user_id=int(user["id"]),
+                    class_id=class_id,
+                )
+        else:
+            _audit(
+                "student.record.view",
+                "class",
+                resource_id=class_id,
+                detail={"tab": tab},
+            )
         show_tests = _include_test_students()
         exit_feedback = (
             school.list_exit_feedback_for_class(class_id) if tab == "ap" else []
