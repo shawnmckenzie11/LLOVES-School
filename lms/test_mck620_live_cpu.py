@@ -23,7 +23,12 @@ from live_class_packs import (  # noqa: E402
     clear_live_class_registry_cache,
     live_class_registry,
 )
-from student_live_build_cache import clear_live_session_row_memo  # noqa: E402
+from student_live_build_cache import (  # noqa: E402
+    clear_live_session_row_memo,
+    clear_student_shared_cache,
+    get_memoized_live_session_row,
+    shared_cache_stats,
+)
 
 
 class Mck620LiveCpuTests(unittest.TestCase):
@@ -175,16 +180,25 @@ class Mck620LiveCpuTests(unittest.TestCase):
         self.assertEqual(attendee_selects, 1)
 
     def test_session_write_invalidates_row_memo(self) -> None:
-        """A teacher-state write is visible to the next get_live_session."""
-        first = self.school.get_live_session(self.session_id)
-        assert first is not None
-        self.staff.post(
-            f"/api/live-sessions/{self.session_id}/teacher-state",
-            json={"stage": "play", "page_id": "play_1"},
-        )
-        second = self.school.get_live_session(self.session_id)
-        assert second is not None
-        self.assertEqual((second.get("teacher_state") or {}).get("stage"), "play")
+        """A teacher-state write is visible to the next get_live_session.
+
+        The session-row memo is only armed inside a request (or a student
+        build). This test primes that memo first, so a missing invalidation
+        hook would keep serving the pre-write stage.
+        """
+        with self.app.test_request_context(f"/staff/class/{self.class_id}"):
+            first = self.school.get_live_session(self.session_id)
+            assert first is not None
+            self.assertIsNotNone(get_memoized_live_session_row(self.session_id))
+            self.assertNotEqual(
+                (first.get("teacher_state") or {}).get("stage"), "play"
+            )
+            self.school.set_live_session_teacher_state(
+                self.session_id, stage="play", page_id="play_1"
+            )
+            second = self.school.get_live_session(self.session_id)
+            assert second is not None
+            self.assertEqual((second.get("teacher_state") or {}).get("stage"), "play")
 
     def _class_view_audit_count(self) -> int:
         """How many student.record.view rows this teacher has for the class."""
@@ -217,6 +231,18 @@ class Mck620LiveCpuTests(unittest.TestCase):
         ap = self.staff.get(f"/staff/class/{self.class_id}?tab=ap")
         self.assertEqual(ap.status_code, 200)
         self.assertGreater(self._class_view_audit_count(), before + 1)
+
+    def test_live_tab_logs_audit_when_no_live_session(self) -> None:
+        """A live-tab open still logs student.record.view with no live session."""
+        ended = self.school.end_live_class_session(
+            self.session_id, record_participation=False
+        )
+        assert ended is not None
+        self.assertEqual(ended.get("status"), "ended")
+        before = self._class_view_audit_count()
+        opened = self.staff.get(f"/staff/class/{self.class_id}")
+        self.assertEqual(opened.status_code, 200)
+        self.assertEqual(self._class_view_audit_count(), before + 1)
 
     def test_live_tab_skips_expectations(self) -> None:
         """Live-tab opens do not load expectations unless that tab is open."""
@@ -303,20 +329,38 @@ class Mck620LiveCpuTests(unittest.TestCase):
             self.assertIn(student_id, after_ids)
 
     def test_end_class_invalidates_session_row_memo(self) -> None:
-        """Ending a class is visible on the next get_live_session (eyes already off)."""
-        first = self.school.get_live_session(self.session_id)
-        assert first is not None
-        self.assertEqual(first.get("status"), "active")
-        teacher = first.get("teacher_state") or {}
-        self.assertFalse(bool(teacher.get("eyes_up")))
-        ended = self.school.end_live_class_session(
-            self.session_id, record_participation=False
+        """Ending a class drops the session memo and shared LRU (eyes already off).
+
+        A primed request memo would otherwise keep serving status=active
+        because the row still exists after the UPDATE. The End Class hook
+        must also drop any MCK-594 shared slices for this session.
+        """
+        student_id = next(
+            int(row["student_id"])
+            for row in self.school.list_live_session_attendees(self.session_id)
+            if row.get("student_id") not in (None, "")
         )
-        assert ended is not None
-        self.assertEqual(ended.get("status"), "ended")
-        second = self.school.get_live_session(self.session_id)
-        assert second is not None
-        self.assertEqual(second.get("status"), "ended")
+        clear_student_shared_cache()
+        with self.app.test_request_context(f"/staff/class/{self.class_id}"):
+            first = self.school.get_live_session(self.session_id)
+            assert first is not None
+            self.assertEqual(first.get("status"), "active")
+            teacher = first.get("teacher_state") or {}
+            self.assertFalse(bool(teacher.get("eyes_up")))
+            self.assertIsNotNone(get_memoized_live_session_row(self.session_id))
+            self.school.assemble_student_live_payload(
+                self.session_id, self.class_id, student_id
+            )
+            self.assertTrue(shared_cache_stats())
+            ended = self.school.end_live_class_session(
+                self.session_id, record_participation=False
+            )
+            assert ended is not None
+            self.assertEqual(ended.get("status"), "ended")
+            second = self.school.get_live_session(self.session_id)
+            assert second is not None
+            self.assertEqual(second.get("status"), "ended")
+            self.assertEqual(shared_cache_stats(), [])
 
 
 if __name__ == "__main__":
