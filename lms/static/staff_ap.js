@@ -11820,10 +11820,10 @@ function renderAttendanceList() {
     list.appendChild(row);
   }
   updateAttCount();
-  paintDivisionMeter();
-  paintScoreboardPreviewTotals();
   bindClassListEarlierChip();
   syncClassListEarlierChip();
+  paintDivisionMeter();
+  paintScoreboardPreviewTotals();
 }
 
 /**
