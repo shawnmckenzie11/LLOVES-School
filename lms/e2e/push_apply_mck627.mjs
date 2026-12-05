@@ -129,23 +129,34 @@ async function shot(seat, name) {
   await seat.page.screenshot({ path: `${cfg.shotDir}/${name}.png` });
 }
 
+/**
+ * Poll ``test`` with ``page.evaluate`` (a function, not a string). Playwright's
+ * waitForFunction stringifies the predicate and evals it, which CSP
+ * ``script-src 'self'`` (no unsafe-eval) blocks.
+ */
+async function until(page, test, arg, timeout, polling) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await page.evaluate(test, arg)) return;
+    await page.waitForTimeout(polling);
+  }
+  throw new Error("timed out waiting for the screen to change");
+}
+
 /** Wait until ``test`` is true in the page; return ms from ``t0``. */
 async function changeMs(seat, t0, test, arg) {
-  await seat.page.waitForFunction(test, arg, { timeout: 10000, polling: 16 });
+  await until(seat.page, test, arg, 10000, 16);
   return Date.now() - t0;
 }
 
 /** Wait until a phone has no refetch pending and its stream is continuous. */
 async function settle(...seats) {
+  const ready = () => {
+    const snap = window.__llovesStampChain?.snapshot?.();
+    return Boolean(snap && snap.continuous && !snap.refetchPending);
+  };
   for (const seat of seats) {
-    await seat.page.waitForFunction(
-      () => {
-        const snap = window.__llovesStampChain?.snapshot?.();
-        return Boolean(snap && snap.continuous && !snap.refetchPending);
-      },
-      null,
-      { timeout: 15000, polling: 100 }
-    ).catch(() => {});
+    await until(seat.page, ready, null, 15000, 100).catch(() => {});
   }
 }
 
