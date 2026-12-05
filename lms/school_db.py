@@ -4889,6 +4889,13 @@ class LovesDB:
             self._record_view_logged_at[key] = now
             return True
 
+    def release_student_record_view_audit(
+        self, *, actor_user_id: int, class_id: int
+    ) -> None:
+        """Give the window back after a failed write so the next open retries."""
+        with self._record_view_lock:
+            self._record_view_logged_at.pop((int(actor_user_id), int(class_id)), None)
+
     def record_access_event(
         self,
         *,

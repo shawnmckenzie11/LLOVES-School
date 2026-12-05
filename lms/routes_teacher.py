@@ -2871,12 +2871,16 @@ def register_teacher(app, school, shared):
             if school.claim_student_record_view_audit(
                 actor_user_id=int(user["id"]),
                 class_id=class_id,
+            ) and not _audit(
+                "student.record.view",
+                "class",
+                resource_id=class_id,
+                detail={"tab": tab},
             ):
-                _audit(
-                    "student.record.view",
-                    "class",
-                    resource_id=class_id,
-                    detail={"tab": tab},
+                # A failed write must not silence the view for the window.
+                school.release_student_record_view_audit(
+                    actor_user_id=int(user["id"]),
+                    class_id=class_id,
                 )
         else:
             _audit(

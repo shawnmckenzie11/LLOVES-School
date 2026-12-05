@@ -279,6 +279,28 @@ class Mck620LiveCpuTests(unittest.TestCase):
             del self.school.STUDENT_RECORD_VIEW_AUDIT_WINDOW_S
         self.assertEqual(self._class_view_audit_count(), before + 1)
 
+    def test_failed_audit_write_does_not_start_the_window(self) -> None:
+        """If the audit INSERT fails, the next live-tab open still tries to write."""
+        before = self._class_view_audit_count()
+        real = self.school.record_access_event
+        calls: list[str] = []
+
+        def boom(**kwargs):
+            calls.append(kwargs.get("action", ""))
+            raise RuntimeError("audit insert failed")
+
+        self.school.record_access_event = boom
+        try:
+            failed = self.staff.get(f"/staff/class/{self.class_id}")
+        finally:
+            del self.school.record_access_event
+        self.assertEqual(failed.status_code, 200)
+        self.assertEqual(calls, ["student.record.view"])
+        self.assertEqual(self._class_view_audit_count(), before)
+        retry = self.staff.get(f"/staff/class/{self.class_id}")
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(self._class_view_audit_count(), before + 1)
+
     def test_record_view_throttle_dict_stays_bounded(self) -> None:
         """The in-memory throttle never grows past its cap."""
         cap = self.school._RECORD_VIEW_THROTTLE_MAX
