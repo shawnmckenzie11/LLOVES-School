@@ -93,8 +93,9 @@ export function storeStudentView(on, store = globalThis.localStorage) {
 }
 
 /**
- * Stable numbers: the roster sorted by student id, 1-based. The same
- * roster gives the same numbers on every screen and every reload.
+ * Stable numbers across the whole class: the roster sorted by student
+ * id, 1-based. Teams do not restart the sequence. The same roster
+ * gives the same numbers on every screen and every reload.
  * @param {any[]} rows
  * @returns {Map<number, number>}
  */
@@ -176,7 +177,9 @@ export class GuestBook {
 /**
  * Masked form of one name string. Rostered names → "Student N"; any other
  * name (guests, late joiners not yet in the roster) → "Guest N", so an
- * unknown name never leaks. Labels already masked stay as they are.
+ * unknown name never leaks. A rostered name that already reads "Student N"
+ * still takes its class-wide number, so two students never share a label.
+ * Labels already masked, and not in the roster map, stay as they are.
  * @param {string} text
  * @param {Map<string, string>} pairs
  * @param {GuestBook | null} guests ``null`` until the roster has loaded:
@@ -189,8 +192,13 @@ export function maskName(text, pairs, guests) {
   const rest = raw.slice(prefix.length);
   const name = rest.trim();
   if (!name || !/\p{L}/u.test(name)) return raw;
+  const mapped = pairs.get(name);
+  if (mapped) {
+    const tail = rest.slice(rest.indexOf(name) + name.length);
+    return `${prefix}${mapped}${tail}`;
+  }
   if (/^(Student|Guest) \d+$/.test(name)) return raw;
-  const label = pairs.get(name) || (guests ? guests.label(name) : MASK);
+  const label = guests ? guests.label(name) : MASK;
   const tail = rest.slice(rest.indexOf(name) + name.length);
   return `${prefix}${label}${tail}`;
 }

@@ -209,6 +209,32 @@ if (plus[0].getAttribute("class") !== "ap-att-plus") fail(`student +1 class: ${p
   if (!btn.hasAttribute("disabled")) fail("disabled kept after restore");
 }
 
+// ---- Class List: numbers are unique across the whole class, not per team ----
+{
+  const classRoster = [
+    { student_id: 7, first_name: "Ava", last_name: "Li" },
+    { student_id: 19, first_name: "Ben", last_name: "Ong", codename: "Birch" },
+    { student_id: 50, name: "Student 1", codename: "Student 1" },
+  ];
+  const classPairs = nameMasks(classRoster);
+  if (maskName("Ava", classPairs, null) !== "Student 1") fail("first id is Student 1");
+  if (maskName("Birch", classPairs, null) !== "Student 2") fail("second id is Student 2");
+  if (maskName("Student 1", classPairs, null) !== "Student 3") fail("rostered Student 1 keeps a unique class-wide number");
+  if (maskName("Student 3", classPairs, null) !== "Student 3") fail("already-correct mask stays");
+  const grouped = h("body", {},
+    h("div", { class: "ap-att-team-sep" }, h("span", { class: "ap-att-team-sep-name" }, "Team 1")),
+    h("div", { class: "ap-att-row" }, h("span", { class: "ap-att-name", title: "Ava" }, "Ava")),
+    h("div", { class: "ap-att-team-sep" }, h("span", { class: "ap-att-team-sep-name" }, "Team 2")),
+    h("div", { class: "ap-att-row" }, h("span", { class: "ap-att-name", title: "Student 1" }, "Student 1")),
+    h("div", { class: "ap-att-row" }, h("span", { class: "ap-att-name", title: "Birch" }, "Birch")));
+  applyMask(grouped, classPairs, null);
+  const labels = grouped.querySelectorAll(".ap-att-name").map((el) => el.textContent);
+  if (labels.join() !== "Student 1,Student 3,Student 2") fail(`class-wide labels: ${labels}`);
+  if (new Set(labels).size !== labels.length) fail("Class List student-view labels must be unique");
+  restoreMask();
+  if (grouped.querySelectorAll(".ap-att-name").map((el) => el.textContent).join() !== "Ava,Student 1,Birch") fail("restore class-wide names");
+}
+
 if (STUDENT_VIEW_COPY.banner !== "Student view · names and points hidden") fail("banner copy");
 if (STUDENT_VIEW_COPY.title !== "Hide names and points so you can share your screen") fail("tooltip copy");
 console.log("ok");
