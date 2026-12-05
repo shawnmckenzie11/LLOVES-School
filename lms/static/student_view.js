@@ -365,6 +365,31 @@ export function applyMask(root, pairs, guests) {
     }
   }
   mutePlusChips(root, true);
+  maskQuestionMarks(root);
+}
+
+/** Class List per-question marks. Neutral dots, same as Hide key. */
+const MARK_SELECTOR = ".ap-att-q";
+const MARK_DOT = "•";
+
+/**
+ * Turn ✓ / ✗ into a neutral dot and drop is-right / is-wrong, so a shared
+ * screen never shows who was correct. Missed marks (–) stay as they are.
+ * @param {ParentNode | null | undefined} root
+ */
+function maskQuestionMarks(root) {
+  if (!root?.querySelectorAll) return;
+  for (const el of root.querySelectorAll(MARK_SELECTOR)) {
+    if (el.closest("[data-student-view-keep]")) continue;
+    const cls = el.getAttribute("class") || "";
+    if (!/\bis-(right|wrong)\b/.test(cls)) continue;
+    const text = el.textContent || "";
+    const nextClass = cls.replace(/\bis-(right|wrong)\b/g, "is-in").replace(/\s+/g, " ").trim();
+    remember(el, null, text, MARK_DOT);
+    remember(el, "class", cls, nextClass);
+    el.textContent = MARK_DOT;
+    el.setAttribute("class", nextClass);
+  }
 }
 
 /** Put back every masked text still on the page. */

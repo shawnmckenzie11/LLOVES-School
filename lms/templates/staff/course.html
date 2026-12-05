@@ -377,15 +377,20 @@
           </div>
           <p class="ap-guest-on-chip" id="ap-guest-on-chip" hidden>Guests on</p>
           <input type="hidden" id="ap-meeting-date" value="">
-          <div class="ap-att-scroll">
-            <div class="ap-att-cols" id="ap-att-cols" hidden data-show-team="0">
-              <span class="ap-att-col-mark"></span>
-              <span class="ap-att-col-name"></span>
-              <span class="ap-att-col-course" title="Course points since day 1">Course</span>
-              <span class="ap-att-col-part" title="Participation this class">Part.</span>
-              <span class="ap-att-col-score" title="Score this class">Score</span>
+          <div class="ap-att-wrap">
+            <div class="ap-att-scroll" id="ap-att-scroll">
+              <div class="ap-att-cols" id="ap-att-cols" hidden data-show-team="0">
+                <span class="ap-att-who ap-att-col-who"><span class="ap-att-col-mark"></span><span class="ap-att-col-name"></span></span>
+                <span class="ap-att-totals ap-att-col-totals">
+                  <span class="ap-att-col-course" title="Course points since day 1">Crs</span>
+                  <span class="ap-att-col-part" title="Participation this class">Part.</span>
+                  <span class="ap-att-col-score" title="Score this class">Score</span>
+                </span>
+              </div>
+              <div id="ap-att-list" class="check-list ap-att-readonly"></div>
             </div>
-            <div id="ap-att-list" class="check-list ap-att-readonly"></div>
+            <div class="ap-att-earlier-veil" id="ap-att-earlier-veil" hidden></div>
+            <button type="button" class="ap-att-earlier" id="ap-att-earlier" hidden></button>
           </div>
           <div class="live-pane-footer live-legacy-control">
             <button type="button" class="secondary track-nav-prev" data-track-nav="prev" disabled>← Prev</button>
@@ -1011,24 +1016,6 @@
         </main>
       </div>
     </div>
-    <dialog id="live-responses-dialog" class="live-responses-dialog" aria-labelledby="live-responses-title">
-      <form method="dialog" class="live-responses-card">
-        <header class="live-responses-head">
-          <div>
-            <p class="hint compact">Active session only</p>
-            <h2 id="live-responses-title">Responses</h2>
-          </div>
-          <button type="submit" class="secondary" aria-label="Close responses" autofocus>×</button>
-        </header>
-        <div id="live-responses-list" class="live-responses-list"></div>
-        <div class="live-responses-actions">
-          <button type="button" data-response-select="answered">+1 Everyone who answered</button>
-          <button type="button" data-response-select="correct">+1 Everyone correct</button>
-          <button type="button" data-response-select="manual">+1 Selected</button>
-          <button type="button" data-response-commit>Award Points</button>
-        </div>
-      </form>
-    </dialog>
     <!-- MCK-185 "Score teams" (body painted by staff_ap.js; teacher only). -->
     <dialog id="rank-score-dialog" class="live-responses-dialog rank-score-dialog" aria-labelledby="rank-score-title"></dialog>
     {% include "partials/question_editor.html" %}

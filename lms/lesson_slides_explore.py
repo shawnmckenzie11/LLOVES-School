@@ -893,11 +893,17 @@ def live_explore_signature(school: Any, session_id: int) -> tuple:
         school: Open school database.
         session_id: ``live_class_sessions.id``.
     """
+    sid = int(session_id)
     with school._lock:
+        session = school.conn.execute(
+            "SELECT class_id, COALESCE(engagement_rev, 0) AS engagement_rev "
+            "FROM live_class_sessions WHERE id = ?",
+            (sid,),
+        ).fetchone()
         items = school.conn.execute(
             "SELECT COUNT(*), MAX(updated_at) FROM live_session_items "
             "WHERE live_session_id = ? AND status = 'closed'",
-            (int(session_id),),
+            (sid,),
         ).fetchone()
         answers = school.conn.execute(
             """
@@ -905,9 +911,24 @@ def live_explore_signature(school: Any, session_id: int) -> tuple:
             INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
             WHERE i.live_session_id = ? AND i.status = 'closed'
             """,
-            (int(session_id),),
+            (sid,),
         ).fetchone()
-    return (tuple(items), tuple(answers), int(getattr(school, "_live_card_gen", 0)))
+        roster = 0
+        rev = 0
+        if session is not None:
+            rev = int(session["engagement_rev"] or 0)
+            row = school.conn.execute(
+                "SELECT COUNT(*) AS n FROM students WHERE class_id = ?",
+                (int(session["class_id"]),),
+            ).fetchone()
+            roster = int(row["n"] if row is not None else 0)
+    return (
+        tuple(items),
+        tuple(answers),
+        int(getattr(school, "_live_card_gen", 0)),
+        rev,
+        roster,
+    )
 
 
 def live_explore_payload(school: Any, session_id: int) -> dict[str, Any]:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -113,6 +114,21 @@ class LiveClassListGridTests(ChallengeHarness):
         rv = self.students["Ava"].get(f"/api/live-sessions/{self.session_id}/class-list-grid")
         self.assertIn(rv.status_code, (302, 401, 403))
 
+    def test_signature_includes_engagement_rev_and_roster(self) -> None:
+        before = explore.live_explore_signature(self.school, self.session_id)
+        self.assertEqual(len(before), 5)
+        self.assertGreater(before[4], 0)
+        first = explore.live_explore_payload(self.school, self.session_id)
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE live_class_sessions SET engagement_rev = COALESCE(engagement_rev, 0) + 1 WHERE id = ?",
+                (self.session_id,),
+            )
+            self.school.conn.commit()
+        self.assertNotEqual(before, explore.live_explore_signature(self.school, self.session_id))
+        again = explore.live_explore_payload(self.school, self.session_id)
+        self.assertIsNot(first, again)
+
 
 class ClassListUiSourceTests(unittest.TestCase):
     """The Class List is read-only: no +1, no Team +1, no Responses & points."""
@@ -129,6 +145,7 @@ class ClassListUiSourceTests(unittest.TestCase):
 
     def test_columns_replace_game_with_participation_and_score(self) -> None:
         self.assertIn("ap-att-col-part", self.html)
+        self.assertIn(">Crs<", self.html)
         self.assertIn("ap-att-col-score", self.html)
         self.assertNotIn("ap-att-col-game", self.html)
         self.assertIn("/class-list-grid", self.js)
@@ -137,11 +154,41 @@ class ClassListUiSourceTests(unittest.TestCase):
         self.assertIn("void syncClassListGrid(true);", self.js)
         adopt = self.js.split("function adoptLiveItemsSnapshot(")[1].split("\nfunction ")[0]
         self.assertIn("void syncClassListGrid();", adopt)
+        close = self.js.split("async function closeLifecycleItem(")[1].split(
+            "async function endLifecycleVoting("
+        )[0]
+        self.assertIn("void syncClassListGrid();", close)
+        self.assertIn("adoptLiveItem(result?.item)", close)
+
+    def test_student_view_uses_neutral_dots_like_hide_key(self) -> None:
+        self.assertIn("hideKeyOn() || studentViewOn()", self.js)
+        start = self.js.index("onChange: () => {")
+        end = self.js.index("},", start)
+        self.assertIn("renderAttendanceList()", self.js[start:end])
+
+    def test_questions_are_newest_first_and_chip_counts_hidden(self) -> None:
+        self.assertIn("classListQuestionOrder", self.js)
+        self.assertIn("+${count} earlier", self.js)
+        self.assertIn("CLASS_LIST_Q_COL_PX = 56", self.js)
+
+    def test_failed_grid_fetch_does_not_retry_every_tick(self) -> None:
+        self.assertIn("classListGrid.sig = sig", self.js)
+        node = STATIC / "class_list_grid.test.mjs"
+        result = subprocess.run(
+            ["node", str(node)],
+            cwd=str(STATIC),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("ok", result.stdout)
 
     def test_poll_never_fetches_the_grid(self) -> None:
         start = self.js.index("async function pollLiveSessionAttendees")
         end = self.js.index("\nasync function ", start + 10)
         self.assertNotIn("class-list-grid", self.js[start:end])
+        self.assertNotIn("syncClassListGrid", self.js[start:end])
 
 
 if __name__ == "__main__":

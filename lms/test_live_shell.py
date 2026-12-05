@@ -525,7 +525,6 @@ class LiveShellTests(unittest.TestCase):
             "live-teams-start",
             "live-redo-groups",
             "live-hide-absent",
-            "live-responses-dialog",
             "ap-teams-rename",
             "ap-teams-next",
             "ap-meet-start",
@@ -565,14 +564,14 @@ class LiveShellTests(unittest.TestCase):
         self.assertIn(">Close<", html)
         self.assertIn(">Whiteboard<", html)
         self.assertNotIn(">Canvas<", html)
-        self.assertIn('data-response-select="answered"', html)
-        self.assertIn('data-response-select="correct"', html)
-        self.assertIn("data-response-commit", html)
-        self.assertIn(">Award Points<", html)
+        self.assertNotIn('data-response-select="answered"', html)
+        self.assertNotIn('data-response-select="correct"', html)
+        self.assertNotIn("data-response-commit", html)
+        self.assertNotIn(">Award Points<", html)
         self.assertNotIn("data-response-award", html)
         js = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
-        self.assertIn("function applyQuestionResponseSelection(", js)
-        self.assertIn("button[data-response-commit]", js)
+        self.assertNotIn("function applyQuestionResponseSelection(", js)
+        self.assertNotIn("button[data-response-commit]", js)
         self.assertIn("replace: true", js)
         for field in (
             "groups_configured",
@@ -704,22 +703,16 @@ class LiveShellTests(unittest.TestCase):
         self.assertIn("publish_mode: publishMode", publish_fn)
         self.assertNotIn("show_live_results", publish_fn)
 
-    def test_keyed_numeric_enables_select_correct(self) -> None:
-        """Staff JS enables Select correct when a numeric card has a singular key."""
+    def test_keyed_numeric_has_singular_key_helper(self) -> None:
+        """Staff JS still knows when a numeric card has a singular key."""
 
         js = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
         self.assertIn("function liveQuestionHasSingularKey(", js)
-        self.assertNotIn('correct.disabled = questionType !== "mc"', js)
-        open_fn = js.split("async function openQuestionResponses(")[1].split(
-            "function paintQuestionArtifact("
-        )[0]
-        self.assertIn("Boolean(hasAnswerKey)", open_fn)
-        self.assertIn("questionType === \"mc\"", open_fn)
-        self.assertIn("row.correct != null", open_fn)
+        self.assertNotIn("async function openQuestionResponses(", js)
         helper = js.split("function liveQuestionHasSingularKey(")[0].rsplit(
             "/**", 1
         )[-1] + js.split("function liveQuestionHasSingularKey(")[1].split(
-            "async function openQuestionResponses("
+            "function paintQuestionArtifact("
         )[0]
         self.assertIn("correct_answer", helper)
         self.assertIn("keyless numeric", helper)
@@ -799,7 +792,7 @@ class LiveShellTests(unittest.TestCase):
         self.assertNotIn("--live-left-min: 140px", css)
         self.assertNotIn("minmax(var(--live-left-min), 15%)", css)
         self.assertNotIn("body.staff-shell #team-assign-pane {\n  grid-column: 1 / -1;", css)
-        self.assertIn("repeat(var(--ap-q-n, 0), 1.15rem)", css)
+        self.assertIn("repeat(var(--ap-q-n, 0), var(--ap-q-col))", css)
 
     def test_beat1_geometry_locks_three_rows_and_stretch(self) -> None:
         """Beat 1: header / height-capped OptionsStrip / Left|Right stretch."""
@@ -2047,7 +2040,8 @@ class LiveShellTests(unittest.TestCase):
         js = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
         css = (LMS_DIR / "static" / "staff-shell.css").read_text(encoding="utf-8")
         self.assertIn('id="ap-att-cols"', html)
-        self.assertIn(">Course<", html)
+        self.assertIn(">Crs<", html)
+        self.assertIn("Course points since day 1", html)
         self.assertIn(">Part.<", html)
         self.assertIn("Participation this class", html)
         self.assertIn(">Score<", html)

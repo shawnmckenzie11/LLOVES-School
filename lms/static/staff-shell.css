@@ -3399,8 +3399,9 @@ body.staff-shell.course-live #class-list-pane.class-list-drawer {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  width: clamp(220px, 24vw, 320px);
-  max-width: min(320px, calc(100vw - 1.25rem));
+  /* MCK-610: 3×56px question columns, '+N earlier' chip, and Crs/Part./Score. */
+  width: 540px;
+  max-width: min(540px, calc(100vw - 1.25rem));
   margin: 0;
   padding: 0.45rem 0.55rem 0.65rem;
   background: var(--live-pane-bg, #fff);
@@ -5471,8 +5472,34 @@ body.staff-shell .track-live-root .ap-att-mood {
   font-size: 1.15rem;
   justify-self: end;
 }
-/* MCK-610: name, one column per closed question, Course, Participation, Score.
-   The wrapper scrolls both axes; Course, Part. and Score stick to the right. */
+/* MCK-610: newest-first 56px question columns, sticky name and Crs/Part./Score,
+   '+N earlier' chip in the last header slot. */
+body.staff-shell #class-list-pane {
+  --ap-q-col: 56px;
+  --ap-chip-w: 72px;
+  --ap-left-w: 88px;
+  --ap-crs-w: 36px;
+  --ap-part-w: 52px;
+  --ap-score-w: 48px;
+  --ap-right-gap: 8px;
+  --ap-right-w: calc(var(--ap-crs-w) + var(--ap-part-w) + var(--ap-score-w) + 2 * var(--ap-right-gap));
+  --ap-row-h: 44px;
+  --ap-row-font: 18px;
+  padding: 0.4rem 0.5rem 0.45rem;
+}
+@media (max-height: 700px) {
+  body.staff-shell #class-list-pane {
+    --ap-row-h: 36px;
+    --ap-row-font: 16px;
+  }
+}
+body.staff-shell #class-list-pane .ap-att-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 body.staff-shell #class-list-pane .ap-att-scroll {
   flex: 1 1 auto;
   min-height: 0;
@@ -5482,11 +5509,12 @@ body.staff-shell #class-list-pane .ap-att-cols,
 body.staff-shell #class-list-pane .ap-att-row {
   display: grid;
   grid-template-columns:
-    1.1rem minmax(3.6rem, 1fr) repeat(var(--ap-q-n, 0), 1.15rem)
-    2.4rem 2.2rem 2rem;
-  gap: 0.25rem 0.2rem;
-  align-items: baseline;
-  min-width: calc(12.4rem + var(--ap-q-n, 0) * 1.35rem);
+    var(--ap-left-w)
+    repeat(var(--ap-q-n, 0), var(--ap-q-col))
+    var(--ap-right-w);
+  column-gap: 8px;
+  align-items: center;
+  min-width: calc(var(--ap-left-w) + var(--ap-q-n, 0) * var(--ap-q-col) + var(--ap-right-w) + 16px);
   padding-right: 0;
 }
 body.staff-shell #class-list-pane .ap-att-cols {
@@ -5494,45 +5522,9 @@ body.staff-shell #class-list-pane .ap-att-cols {
   top: 0;
   z-index: 3;
   background: #f8fafc;
-}
-body.staff-shell #class-list-pane .ap-att-course,
-body.staff-shell #class-list-pane .ap-att-col-course,
-body.staff-shell #class-list-pane .ap-att-part,
-body.staff-shell #class-list-pane .ap-att-col-part,
-body.staff-shell #class-list-pane .ap-att-score,
-body.staff-shell #class-list-pane .ap-att-col-score {
-  position: sticky;
-  z-index: 2;
-  background: #f8fafc;
-  box-shadow: -0.2rem 0 0 #f8fafc;
-}
-body.staff-shell #class-list-pane .ap-att-score,
-body.staff-shell #class-list-pane .ap-att-col-score { right: 0; }
-body.staff-shell #class-list-pane .ap-att-part,
-body.staff-shell #class-list-pane .ap-att-col-part { right: 2.2rem; }
-body.staff-shell #class-list-pane .ap-att-course,
-body.staff-shell #class-list-pane .ap-att-col-course { right: 4.6rem; }
-body.staff-shell #class-list-pane .ap-att-part,
-body.staff-shell #class-list-pane .ap-att-col-part {
-  text-align: left;
-}
-body.staff-shell #class-list-pane .ap-att-score,
-body.staff-shell #class-list-pane .ap-att-col-score,
-body.staff-shell #class-list-pane .ap-att-col-course {
-  text-align: right;
-}
-body.staff-shell #class-list-pane .ap-att-q,
-body.staff-shell #class-list-pane .ap-att-col-q {
-  text-align: center;
-  font-size: 0.72rem;
-}
-body.staff-shell #class-list-pane .ap-att-q.is-right { color: #0f766e; font-weight: 700; }
-body.staff-shell #class-list-pane .ap-att-q.is-wrong { color: #b91c1c; font-weight: 700; }
-body.staff-shell #class-list-pane .ap-att-q.is-in { color: #475569; }
-body.staff-shell #class-list-pane .ap-att-q.is-missed { color: #94a3b8; }
-body.staff-shell #class-list-pane .ap-att-cols {
-  padding: 0 0 0.2rem 0.15rem;
-  font-size: 0.68rem;
+  min-height: var(--ap-row-h);
+  padding: 0 0 0.08rem 0;
+  font-size: 0.7rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -5544,13 +5536,64 @@ body.staff-shell #class-list-pane .ap-att-cols[hidden] {
 body.staff-shell #class-list-pane .ap-att-cols[data-show-team="0"] .ap-att-col-team {
   display: none;
 }
+body.staff-shell #class-list-pane .ap-att-who,
+body.staff-shell #class-list-pane .ap-att-col-who {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  min-height: var(--ap-row-h);
+  padding-right: 0.2rem;
+  background: #fff;
+}
+body.staff-shell #class-list-pane .ap-att-col-who {
+  background: #f8fafc;
+}
+body.staff-shell #class-list-pane .ap-att-totals,
+body.staff-shell #class-list-pane .ap-att-col-totals {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: var(--ap-crs-w) var(--ap-part-w) var(--ap-score-w);
+  column-gap: var(--ap-right-gap);
+  justify-items: end;
+  align-items: center;
+  min-height: var(--ap-row-h);
+  background: #fff;
+  box-shadow: -8px 0 8px #fff;
+}
+body.staff-shell #class-list-pane .ap-att-col-totals {
+  background: #f8fafc;
+  box-shadow: -8px 0 8px #f8fafc;
+}
+body.staff-shell #class-list-pane .ap-att-course,
+body.staff-shell #class-list-pane .ap-att-part,
+body.staff-shell #class-list-pane .ap-att-score,
+body.staff-shell #class-list-pane .ap-att-col-course,
+body.staff-shell #class-list-pane .ap-att-col-part,
+body.staff-shell #class-list-pane .ap-att-col-score {
+  width: 100%;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+body.staff-shell #class-list-pane .ap-att-q,
+body.staff-shell #class-list-pane .ap-att-col-q {
+  text-align: center;
+  font-size: var(--ap-row-font);
+}
+body.staff-shell #class-list-pane .ap-att-q.is-right { color: #0f766e; font-weight: 700; }
+body.staff-shell #class-list-pane .ap-att-q.is-wrong { color: #b91c1c; font-weight: 700; }
+body.staff-shell #class-list-pane .ap-att-q.is-in { color: #475569; }
+body.staff-shell #class-list-pane .ap-att-q.is-missed { color: #94a3b8; }
 body.staff-shell #class-list-pane .ap-att-course,
 body.staff-shell #class-list-pane .ap-att-part,
 body.staff-shell #class-list-pane .ap-att-score,
 body.staff-shell #class-list-pane .ap-att-team {
-  font-size: 0.78rem;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
+  font-size: var(--ap-row-font);
   color: #1e293b;
   font-weight: 650;
 }
@@ -5560,8 +5603,33 @@ body.staff-shell #class-list-pane .ap-att-team {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-body.staff-shell #class-list-pane {
-  padding: 0.4rem 0.5rem 0.45rem;
+body.staff-shell #class-list-pane .ap-att-earlier-veil {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: var(--ap-chip-w);
+  background: #fff;
+  z-index: 4;
+  pointer-events: none;
+}
+body.staff-shell #class-list-pane .ap-att-earlier {
+  position: absolute;
+  top: 0;
+  width: var(--ap-chip-w);
+  height: var(--ap-row-h);
+  z-index: 5;
+  margin: 0;
+  padding: 0 0.2rem;
+  border: 0;
+  border-radius: 999px;
+  background: #e8eef5;
+  color: #334155;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0;
+  line-height: 1.15;
+  text-transform: none;
+  cursor: pointer;
 }
 body.staff-shell #class-list-pane #ap-panel-att {
   flex: 1 1 auto;
@@ -5615,41 +5683,36 @@ body.staff-shell #class-list-pane #ap-att-list {
 }
 body.staff-shell #class-list-pane .ap-att-readonly .ap-att-row,
 body.staff-shell #class-list-pane .ap-att-row {
-  min-height: 1.35rem;
+  min-height: var(--ap-row-h);
   margin: 0;
-  padding: 0.05rem 0 0.05rem 0.2rem;
+  padding: 0;
   border: 0;
   border-radius: 0;
   border-bottom: 1px solid #e2e8f0;
   background: transparent;
   align-items: center;
+  font-size: var(--ap-row-font);
 }
 body.staff-shell #class-list-pane .ap-att-row.is-present,
 body.staff-shell #class-list-pane .ap-att-row.is-guest {
   background: transparent;
 }
 body.staff-shell #class-list-pane .ap-att-name {
-  font-size: 0.78rem;
+  font-size: var(--ap-row-font);
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-body.staff-shell #class-list-pane .ap-att-course,
-body.staff-shell #class-list-pane .ap-att-part,
-body.staff-shell #class-list-pane .ap-att-score,
-body.staff-shell #class-list-pane .ap-att-team {
-  font-size: 0.72rem;
-}
 body.staff-shell #class-list-pane .ap-att-check {
-  font-size: 0.72rem;
+  flex: 0 0 1.1rem;
+  width: 1.1rem;
+  font-size: var(--ap-row-font);
   line-height: 1;
+  text-align: center;
 }
-body.staff-shell #class-list-pane .ap-att-cols {
-  padding: 0 0 0.08rem 0.2rem;
-  font-size: 0.62rem;
-}
+
 body.staff-shell .ap-choice-stack {
   display: flex;
   flex-direction: column;

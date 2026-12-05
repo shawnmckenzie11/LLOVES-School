@@ -113,6 +113,10 @@ if (maskName("+1 Maple", pairs, guests) !== "+1 Student 3") fail("score pop");
 const page = h("body", {},
   h("div", { class: "ap-att-row" },
     h("span", { class: "ap-att-name", title: "Ava" }, "Ava"),
+    h("span", { class: "ap-att-q is-right", title: "Q1" }, "✓"),
+    h("span", { class: "ap-att-q is-wrong", title: "Q2" }, "✗"),
+    h("span", { class: "ap-att-q is-in", title: "Q3" }, "•"),
+    h("span", { class: "ap-att-q is-missed", title: "Q4" }, "–"),
     h("span", { class: "ap-att-course", title: "Course" }, "4"),
     h("span", { class: "ap-att-part", title: "Participation" }, "2/3"),
     h("span", { class: "ap-att-score", title: "Score" }, "1/2"),
@@ -142,6 +146,11 @@ const page = h("body", {},
   h("p", { class: "hint" }, "3 answers"));
 applyMask(page, pairs, guests);
 const q = (sel) => page.querySelectorAll(sel);
+const marks = q(".ap-att-q");
+if (marks[0].textContent !== "•" || !marks[0].classes.includes("is-in") || marks[0].classes.includes("is-right")) fail("right mark is a neutral dot");
+if (marks[1].textContent !== "•" || !marks[1].classes.includes("is-in") || marks[1].classes.includes("is-wrong")) fail("wrong mark is a neutral dot");
+if (marks[2].textContent !== "•" || !marks[2].classes.includes("is-in")) fail("already-in mark stays a dot");
+if (marks[3].textContent !== "–" || !marks[3].classes.includes("is-missed")) fail("missed mark stays missed");
 if (q(".ap-att-course")[0].textContent !== MASK) fail("COURSE masked");
 if (q(".ap-att-part")[0].textContent !== MASK) fail("PARTICIPATION masked");
 if (q(".ap-att-score")[0].textContent !== MASK) fail("SCORE masked");
@@ -178,6 +187,10 @@ if (!mem.has(`${STUDENT_VIEW_KEY}-guests-5`) || mem.has(`${STUDENT_VIEW_KEY}-gue
 
 restoreMask();
 if (q(".ap-att-course")[0].textContent !== "4" || q(".ap-att-name")[0].textContent !== "Ava") fail("restore");
+if (marks[0].textContent !== "✓" || !marks[0].classes.includes("is-right")) fail("restore right mark");
+if (marks[1].textContent !== "✗" || !marks[1].classes.includes("is-wrong")) fail("restore wrong mark");
+if (marks[2].textContent !== "•" || !marks[2].classes.includes("is-in")) fail("restore in mark");
+if (marks[3].textContent !== "–" || !marks[3].classes.includes("is-missed")) fail("restore missed mark");
 if (q(".ap-att-name")[0].getAttribute("title") !== "Ava") fail("restore attr");
 if (plus[0].classes.includes(PLUS_MUTED_CLASS) || plus[1].classes.includes(PLUS_MUTED_CLASS)) fail("+1 chips restored");
 if (plus[0].getAttribute("class") !== "ap-att-plus") fail(`student +1 class: ${plus[0].getAttribute("class")}`);
