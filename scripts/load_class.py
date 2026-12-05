@@ -904,6 +904,51 @@ def _phone_can_place(payload: dict[str, Any] | None, item_id: int) -> bool:
     return False
 
 
+def phone_checkin_model() -> dict[str, float]:
+    """Phone check-in pace, read from the client files in this checkout.
+
+    The harness stands in for the phone, so it follows the JS: the safety
+    poll, the heartbeat, and (when the client has them) the quiet backoff
+    and the beat that a fresh ``/state`` replaces. A checkout without the
+    backoff constants gets the old fixed pace.
+
+    Returns:
+        Seconds and counts; ``backoff_after`` of 0 means no backoff.
+    """
+    import re
+
+    def consts(path: Path) -> dict[str, float]:
+        text = path.read_text(encoding="utf-8")
+        return {
+            m.group(1): float(m.group(2))
+            for m in re.finditer(r"(?:export const|var) ([A-Z_]+) = ([0-9.]+);", text)
+        }
+
+    wire = consts(LMS / "static" / "live_news_wire.js")
+    beat = consts(LMS / "static" / "student-live-session.js")
+    return {
+        "stream_s": wire.get("FALLBACK_POLL_MS", 20000) / 1000,
+        "no_stream_s": wire.get("NO_STREAM_POLL_MS", 4000) / 1000,
+        "jitter": 0.2 if "QUIET_POLLS_BEFORE_BACKOFF" in wire else 0.0,
+        "backoff_after": wire.get("QUIET_POLLS_BEFORE_BACKOFF", 0),
+        "growth": wire.get("QUIET_POLL_GROWTH", 1.0),
+        "cap_stream_s": wire.get("QUIET_POLL_CAP_STREAM_MS", 20000) / 1000,
+        "cap_no_stream_s": wire.get("QUIET_POLL_CAP_NO_STREAM_MS", 4000) / 1000,
+        "beat_s": beat.get("HEARTBEAT_MS", 10000) / 1000,
+        "beat_skip_s": beat.get("SKIP_BEAT_AFTER_STATE_MS", 0) / 1000,
+    }
+
+
+def phone_poll_gap_s(model: dict[str, float], stream_up: bool, quiet: int) -> float:
+    """Seconds until the next safety poll, mirroring ``studentFallbackPollMs``."""
+    base = model["stream_s"] if stream_up else model["no_stream_s"]
+    cap = model["cap_stream_s"] if stream_up else model["cap_no_stream_s"]
+    extra = max(0, quiet - int(model["backoff_after"])) if model["backoff_after"] else 0
+    if extra:
+        base = min(max(base, cap), round(base * model["growth"] ** extra, 3))
+    return base * (1 + random.random() * model["jitter"])
+
+
 def start_phone_threads(
     base: str,
     fx: dict[str, Any],
@@ -979,11 +1024,15 @@ def start_phone_threads(
             return
         if body.get("unchanged"):
             rec.add("student_state_unchanged", rv.status_code, ms)
+            st["quiet"] = int(st.get("quiet", 0)) + 1
+            st["state_ok_at"] = time.monotonic()
             return
         if body.get("retry") or body.get("error") == "state unavailable":
             rec.add("student_state_shed", rv.status_code, ms)
             return
         rec.add("student_state_build", rv.status_code, ms, scope=str(sid))
+        st["quiet"] = 0
+        st["state_ok_at"] = time.monotonic()
         if st.get("cause") == "team":
             # A teammate's tap (or this phone's own post-tap resync). The
             # Forward did not ask for this build (MCK-441).
@@ -1104,7 +1153,9 @@ def start_phone_threads(
         # keeps every phone in one second, so a Forward that lands there
         # looks like a class-wide /state even when the postcard did not
         # ask for one.
-        next_fallback = time.monotonic() + random.uniform(0, 20)
+        pace = phone_checkin_model()
+        adaptive = bool(pace["backoff_after"])
+        next_fallback = time.monotonic() + random.uniform(0, pace["stream_s"])
         next_hb = time.monotonic() + random.random() * 2
         hb_out = False
         fetch_state(sess, st)
@@ -1121,19 +1172,31 @@ def start_phone_threads(
                 st["cause"] = "class" if st.pop("want_class", False) else "team"
                 do = True
             elif now >= next_fallback:
-                next_fallback = now + (20 if st.get("stream_up") else 4)
+                if not adaptive:
+                    next_fallback = now + (20 if st.get("stream_up") else 4)
                 st["cause"] = "fallback"
                 do = True
             if do:
+                if adaptive and st["cause"] in ("class", "team"):
+                    st["quiet"] = 0
                 fetch_state(sess, st)
                 if st.get("want"):
                     st["want"] = False
                     st["cause"] = "class" if st.pop("want_class", False) else "team"
+                    st["quiet"] = 0
                     fetch_state(sess, st)
                 st["cause"] = ""
+                if adaptive:
+                    next_fallback = time.monotonic() + phone_poll_gap_s(
+                        pace, bool(st.get("stream_up")), int(st.get("quiet", 0))
+                    )
             if now >= next_hb and not hb_out:
+                next_hb = now + pace["beat_s"]
+                if pace["beat_skip_s"] and now - float(st.get("state_ok_at", 0)) < pace["beat_skip_s"]:
+                    # A /state landed inside the window. It refreshed presence.
+                    time.sleep(0.02)
+                    continue
                 hb_out = True
-                next_hb = now + 10
 
                 def beat(flag: dict[str, bool] = {"on": True}) -> None:
                     """One heartbeat. A slow beat blocks the next one."""

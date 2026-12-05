@@ -10,7 +10,11 @@
     return;
   }
 
-  var HEARTBEAT_MS = 10000;
+  // The state poll refreshes presence too, and a student counts as gone
+  // after 90 s (LIVE_HEARTBEAT_STALE_SECONDS). A beat goes out every 30 s,
+  // unless a /state landed inside that window (MCK-620).
+  var HEARTBEAT_MS = 30000;
+  var SKIP_BEAT_AFTER_STATE_MS = 30000;
   var heartbeatInFlight = false;
 
   /**
@@ -83,9 +87,21 @@
     }
   }
 
+  /**
+   * Timer beat: skipped when a /state landed inside the window, since the
+   * state route refreshes presence too. Retry, pageshow and visibility
+   * events call ``sendHeartbeat`` directly and always beat.
+   */
+  function sendTimerBeat() {
+    if (Date.now() - Number(window.__llovesLastStateOkAt || 0) < SKIP_BEAT_AFTER_STATE_MS) {
+      return;
+    }
+    sendHeartbeat();
+  }
+
   document.addEventListener("lloves-live-retry", sendHeartbeat);
   sendHeartbeat();
-  window.setInterval(sendHeartbeat, HEARTBEAT_MS);
+  window.setInterval(sendTimerBeat, HEARTBEAT_MS);
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible") {
       sendHeartbeat();

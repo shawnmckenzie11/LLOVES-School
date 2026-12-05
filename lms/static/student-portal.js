@@ -65,6 +65,7 @@ import { draftFailureNote, groupFlowReplySkipsResync } from "/static/phone_save.
 import {
   CATCHING_UP_COPY,
   connectLiveNewsWire,
+  createQuietStreak,
   newsStateDelayMs,
   newsStreamOpen,
   studentFallbackPollMs,
@@ -672,6 +673,8 @@ let studentPollQueued = false;
 let studentPollTimer = 0;
 /** Automatic delay after busy/503. ``0`` keeps the slow fallback poll. */
 let studentBackoffMs = 0;
+/** Unchanged /state polls in a row (MCK-620). Any change resets it. */
+const studentQuiet = createQuietStreak();
 /** Consecutive fast /state polls for MCK-596 reset. */
 let studentFastStreak = 0;
 /** Epoch ms when live data went stale (backoff/slow/busy). ``0`` when fresh. */
@@ -7962,6 +7965,7 @@ function applySurfaceShow(event) {
  * Thirty phones do not share one instant. A timer already waiting is kept.
  */
 function scheduleNewsState() {
+  studentQuiet.change();
   if (studentNewsTimer) return;
   studentNewsTimer = window.setTimeout(() => {
     studentNewsTimer = 0;
@@ -8151,7 +8155,7 @@ function scheduleStudentPoll() {
   // Healthy delays are jittered so shed tabs do not re-align (MCK-88).
   const ms = scheduledPollDelayMs(
     studentBackoffMs,
-    studentFallbackPollMs(studentNewsWire, studentSessionIsOver)
+    studentFallbackPollMs(studentNewsWire, studentSessionIsOver, Math.random(), studentQuiet.count)
   );
   studentPollTimer = window.setTimeout(() => {
     studentPollTimer = 0;
@@ -8172,6 +8176,7 @@ function reissueStudentStateOnce() {
   }
   lastStudentManualRetryAt = now;
   studentBackoffMs = 0;
+  studentQuiet.change();
   studentManualRetry = true;
   if (studentPollInFlight) {
     if (studentStateAbort) {
@@ -8301,6 +8306,9 @@ async function tick() {
       noteStudentPollBusy(retryAfterMs);
       return;
     }
+    // The state route also refreshes presence, so the heartbeat can skip a
+    // beat that a fresh /state already covered (student-live-session.js).
+    window.__llovesLastStateOkAt = Date.now();
     if (!shouldApplyLiveSnapshot(data, lastStateSeq < 0 ? 0 : lastStateSeq)) {
       noteStudentPollRtt(pollRttMs);
       markStudentLiveFrameFresh();
@@ -8308,6 +8316,7 @@ async function tick() {
       return;
     }
     if (data.unchanged) {
+      studentQuiet.quiet();
       studentNewsTries = 0;
       if (data.stamp) lastPollStamp = String(data.stamp);
       if (data.engagement_rev != null) adoptPolledEngagementRev(data);
@@ -8358,6 +8367,7 @@ async function tick() {
     if (data.tally_touch != null) lastTallyTouch = String(data.tally_touch);
     seedTallyTouchOptIn(data);
     studentNewsTries = 0;
+    studentQuiet.change();
     studentSessionIsOver = studentSessionOver(data);
     if (data.live_session_id && data.status !== "ended") {
       ensureStudentNewsWire(data.live_session_id);

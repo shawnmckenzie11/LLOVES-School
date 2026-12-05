@@ -66,6 +66,53 @@ export function studentSessionOver(payload) {
 export const STUDENT_POLL_JITTER = 0.2;
 
 /**
+ * Minimal check-ins (MCK-620). While nothing changes, the safety poll
+ * stretches: after ``QUIET_POLLS_BEFORE_BACKOFF`` unchanged polls in a row
+ * each gap grows 1.5x up to a cap. Any change snaps it back to the base
+ * pace: a full build, a pushed postcard, a manual Retry. A tab with an open
+ * stream hears every change, so its cap is a minute. A tab with no stream
+ * hears nothing, so its cap stays near the old pace.
+ */
+export const QUIET_POLLS_BEFORE_BACKOFF = 2;
+export const QUIET_POLL_GROWTH = 1.5;
+export const QUIET_POLL_CAP_STREAM_MS = 60000;
+export const QUIET_POLL_CAP_NO_STREAM_MS = 8000;
+export const QUIET_POLL_CAP_OVER_MS = 60000;
+
+/**
+ * Counter for unchanged polls in a row. ``quiet`` adds one; ``change``
+ * (a full build, a postcard, a manual Retry) snaps it back to zero.
+ * @returns {{readonly count: number, quiet: () => void, change: () => void}}
+ */
+export function createQuietStreak() {
+  let count = 0;
+  return {
+    get count() {
+      return count;
+    },
+    quiet() {
+      count += 1;
+    },
+    change() {
+      count = 0;
+    },
+  };
+}
+
+/**
+ * Base poll gap after ``streak`` unchanged polls in a row.
+ * @param {number} base Healthy gap before any backoff (ms).
+ * @param {number} cap Longest allowed base gap (ms).
+ * @param {number} streak Unchanged polls since the last change.
+ * @returns {number}
+ */
+export function quietPollBaseMs(base, cap, streak) {
+  const extra = Math.max(0, Math.floor(Number(streak) || 0) - QUIET_POLLS_BEFORE_BACKOFF);
+  if (extra === 0) return base;
+  return Math.min(Math.max(base, cap), Math.round(base * QUIET_POLL_GROWTH ** extra));
+}
+
+/**
  * Healthy student fallback delay, jittered so shed tabs that stalled
  * together do not re-align into bursts (MCK-88 L1).
  * Over: ``ENDED_POLL_MS``. Otherwise the stream-aware ``fallbackPollMs``.
@@ -77,10 +124,16 @@ export const STUDENT_POLL_JITTER = 0.2;
  * @param {{hasStream?: () => boolean}|null|undefined} wire
  * @param {boolean} over ``studentSessionOver`` of the last full body.
  * @param {number} [rand] ``Math.random()`` stand-in for tests.
+ * @param {number} [streak] Unchanged polls in a row; 0 keeps the base pace.
  * @returns {number}
  */
-export function studentFallbackPollMs(wire, over, rand = Math.random()) {
-  const base = over ? ENDED_POLL_MS : fallbackPollMs(wire);
+export function studentFallbackPollMs(wire, over, rand = Math.random(), streak = 0) {
+  const cap = over
+    ? QUIET_POLL_CAP_OVER_MS
+    : newsStreamOpen(wire)
+      ? QUIET_POLL_CAP_STREAM_MS
+      : QUIET_POLL_CAP_NO_STREAM_MS;
+  const base = quietPollBaseMs(over ? ENDED_POLL_MS : fallbackPollMs(wire), cap, streak);
   const unit = Math.min(1, Math.max(0, Number(rand) || 0));
   return base + Math.round(unit * base * STUDENT_POLL_JITTER);
 }
