@@ -24,7 +24,9 @@ from live_class_packs import (  # noqa: E402
     live_class_registry,
 )
 from student_live_build_cache import (  # noqa: E402
+    begin_student_live_build,
     clear_live_session_row_memo,
+    end_student_live_build,
     clear_student_shared_cache,
     get_memoized_live_session_row,
     shared_cache_stats,
@@ -199,6 +201,26 @@ class Mck620LiveCpuTests(unittest.TestCase):
             second = self.school.get_live_session(self.session_id)
             assert second is not None
             self.assertEqual((second.get("teacher_state") or {}).get("stage"), "play")
+
+    def test_teacher_state_write_clears_the_student_build_teacher_memo(self) -> None:
+        """_write_teacher_state drops the in-build teacher blob (MCK-599 memo).
+
+        ``invalidate_student_live_shared_slices`` clears the session-row and
+        attendee memos too, but only ``invalidate_teacher_state`` resets the
+        teacher blob held by an open student build. Prime that blob, write,
+        and read again: a stale blob would keep the old stage.
+        """
+        begin_student_live_build(self.session_id, self.class_id)
+        try:
+            primed = self.school.live_session_teacher_state_payload(self.session_id)
+            self.assertNotEqual(primed.get("stage"), "play")
+            stored = dict(self.school._stored_teacher_state_dict(self.session_id))
+            stored["stage"] = "play"
+            self.school._write_teacher_state(self.session_id, stored)
+            fresh = self.school.live_session_teacher_state_payload(self.session_id)
+            self.assertEqual(fresh.get("stage"), "play")
+        finally:
+            end_student_live_build()
 
     def _class_view_audit_count(self) -> int:
         """How many student.record.view rows this teacher has for the class."""
