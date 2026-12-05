@@ -7152,6 +7152,25 @@ def register_live(app, school, shared):
             return jsonify({"ok": False, "error": str(exc)}), exc.status
         return _explore_reply(payload)
 
+    @bp.route("/api/live-sessions/<int:session_id>/class-list-grid")
+    @login_required
+    def api_live_class_list_grid(session_id: int):
+        """MCK-610: read-only live Explore grid for the teacher's Class List.
+
+        Fetched when a question closes and when the Class List opens, never
+        from the 2-4 s /state poll. Cached by item and response revision.
+        """
+        from lesson_slides_explore import ExploreError, live_explore_payload
+
+        _row, error = _active_owned_live_session(session_id)
+        if error is not None:
+            return error
+        try:
+            payload = live_explore_payload(school, session_id)
+        except ExploreError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), exc.status
+        return _explore_reply(payload)
+
     @bp.route(
         "/api/classes/<int:class_id>/lesson-slides/explore/cell",
         methods=["POST", "DELETE"],

@@ -78,7 +78,7 @@ class StudentViewTests(unittest.TestCase):
     def test_points_and_name_selectors(self) -> None:
         """Gate HIGH/LOW: COURSE/GAME are masked; names only in name elements."""
         js = (LMS_DIR / "static" / "student_view.js").read_text(encoding="utf-8")
-        for sel in ('".ap-att-course"', '".ap-att-game"', '".live-response-points"'):
+        for sel in ('".ap-att-course"', '".ap-att-part"', '".ap-att-score"', '".live-response-points"'):
             self.assertIn(sel, js)
         self.assertIn("export const NAME_SELECTOR", js)
         self.assertNotIn("createTreeWalker(root", js)

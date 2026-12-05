@@ -622,6 +622,29 @@ def _live_session_ids_for_run(school: Any, class_id: int, run_key: str) -> list[
     return [int(row["id"]) for row in rows]
 
 
+def live_chip_participation_totals(
+    school: Any, class_id: int, live_session_id: int, student_id: int
+) -> tuple[float, int]:
+    """In-class chip for one student on one live session: individual plus group.
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        live_session_id: ``live_class_sessions.id``.
+        student_id: Roster id.
+
+    Returns:
+        ``(earned, offered)`` from the same card the student's phone shows.
+    """
+    card = school._live_student_card(int(class_id), int(live_session_id), int(student_id))
+    earned, offered = _parse_tier1_parts(str(card.get("tier1") or "0/0"))
+    if card.get("group_activity"):
+        ge, go = _parse_tier1_parts(str(card.get("group_engagement") or "0/0"))
+        earned += ge
+        offered += go
+    return earned, offered
+
+
 def run_chip_participation_totals(
     school: Any, class_id: int, run_key: str, student_id: int
 ) -> tuple[float, int] | None:
@@ -649,12 +672,7 @@ def run_chip_participation_totals(
     cid = int(class_id)
     best: tuple[float, int] | None = None
     for live_session_id in session_ids:
-        card = school._live_student_card(cid, live_session_id, sid)
-        earned, offered = _parse_tier1_parts(str(card.get("tier1") or "0/0"))
-        if card.get("group_activity"):
-            ge, go = _parse_tier1_parts(str(card.get("group_engagement") or "0/0"))
-            earned += ge
-            offered += go
+        earned, offered = live_chip_participation_totals(school, cid, live_session_id, sid)
         if best is None or offered > best[1] or (offered == best[1] and earned > best[0]):
             best = (earned, offered)
     return best if best is not None else (0.0, 0)
@@ -854,6 +872,188 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
             }
         )
     return {"ok": True, "run_key": str(run_key), "questions": questions, "students": rows}
+
+
+def live_closed_questions(school: Any, session_id: int) -> list[dict[str, Any]]:
+    """Closed individual graded questions of a live session, oldest first.
+
+    Same picks as the End capture: individual publish and response mode, no
+    vote source, and ``participation_grade`` not 0. The payload is the
+    prompt's when it has one, else the playlist item's.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+
+    Returns:
+        ``_question_row`` dicts, each with ``prompt_id`` added.
+    """
+    with school._lock:
+        rows = school.conn.execute(
+            """
+            SELECT i.placement_key, i.item_json, i.prompt_id, i.published_at,
+                   pr.payload, COALESCE(pr.kind, '') AS kind
+            FROM live_session_items i
+            LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
+            WHERE i.live_session_id = ? AND i.status = 'closed'
+              AND i.published_at IS NOT NULL AND i.prompt_id IS NOT NULL
+              AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
+              AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
+            ORDER BY i.published_at, i.id
+            """,
+            (int(session_id),),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        raw = row["payload"] if str(row["payload"] or "").strip() not in ("", "{}") else row["item_json"]
+        payload = _loads(raw)
+        if isinstance(payload.get("vote_source"), dict):
+            continue
+        if payload.get("participation_grade", 1) == 0:
+            continue
+        question = _question_row(
+            question_key=f"item:{row['placement_key']}",
+            item_json=str(raw or "{}"),
+            prompt_kind=str(row["kind"] or ""),
+            offered_at=str(row["published_at"] or ""),
+            record_only=False,
+        )
+        question["prompt_id"] = int(row["prompt_id"])
+        out.append(question)
+    return out
+
+
+def live_explore_signature(school: Any, session_id: int) -> tuple:
+    """Cheap revision of everything the live grid reads, for caching.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+    """
+    sid = int(session_id)
+    with school._lock:
+        session = school.conn.execute(
+            "SELECT class_id, COALESCE(engagement_rev, 0) AS engagement_rev "
+            "FROM live_class_sessions WHERE id = ?",
+            (sid,),
+        ).fetchone()
+        items = school.conn.execute(
+            "SELECT COUNT(*), MAX(updated_at) FROM live_session_items "
+            "WHERE live_session_id = ? AND status = 'closed'",
+            (sid,),
+        ).fetchone()
+        answers = school.conn.execute(
+            """
+            SELECT COUNT(*), MAX(r.updated_at) FROM live_session_responses r
+            INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
+            WHERE i.live_session_id = ? AND i.status = 'closed'
+            """,
+            (sid,),
+        ).fetchone()
+        roster = 0
+        rev = 0
+        if session is not None:
+            rev = int(session["engagement_rev"] or 0)
+            row = school.conn.execute(
+                "SELECT COUNT(*) AS n FROM students WHERE class_id = ?",
+                (int(session["class_id"]),),
+            ).fetchone()
+            roster = int(row["n"] if row is not None else 0)
+    return (
+        tuple(items),
+        tuple(answers),
+        int(getattr(school, "_live_card_gen", 0)),
+        rev,
+        roster,
+    )
+
+
+def live_explore_payload(school: Any, session_id: int) -> dict[str, Any]:
+    """Read-only live version of the Explore grid for one active session.
+
+    Columns are the closed individual questions. Cells, ``auto_correct`` and
+    Score use the Explore code on live responses. Participation is the same
+    in-class chip Explore shows for the run. Cached by ``live_explore_signature``.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+
+    Returns:
+        ``{ok, session_id, questions, students}`` shaped like ``explore_payload``
+        without answer text, boards, or edit flags.
+    """
+    sid = int(session_id)
+    sig = live_explore_signature(school, sid)
+    cache = school.__dict__.setdefault("_live_explore_cache", {})
+    hit = cache.get(sid)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    with school._lock:
+        session = school.conn.execute(
+            "SELECT class_id FROM live_class_sessions WHERE id = ?", (sid,)
+        ).fetchone()
+    if session is None:
+        raise ExploreError("Session not found", 404)
+    cid = int(session["class_id"])
+    qs = live_closed_questions(school, sid)
+    answers: dict[tuple[int, int], dict[str, Any]] = {}
+    if qs:
+        marks = ",".join("?" * len(qs))
+        with school._lock:
+            rows = school.conn.execute(
+                f"""
+                SELECT student_id, prompt_id, response_json FROM live_session_responses
+                WHERE prompt_id IN ({marks}) AND student_id IS NOT NULL
+                """,
+                [q["prompt_id"] for q in qs],
+            ).fetchall()
+        for row in rows:
+            answers[(int(row["student_id"]), int(row["prompt_id"]))] = _loads(row["response_json"])
+    ids = set(school.present_student_ids_for_live_class(cid, session_id=sid))
+    ids |= {student for student, _ in answers}
+    from participation_real_students import exclude_participation_answer_student_ids
+
+    names = school._student_display_names(cid)
+    keep = sorted(
+        (ids & set(names)) - set(exclude_participation_answer_student_ids(cid, school)),
+        key=lambda s: (names.get(s, "").casefold(), s),
+    )
+    students: list[dict[str, Any]] = []
+    for student in keep:
+        cells: list[dict[str, Any]] = []
+        score_n = score_of = 0
+        for q in qs:
+            answer = answers.get((student, q["prompt_id"]))
+            correct = auto_correct(q["bucket"], q["_payload"], answer)
+            if correct is not None:
+                score_of += 1
+                score_n += int(correct)
+            cells.append({"participated": answer is not None, "correct": correct})
+        part_n, part_of = live_chip_participation_totals(school, cid, sid, student)
+        students.append(
+            {
+                "student_id": student,
+                "cells": cells,
+                "participation": {"n": part_n, "of": part_of},
+                "score": {"n": score_n, "of": score_of},
+            }
+        )
+    questions = [
+        {
+            "question_key": q["question_key"],
+            "number": number,
+            "bucket": q["bucket"],
+            "stem": q["stem"],
+            "has_correct": q["has_correct"],
+        }
+        for number, q in enumerate(qs, start=1)
+    ]
+    payload = {"ok": True, "session_id": sid, "questions": questions, "students": students}
+    if len(cache) > 8:
+        cache.clear()
+    cache[sid] = (sig, payload)
+    return payload
 
 
 def _flag(value: Any) -> int | None:

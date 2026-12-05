@@ -455,22 +455,17 @@ class GroupQuestionTests(unittest.TestCase):
         self.assertEqual(other["eligible_count"], 1)
         self.assertNotEqual(before_seq, after["response_seq"])
 
-    def test_responses_dialog_follows_hide_key(self) -> None:
-        """Gate MED-1: Hide key also hides marks and +1 Everyone correct."""
+    def test_responses_dialog_is_removed_from_the_client(self) -> None:
+        """The Responses dialog is gone; Hide key still covers the Questions list."""
 
         staff = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
         apply = staff.split("function applyHideKey()")[1].split("\n}\n")[0]
-        self.assertIn('$("live-responses-dialog")', apply)
-        self.assertIn('[data-response-select="correct"]', apply)
-        self.assertIn("correct.hidden = on", apply)
-        self.assertIn("paintQuestionResponses(lastResponseRows, true)", apply)
-        paint = staff.split("function paintQuestionResponses(")[1].split("\n}\n")[0]
-        self.assertIn("const keyHidden = hideKeyOn();", paint)
-        self.assertIn('keyHidden ? "Answered"', paint)
-        opener = staff.split("paintQuestionResponses(result.responses);")[1].split("\n}\n")[0]
-        self.assertIn("correct.hidden = hideKeyOn();", opener)
-        css = (LMS_DIR / "static" / "staff-shell.css").read_text(encoding="utf-8")
-        self.assertIn(".live-responses-actions [hidden]", css)
+        self.assertNotIn("live-responses-dialog", apply)
+        self.assertNotIn("paintQuestionResponses", staff)
+        self.assertIn('classList.toggle("is-key-hidden", on)', apply)
+        html = (LMS_DIR / "templates" / "staff" / "course.html").read_text(encoding="utf-8")
+        self.assertNotIn('id="live-responses-dialog"', html)
+        self.assertIn('id="rank-score-dialog"', html)
 
     def test_waiting_names_are_unambiguous(self) -> None:
         """Gate LOW-3: unique first names shorten; twins and emoji stay full."""
