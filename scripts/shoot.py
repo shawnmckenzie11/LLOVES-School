@@ -8024,6 +8024,195 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
     return written
 
 
+def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
+    """MCK-618: Formative editor points, teacher Approve & send, student 390.
+
+    One seeded live class: Maple submits a Formative board worth 3. The draft
+    row is a fixture note (the in-app drafter is a stub that drafts nothing).
+    Shots: editor points row (1280), review panel (1280), student Answered
+    list collapsed and expanded at 390, before and after approval.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    school = _mck208_school(path)
+    import formative_item
+    class_id = shawn_class_id(path)
+    teacher = school.get_user_by_email(SHAWN_EMAIL)
+    if teacher is None:
+        raise SystemExit("Staff user missing. Run with --seed first.")
+    _mck208_end_active_live(school, class_id)
+    live = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+    session_id = int(live["id"])
+    school.set_live_session_teacher_state(
+        session_id,
+        live_module="M1",
+        live_slot="C2",
+        stage="round",
+        page_number=4,
+        page_id="round_1",
+        class_set=True,
+    )
+    maple = school.game.find_student_by_codename(class_id, "Maple")
+    if maple is None:
+        raise SystemExit("Maple student missing from demo class")
+    maple_id = int(maple["id"])
+    school.join_live_class_session(session_id, maple_id, codename="Maple")
+    stem = "Solve 2x + 3 = 11. Show each step."
+    placement = school.add_staff_question_to_class_playlist(
+        class_id,
+        "M1",
+        "C2",
+        question_type="poll",
+        text=stem,
+        page_number=4,
+        stage="round",
+        extra_item={"answer_with": "board", "formative_item": True},
+        live_defaults={"live_points": 3},
+    )
+    school.ensure_live_session_items(session_id)
+    item = next(
+        row
+        for row in school.list_live_session_items(session_id)
+        if str(row.get("item_id") or "") == str(placement.get("item_id") or "")
+    )
+    published = school.publish_live_session_item(session_id, int(item["id"]), publish_mode="individual")
+    prompt_id = int(published["prompt_id"])
+    school.append_question_board_ops(
+        session_id,
+        prompt_id,
+        maple_id,
+        [
+            {"type": "stroke_add", "id": "mck618-a", "points": [[0.1, 0.3], [0.3, 0.32], [0.5, 0.3]]},
+            {"type": "stroke_end", "id": "mck618-a"},
+            {"type": "stroke_add", "id": "mck618-b", "points": [[0.1, 0.5], [0.25, 0.52], [0.4, 0.5]]},
+            {"type": "stroke_end", "id": "mck618-b"},
+        ],
+    )
+    school.submit_question_board(session_id, prompt_id, maple_id, "")
+    school.close_live_session_item(session_id, int(item["id"]))
+    next_q = school.add_staff_question_to_class_playlist(
+        class_id,
+        "M1",
+        "C2",
+        question_type="mc",
+        text="Which step comes first?",
+        page_number=4,
+        stage="round",
+        options=["Subtract 3", "Divide by 2", "Add 3", "Multiply by 2"],
+        correct_index=0,
+    )
+    school.ensure_live_session_items(session_id)
+    next_row = next(
+        row
+        for row in school.list_live_session_items(session_id)
+        if str(row.get("item_id") or "") == str(next_q.get("item_id") or "")
+    )
+    school.publish_live_session_item(session_id, int(next_row["id"]), publish_mode="individual")
+    ctx = formative_item._live_context(school, session_id, prompt_id)
+    formative_item.store_draft(
+        school,
+        class_id=ctx["class_id"],
+        session_id=session_id,
+        question_key=ctx["question_key"],
+        student_id=maple_id,
+        possible=3,
+        draft=formative_item.Draft(text="Good start. Check the step where you divide by 2.", points=2),
+    )
+    visit = str(
+        next(row["visit_token"] for row in school.list_live_session_attendees(session_id) if row.get("codename") == "Maple")
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+
+    def student_shots(browser, tag: str) -> None:
+        phone = browser.new_context(viewport={"width": 390, "height": 844})
+        page = phone.new_page()
+        page.goto(f"{origin}/student/s/{visit}", wait_until="domcontentloaded")
+        _mck215_reach_live_home(page)
+        page.locator("#answered-stack-pill").wait_for(state="visible", timeout=30000)
+        _mask_demo_identity(page)
+        page.locator("#answered-stack-pill").click()
+        row = page.locator(".answered-stack-row").first
+        row.wait_for(state="visible", timeout=15000)
+        expect = "Waiting for feedback" if tag == "before" else "2/3"
+        if expect not in row.inner_text():
+            raise SystemExit(f"stack row missing {expect!r} ({tag})")
+        collapsed = out_dir / f"mck618-student-{tag}-collapsed-390.png"
+        page.screenshot(path=str(collapsed))
+        written.append(collapsed)
+        row.locator("[data-answered-stack-toggle]").click()
+        page.locator(".answered-stack-row.is-expanded .answered-stack-row-body").wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(1200)
+        if tag == "after":
+            body = page.locator(".answered-stack-row.is-expanded .answered-stack-row-body").inner_text()
+            if "divide by 2" not in body:
+                raise SystemExit("approved feedback missing from expanded row")
+        if tag == "before" and "divide by 2" in page.content():
+            raise SystemExit("draft reached the student page")
+        expanded = out_dir / f"mck618-student-{tag}-expanded-390.png"
+        page.screenshot(path=str(expanded), full_page=True)
+        written.append(expanded)
+        phone.close()
+
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        student_shots(browser, "before")
+
+        staff_ctx = browser.new_context(viewport={"width": 1280, "height": 900}, storage_state=str(state_path))
+        staff = staff_ctx.new_page()
+        staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded", timeout=60000)
+        staff.wait_for_function(
+            f"() => Number(document.getElementById('ap-root')?.dataset?.liveSessionId || 0) === {session_id}",
+            timeout=45000,
+        )
+        _mck281_blank_identity(staff)
+        staff.locator("#live-add-question-btn").wait_for(state="visible", timeout=20000)
+        staff.locator("#live-add-question-btn").click()
+        staff.locator('#live-add-type-menu [data-add-type="formative"]').click()
+        staff.locator("#live-add-question-dialog").wait_for(state="visible", timeout=10000)
+        staff.locator("#live-add-q-formative-fields").wait_for(state="visible", timeout=5000)
+        staff.locator('[data-formative-points="3"]').click()
+        editor = out_dir / "mck618-teacher-editor-points-1280.png"
+        staff.locator("#live-add-question-dialog").screenshot(path=str(editor))
+        written.append(editor)
+        staff.keyboard.press("Escape")
+        discard = staff.locator('#live-add-q-discard-dialog button[value="discard"]')
+        if discard.is_visible():
+            discard.click()
+        staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded", timeout=60000)
+        staff.locator('.live-content-tab[data-tab="questions"]').click(timeout=30000)
+        card = staff.locator(".live-question-card").filter(has_text="Solve 2x + 3 = 11")
+        card.first.wait_for(state="visible", timeout=60000)
+        card.first.click(timeout=10000)
+        tile = card.locator('.wb-live .wb-live-tile[data-board-key^="solo:"]').first
+        tile.wait_for(state="attached", timeout=60000)
+        staff.locator(".wb-live-tile.is-draft").first.wait_for(state="attached", timeout=30000)
+        tile.evaluate("(el) => el.click()")
+        approve = card.locator(".wb-fx-approve").first
+        approve.wait_for(state="visible", timeout=30000)
+        staff.wait_for_timeout(1200)
+        _mck281_blank_identity(staff)
+        review = out_dir / "mck618-teacher-review-panel-1280.png"
+        staff.screenshot(path=str(review))
+        written.append(review)
+        approve.click()
+        staff.locator(".wb-live-tile.is-approved").first.wait_for(state="attached", timeout=20000)
+        staff.wait_for_timeout(800)
+        _mck281_blank_identity(staff)
+        approved = out_dir / "mck618-teacher-after-approve-1280.png"
+        staff.screenshot(path=str(approved))
+        written.append(approved)
+        staff_ctx.close()
+
+        student_shots(browser, "after")
+        browser.close()
+    school.end_live_class_session(session_id, record_participation=False)
+    return written
+
+
 def _mck526_stamp_image_mc(school, session_id: int, item_id: int, urls: dict[str, str]) -> None:
     """Put stem and image-only options on one unpublished live item.
 
@@ -9547,6 +9736,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck607",
             "mck609",
             "mck596",
+            "mck618",
         ),
         default="",
         help=(
@@ -9710,6 +9900,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck607(args.base, state, out, path))
         if args.scenario == "mck609":
             written.extend(shoot_mck609(args.base, state, out, path))
+        if args.scenario == "mck618":
+            written.extend(shoot_mck618(args.base, state, out, path))
         if args.scenario == "mck496":
             written.extend(shoot_mck496(args.base, state, out, path))
         if args.url:

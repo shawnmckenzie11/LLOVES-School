@@ -82,6 +82,8 @@ import {
 } from "/static/student_engagement_epoch.js";
 import { armStudentStateAbort, STUDENT_RETRY_FLOOR_MS } from "/static/student_state_poll_mck607.js";
 import {
+  approvedFormativeCount,
+  formativeRowTag,
   answeredStackAriaLabel,
   partitionAnsweredStack,
   readAnsweredStackExpanded,
@@ -178,6 +180,8 @@ const answeredStackPill = document.getElementById("answered-stack-pill");
 const answeredStackPanel = document.getElementById("answered-stack-panel");
 const answeredStackPanelWrap = document.getElementById("answered-stack-panel-wrap");
 let answeredStackExpandedRowId = "";
+/** MCK-618: approved Formative cards already seen (-1 before the first paint). */
+let answeredStackApprovedSeen = -1;
 /** @type {any[]|null} */
 let answeredStackLastItems = null;
 let answeredStackUiReady = false;
@@ -3896,7 +3900,8 @@ function questionBoardSlot(item, content) {
       ? String(content.image_url)
       : "";
   const note = String(item?.board_feedback || "");
-  return `<div class="qboard-slot" data-qboard-prompt="${promptId}" data-qboard-mode="${mode}" data-qboard-team="${team}" data-qboard-image="${escapeText(image)}" data-qboard-initial-feedback="${escapeText(note)}"></div>`;
+  const formative = item?.formative ? `<p class="formative-score-line">${formativeRowTag(item)}</p>` : "";
+  return `${formative}<div class="qboard-slot" data-qboard-prompt="${promptId}" data-qboard-mode="${mode}" data-qboard-team="${team}" data-qboard-image="${escapeText(image)}" data-qboard-initial-feedback="${escapeText(note)}"></div>`;
 }
 
 function lifecycleAnswerControls(item, action, initial = null) {
@@ -5236,8 +5241,9 @@ function ensureAnsweredStackUi() {
   document.addEventListener("click", (event) => {
     if (!(answeredStackPill instanceof HTMLButtonElement)) return;
     if (answeredStackPill.getAttribute("aria-expanded") !== "true") return;
-    const target = event.target;
-    if (target instanceof Node && answeredStackHost?.contains(target)) return;
+    // The path is fixed at dispatch, so a row the panel just repainted still counts as inside.
+    const path = event.composedPath();
+    if (path.includes(answeredStackHost) || path.includes(answeredStackPanelWrap)) return;
     writeAnsweredStackExpanded(false);
     paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
   });
@@ -5277,6 +5283,17 @@ function paintAnsweredStackChrome(stackItems, openMinimizedUnanswered, payload) 
   const expanded = readAnsweredStackExpanded();
   answeredStackPill.setAttribute("aria-expanded", expanded ? "true" : "false");
   answeredStackPill.setAttribute("aria-label", answeredStackAriaLabel(count, expanded));
+  const approved = approvedFormativeCount(answeredStackLastItems);
+  // The first paint only records the count, so a reload does not pulse.
+  const newFeedback = answeredStackApprovedSeen >= 0 && approved > answeredStackApprovedSeen;
+  answeredStackApprovedSeen = approved;
+  answeredStackPill.classList.toggle("has-new-feedback", newFeedback || answeredStackPill.classList.contains("has-new-feedback"));
+  if (newFeedback) {
+    answeredStackPill.classList.remove("is-pulsing");
+    void answeredStackPill.offsetWidth;
+    answeredStackPill.classList.add("is-pulsing");
+  }
+  if (expanded) answeredStackPill.classList.remove("has-new-feedback");
   answeredStackPill.innerHTML = `<span class="answered-stack-icon" aria-hidden="true"></span><span class="answered-stack-count">${count}</span><span class="answered-stack-chevron" aria-hidden="true">${expanded ? "▾" : "▸"}</span>${openMinimizedUnanswered ? '<span class="answered-stack-dot" title="Still open. You can still answer." aria-label="Still open. You can still answer."></span>' : ""}`;
   if (answeredStackPanelWrap instanceof HTMLElement) {
     answeredStackPanelWrap.hidden = !expanded;
@@ -5302,6 +5319,7 @@ function paintAnsweredStackChrome(stackItems, openMinimizedUnanswered, payload) 
           <span class="answered-stack-row-q">${escapeText(qLabel)}</span>
           ${group ? '<span class="answered-stack-group" aria-hidden="true">👥</span>' : ""}
           <span class="answered-stack-row-title">${escapeText(title)}</span>
+          ${formativeRowTag(item)}
           ${rowOpen ? '<span class="answered-stack-row-open">Open</span>' : ""}
         </button>
         <div class="answered-stack-row-body"${expandedRow ? "" : " hidden"}></div>

@@ -6620,14 +6620,27 @@ function liveQuestionIsRank(item, card) {
 }
 
 /**
+ * MCK-618: a Formative board (Show Your Work with points and approved feedback).
+ * @param {any} item
+ * @param {any} [card]
+ * @returns {boolean}
+ */
+function liveQuestionIsFormative(item, card) {
+  const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+  const nested = item?.item && typeof item.item === "object" ? item.item : {};
+  return Boolean(item?.formative_item || card?.formative_item || payload.formative_item || nested.formative_item);
+}
+
+/**
  * Fixed-width type label on a teacher question row.
  * @param {any} item
  * @param {any} card
- * @returns {"MC"|"Numeric"|"Poll"|"Show Your Work"|"Rank"|""}
+ * @returns {"MC"|"Numeric"|"Poll"|"Show Your Work"|"Formative"|"Rank"|""}
  */
 function liveQuestionTypeLabel(item, card) {
   const answerWith = String(item?.answer_with || card?.answer_with || "").toLowerCase();
   const type = String(item?.type || card?.type || "").toLowerCase();
+  if (liveQuestionIsFormative(item, card)) return "Formative";
   if (
     answerWith === "board" ||
     answerWith === "both" ||
@@ -7049,7 +7062,9 @@ function paintLiveQuestionCards() {
       const boardQuestion = answerWith === "board" || answerWith === "both";
       const boardDash =
         boardQuestion && promptId && (active || closed)
-          ? `<div class="qboard-dash" data-qboard-dash="${promptId}"></div>`
+          ? `<div class="qboard-dash" data-qboard-dash="${promptId}"${
+              liveQuestionIsFormative(item, card) ? ' data-qboard-formative="1"' : ""
+            }></div>`
           : "";
       const resultHtml =
         boardDash
@@ -7281,7 +7296,7 @@ function paintLiveQuestionCards() {
           })
         : "";
       const typeLabel = liveQuestionTypeLabel(item, card);
-      const showYourWorkRow = typeLabel === "Show Your Work";
+      const showYourWorkRow = typeLabel === "Show Your Work" || typeLabel === "Formative";
       const thumb = showYourWorkRow
         ? ""
         : questionImageHtml(

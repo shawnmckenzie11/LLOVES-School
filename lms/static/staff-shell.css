@@ -11504,3 +11504,52 @@ canvas.ls-review-board {
   left: 0.2rem;
 }
 
+
+/* MCK-618: Formative row in the question editor. */
+body.staff-shell .live-add-q-formative-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+body.staff-shell .live-add-q-formative-points {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+body.staff-shell .live-add-q-points-seg {
+  display: inline-flex;
+  border: 1px solid var(--border, #cbd5e1);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+body.staff-shell .live-add-q-points-seg button {
+  min-width: 44px;
+  min-height: 44px;
+  border: 0;
+  border-right: 1px solid var(--border, #cbd5e1);
+  background: transparent;
+  color: inherit;
+  font-weight: 700;
+}
+
+body.staff-shell .live-add-q-points-seg button:last-child {
+  border-right: 0;
+}
+
+body.staff-shell .live-add-q-points-seg button[aria-checked="true"] {
+  background: #2563eb;
+  color: #fff;
+}
+
+body.staff-shell .live-add-q-points-seg button:disabled {
+  opacity: 0.55;
+}
+
+body.staff-shell .live-add-q-formative-row[hidden] {
+  display: none;
+}
