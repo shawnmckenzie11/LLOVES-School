@@ -5,6 +5,10 @@
  * the student poll.
  */
 import { api, escapeHtml } from "/static/common.js";
+import { bankDraftCardHtml } from "/static/bank_picker_meta.js";
+
+/** Last painted drafts, so Hide key can re-render without a second fetch. */
+const paintedDrafts = new WeakMap();
 
 /**
  * Wire Generate ranking and Recently removed on the question-bank tab.
@@ -34,7 +38,7 @@ export function bindQuestionBankBot(opts) {
  * @param {{getScope: () => string, getType: () => string, getKind: () => string, getSelection: () => {any: boolean, ids: number[]}, showMessage: (text: string) => void}} opts
  * @returns {Record<string, unknown>|null}
  */
-function selectionBody(opts) {
+export function selectionBody(opts) {
   const picked = opts.getSelection();
   if (picked.any && !picked.ids.length) {
     opts.showMessage("Select multiple-choice questions.");
@@ -61,14 +65,17 @@ function selectionBody(opts) {
  * @param {Record<string, unknown>|null} body
  * @param {(text: string) => void} showMessage
  * @param {() => void} onChanged
+ * @param {{panel?: HTMLElement|null, removedHosts?: Iterable<Element>}} [hosts]
  * @returns {Promise<void>}
  */
-async function generateRanking(classId, body, showMessage, onChanged) {
+export async function generateRanking(classId, body, showMessage, onChanged, hosts) {
   if (!body) return;
-  document.querySelectorAll("#qbank-bot-removed, #live-bank-bot-removed-list").forEach((node) => {
+  const removedHosts = hosts?.removedHosts
+    ?? document.querySelectorAll("#qbank-bot-removed, [data-bank-bot-removed]");
+  removedHosts.forEach((node) => {
     node.innerHTML = "";
   });
-  const panel = openPanel();
+  const panel = hosts?.panel ?? openPanel();
   const payload = await api(`/api/staff/class/${classId}/bank-bot/generate`, {
     method: "POST",
     body: JSON.stringify(body),
@@ -79,11 +86,12 @@ async function generateRanking(classId, body, showMessage, onChanged) {
   showMessage(note);
   const status = panel?.querySelector("[data-bank-bot-status]");
   if (status) status.textContent = note;
-  paintDrafts(panel?.querySelector("[data-bank-bot-drafts]"), payload.drafts || [], classId, showMessage, onChanged);
+  const hideKey = Boolean(hosts?.hideKeyOn?.());
+  paintDrafts(panel?.querySelector("[data-bank-bot-drafts]"), payload.drafts || [], classId, showMessage, onChanged, hideKey);
 }
 
 /**
- * Show the question-bank panel, or the live dialog's draft area.
+ * Show the question-bank tab panel.
  * @returns {HTMLElement|null}
  */
 function openPanel() {
@@ -94,8 +102,7 @@ function openPanel() {
     if (title) title.textContent = "Ranking drafts";
     return bank;
   }
-  const live = document.getElementById("live-bank-bot-dialog");
-  return live instanceof HTMLElement ? live : null;
+  return null;
 }
 
 /**
@@ -105,7 +112,7 @@ function openPanel() {
  * @param {() => void} onChanged
  * @returns {Promise<void>}
  */
-async function loadRemoved(classId, host, showMessage, onChanged) {
+export async function loadRemoved(classId, host, showMessage, onChanged) {
   if (!(host instanceof HTMLElement)) return;
   const payload = await api(`/api/staff/class/${classId}/bank-bot/removed`);
   const rows = Array.isArray(payload.questions) ? payload.questions : [];
@@ -154,27 +161,34 @@ async function restoreQuestions(classId, questionIds, showMessage, onChanged) {
  * @param {(text: string) => void} showMessage
  * @param {() => void} onChanged
  */
-function paintDrafts(host, drafts, classId, showMessage, onChanged) {
+export function paintDrafts(host, drafts, classId, showMessage, onChanged, hideKey) {
   if (!(host instanceof HTMLElement)) return;
+  const hidden = hideKey === true;
+  paintedDrafts.set(host, { drafts, classId, showMessage, onChanged });
   if (!drafts.length) {
     host.innerHTML = "";
     return;
   }
-  host.innerHTML = drafts.map((draft) => draftCard(draft)).join("");
+  host.innerHTML = drafts.map((draft) => bankDraftCardHtml(draft, hidden)).join("");
   host.querySelectorAll("[data-bank-bot-draft]").forEach((card) => {
     if (!(card instanceof HTMLElement)) return;
     const draftId = Number(card.dataset.bankBotDraft);
+    const source = drafts.find((row) => Number(row.id) === draftId);
     card.querySelector("[data-bank-bot-approve]")?.addEventListener("click", () => {
-      approveDraft(classId, draftId, readDraft(card), showMessage, onChanged)
+      approveDraft(classId, draftId, readDraft(card, source), showMessage, onChanged)
         .then(() => {
           card.remove();
+          if (!host.contains(document.activeElement)) {
+            if (!host.hasAttribute("tabindex")) host.tabIndex = -1;
+            host.focus();
+          }
         })
         .catch((error) => showMessage(errorText(error)));
     });
     card.querySelector("[data-bank-bot-save]")?.addEventListener("click", () => {
       api(`/api/staff/class/${classId}/bank-bot/drafts/${draftId}`, {
         method: "PATCH",
-        body: JSON.stringify(readDraft(card)),
+        body: JSON.stringify(readDraft(card, source)),
       })
         .then(() => showMessage("Draft saved. It is not in the bank yet."))
         .catch((error) => showMessage(errorText(error)));
@@ -188,56 +202,33 @@ function paintDrafts(host, drafts, classId, showMessage, onChanged) {
 }
 
 /**
- * @param {Record<string, unknown>} draft
- * @returns {string}
+ * Re-paint stored drafts when Hide key changes. The key stays in memory only.
+ * @param {Element|null|undefined} host
+ * @param {boolean} hideKey
  */
-function draftCard(draft) {
-  const options = Array.isArray(draft.options) ? draft.options : [];
-  const order = Array.isArray(draft.rank_key) ? draft.rank_key.map((value) => Number(value)) : [];
-  const optionFields = options
-    .map(
-      (option, index) =>
-        `<label>Option ${index + 1}<input data-draft-option value="${escapeHtml(option)}"></label>`
-    )
-    .join("");
-  const orderFields = options
-    .map((_, index) => {
-      const selected = order[index];
-      const choices = options
-        .map((option, optionIndex) => {
-          const on = optionIndex === selected ? " selected" : "";
-          return `<option value="${optionIndex}"${on}>${escapeHtml(option)}</option>`;
-        })
-        .join("");
-      return `<label>${index + 1}<select data-draft-order>${choices}</select></label>`;
-    })
-    .join("");
-  return `<article class="bank-bot-draft card" data-bank-bot-draft="${Number(draft.id)}">
-    <p class="hint">Draft. Not in the bank until you add it.</p>
-    <label>Stem<textarea data-draft-stem rows="3">${escapeHtml(draft.stem || "")}</textarea></label>
-    ${optionFields}
-    <p class="hint">Answer order, first to last.</p>
-    <div class="bank-bot-row">${orderFields}</div>
-    <div class="row-actions">
-      <button type="button" data-bank-bot-save class="secondary">Save draft</button>
-      <button type="button" data-bank-bot-approve>Add to bank</button>
-      <button type="button" data-bank-bot-discard class="secondary">Discard</button>
-    </div>
-  </article>`;
+export function applyHideKeyToDrafts(host, hideKey) {
+  if (!(host instanceof HTMLElement)) return;
+  const state = paintedDrafts.get(host);
+  if (!state) return;
+  paintDrafts(host, state.drafts, state.classId, state.showMessage, state.onChanged, hideKey);
 }
 
 /**
  * @param {HTMLElement} card
+ * @param {Record<string, unknown>|undefined} source
  * @returns {{stem: string, options: string[], rank_key: number[]}}
  */
-function readDraft(card) {
+function readDraft(card, source) {
   const stem = card.querySelector("[data-draft-stem]");
   const options = [...card.querySelectorAll("[data-draft-option]")].map((input) =>
     input instanceof HTMLInputElement ? input.value.trim() : ""
   );
-  const rankKey = [...card.querySelectorAll("[data-draft-order]")].map((select) =>
-    select instanceof HTMLSelectElement ? Number(select.value) : 0
-  );
+  const selects = [...card.querySelectorAll("[data-draft-order]")];
+  const rankKey = selects.length
+    ? selects.map((select) => (select instanceof HTMLSelectElement ? Number(select.value) : 0))
+    : Array.isArray(source?.rank_key)
+      ? source.rank_key.map((value) => Number(value))
+      : [];
   return {
     stem: stem instanceof HTMLTextAreaElement ? stem.value.trim() : "",
     options,
@@ -266,146 +257,6 @@ async function approveDraft(classId, draftId, body, showMessage, onChanged) {
  * @param {unknown} error
  * @returns {string}
  */
-function errorText(error) {
+export function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
-
-/**
- * Live-class panel. Opens on click and loads the module's multiple-choice rows once.
- */
-function bootLiveBankBot() {
-  const openButton = document.getElementById("live-bank-bot-btn");
-  const dialog = document.getElementById("live-bank-bot-dialog");
-  const root = document.getElementById("ap-root");
-  if (!(openButton instanceof HTMLButtonElement) || !(dialog instanceof HTMLDialogElement)) return;
-  const classId = Number(root?.dataset.classId || 0);
-  const showMessage = (text) => {
-    const status = document.getElementById("live-bank-bot-status");
-    if (status) status.textContent = text;
-  };
-  openButton.addEventListener("click", () => {
-    if (!dialog.open) dialog.showModal();
-    loadLiveMcList(classId, showMessage).catch((error) => showMessage(errorText(error)));
-  });
-  document.getElementById("live-bank-bot-close")?.addEventListener("click", () => dialog.close());
-  document.getElementById("live-bank-bot-generate")?.addEventListener("click", () => {
-    const ids = checkedLiveIds();
-    const body = ids.length
-      ? { question_ids: ids, bank_scope: liveScope() }
-      : { bank_scope: liveScope(), question_type: "mc" };
-    generateRanking(classId, body, showMessage, () => {
-      loadLiveMcList(classId, showMessage).catch((error) => showMessage(errorText(error)));
-    }).catch((error) => showMessage(errorText(error)));
-  });
-  document.getElementById("live-bank-bot-remove")?.addEventListener("click", () => {
-    confirmLiveRemove()
-      .then((ok) => {
-        if (!ok) return null;
-        const questions = checkedLiveQuestions();
-        if (!questions.length) {
-          showMessage("Select questions to remove.");
-          return null;
-        }
-        return api(`/api/staff/class/${classId}/question-bank/bulk`, {
-          method: "POST",
-          body: JSON.stringify({ action: "remove", questions }),
-        });
-      })
-      .then((payload) => {
-        if (!payload) return;
-        showMessage("Removed from bank. Undo is under Recently removed.");
-        return loadLiveMcList(classId, showMessage);
-      })
-      .catch((error) => showMessage(errorText(error)));
-  });
-  document.getElementById("live-bank-bot-removed")?.addEventListener("click", () => {
-    loadRemoved(
-      classId,
-      document.getElementById("live-bank-bot-removed-list"),
-      showMessage,
-      () => {
-        loadLiveMcList(classId, showMessage).catch((error) => showMessage(errorText(error)));
-      }
-    ).catch((error) => showMessage(errorText(error)));
-  });
-}
-
-/**
- * @returns {Promise<boolean>}
- */
-function confirmLiveRemove() {
-  const confirmDialog = document.getElementById("live-bank-bot-confirm");
-  if (!(confirmDialog instanceof HTMLDialogElement)) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const finish = (accepted) => {
-      confirmDialog.removeEventListener("close", onClose);
-      resolve(accepted);
-    };
-    const onClose = () => finish(confirmDialog.returnValue === "ok");
-    confirmDialog.addEventListener("close", onClose);
-    confirmDialog.returnValue = "";
-    confirmDialog.showModal();
-  });
-}
-
-/**
- * @returns {string}
- */
-function liveScope() {
-  const select = document.getElementById("live-module-select");
-  const value = select instanceof HTMLSelectElement ? select.value : "M1";
-  return /^M[0-8]$/.test(value) ? value : "M1";
-}
-
-/**
- * @param {number} classId
- * @param {(text: string) => void} showMessage
- * @returns {Promise<void>}
- */
-async function loadLiveMcList(classId, showMessage) {
-  const host = document.getElementById("live-bank-bot-list");
-  if (!(host instanceof HTMLElement) || !classId) return;
-  const scope = liveScope();
-  const payload = await api(
-    `/api/staff/class/${classId}/module-banks/${encodeURIComponent(scope)}/mc-search?staff_types=1&type=mc`
-  );
-  const items = Array.isArray(payload.items) ? payload.items : [];
-  if (!items.length) {
-    host.innerHTML = `<p class="hint">No multiple-choice questions in ${escapeHtml(scope)}.</p>`;
-    return;
-  }
-  host.innerHTML = `<ul class="bank-bot-list">${items
-    .map((item) => {
-      const bankId = Number(item.bank_id || item.source_bank_id || 0);
-      const questionId = Number(item.question_id || item.id || 0);
-      const stem = String(item.text || item.stem || item.title || "Question");
-      return `<li class="bank-bot-row">
-        <input type="checkbox" data-live-bank-check data-bank-id="${bankId}" data-question-id="${questionId}" aria-label="Select question">
-        <span>${escapeHtml(stem)}</span>
-      </li>`;
-    })
-    .join("")}</ul>`;
-  showMessage(`${items.length} multiple-choice questions in ${scope}.`);
-}
-
-/**
- * @returns {number[]}
- */
-function checkedLiveIds() {
-  return checkedLiveQuestions().map((row) => row.question_id);
-}
-
-/**
- * @returns {{bank_id: number, question_id: number}[]}
- */
-function checkedLiveQuestions() {
-  return [...document.querySelectorAll("[data-live-bank-check]")].flatMap((node) => {
-    if (!(node instanceof HTMLInputElement) || !node.checked) return [];
-    const bankId = Number(node.dataset.bankId || 0);
-    const questionId = Number(node.dataset.questionId || 0);
-    if (!bankId || !questionId) return [];
-    return [{ bank_id: bankId, question_id: questionId }];
-  });
-}
-
-bootLiveBankBot();
