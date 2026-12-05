@@ -2862,9 +2862,23 @@ def register_teacher(app, school, shared):
         if active_live is not None:
             teacher_state = school.live_session_teacher_state_payload(int(active_live["id"])) or {}
             live_on_set_class = not bool(teacher_state.get("class_set"))
-        # Live-tab reloads (every ~30s during class) must not take the
-        # school write lock. Other tabs still record a view.
-        if tab != "live":
+        # Live-tab reloads are event-driven, not a fixed 30s poll. Still
+        # record student.record.view, but only once per staff user and
+        # class about every 10 minutes so a burst of reloads does not
+        # take the school write lock on every request. Other tabs log
+        # every open.
+        if tab == "live":
+            if not school.has_recent_student_record_view(
+                actor_user_id=int(user["id"]),
+                class_id=class_id,
+            ):
+                _audit(
+                    "student.record.view",
+                    "class",
+                    resource_id=class_id,
+                    detail={"tab": tab},
+                )
+        else:
             _audit(
                 "student.record.view",
                 "class",

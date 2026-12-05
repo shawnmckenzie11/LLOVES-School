@@ -24,7 +24,7 @@ Ontario curriculum libraries (IMSCC templates) are still **shared by course code
 | Secrets | OAuth/email keys are env/Fly secrets; not referenced from `lms/static/` |
 | Headers | `X-Content-Type-Options`, `X-Frame-Options`, CSP, HSTS in production |
 | Teacher score changes (MCK-548) | `participation_cell_changes`: one row per (class, run, question, student) with participated/correct, `changed_by` staff id and `changed_at`. Only the teacher who owns the class, or IT in the same school, can read or change them. Never edits the student's stored answer. Deleted with the run (discard), the Lesson Slides entry, a test class, or the class. Score is teacher-only and is not sent to the student weekly view |
-| Audit | `access_audit_log` for login, student-record views, staff admin, offering assign, student join; IT **Audit** tab + `/it/audit.csv` |
+| Audit | `access_audit_log` for login, student-record views (the live tab at most once per staff user and class about every 10 minutes), staff admin, offering assign, student join; IT **Audit** tab + `/it/audit.csv` |
 
 ## Student-portal MFA policy (minors)
 
@@ -64,7 +64,7 @@ Counsel should treat the following as **open**, not implemented:
 4. **Access/correction** — no parent/student self-serve “download my data” or correction UI; IT CSV audit is staff-side only.
 5. **Breach process** — no in-app incident workflow or statutory notification timers.
 6. **Purpose limitation / minimization** — roster still stores display names; mood/character live-session fields; confirm each field is necessary.
-7. **Audit completeness** — logs cover login, class page views, and selected admin writes; not every JSON poll or grade-weight tweak. No WORM/tamper-evident storage.
+7. **Audit completeness** — logs cover login, class page views (the live tab at most once per staff user and class about every 10 minutes; later event-driven reloads of that tab in the window are not re-logged), and selected admin writes; not every JSON poll or grade-weight tweak. No WORM/tamper-evident storage.
 8. **Subprocessors** — Fly.io (yyz), Google Identity, Resend/SMTP; not listed in a public privacy notice yet (3.1 marketing).
 9. **Multi-school operations** — second tenant is a schema seam only; no tenant admin UI, no data-residency choice, shared curriculum libraries.
 10. **Ministry audit pack** — CSV + sqlite can be produced; there is no formal information-management manual mapping fields to Ontario student-record requirements.

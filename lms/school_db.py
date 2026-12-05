@@ -85,6 +85,7 @@ from serve_capacity import (  # noqa: E402
 try:
     from student_live_build_cache import (
         begin_student_live_build,
+        clear_live_attendee_list_memo,
         clear_live_session_row_memo,
         current_session_memo_gen,
         end_student_live_build,
@@ -104,6 +105,7 @@ try:
 except ImportError:
     from lms.student_live_build_cache import (
         begin_student_live_build,
+        clear_live_attendee_list_memo,
         clear_live_session_row_memo,
         current_session_memo_gen,
         end_student_live_build,
@@ -4851,6 +4853,41 @@ class LovesDB:
                 "SELECT * FROM tenants WHERE slug = ?", (key,)
             ).fetchone()
         return dict(row) if row else {}
+
+    # Live-tab student.record.view is kept for compliance, but not written
+    # on every event-driven reload of the same class page.
+    STUDENT_RECORD_VIEW_AUDIT_WINDOW_S = 10 * 60
+
+    def has_recent_student_record_view(
+        self,
+        *,
+        actor_user_id: int,
+        class_id: int,
+        window_s: int | None = None,
+    ) -> bool:
+        """True when this staff user already logged a class view in the window."""
+        seconds = (
+            self.STUDENT_RECORD_VIEW_AUDIT_WINDOW_S
+            if window_s is None
+            else int(window_s)
+        )
+        cutoff = (datetime.now() - timedelta(seconds=max(0, seconds))).replace(
+            microsecond=0
+        ).isoformat()
+        row = self.conn.execute(
+            """
+            SELECT 1
+            FROM access_audit_log
+            WHERE actor_user_id = ?
+              AND action = 'student.record.view'
+              AND resource_type = 'class'
+              AND resource_id = ?
+              AND created_at >= ?
+            LIMIT 1
+            """,
+            (int(actor_user_id), str(class_id), cutoff),
+        ).fetchone()
+        return row is not None
 
     def record_access_event(
         self,
@@ -22244,6 +22281,13 @@ class SchoolDB(LovesDB):
             ).fetchall()
         for row in rows:
             self._mirror_presence_attendee(dict(row))
+        sessions = {
+            int(row["live_session_id"])
+            for row in rows
+            if row["live_session_id"] not in (None, "")
+        }
+        for sid in sessions:
+            clear_live_attendee_list_memo(sid)
 
     def teacher_owns_class(self, teacher_user_id: int, class_id: int) -> bool:
         """True when the class belongs to this teacher in the same tenant.
@@ -22856,12 +22900,15 @@ class SchoolDB(LovesDB):
         self._purge_board_ops_if_ended(int(session_id))
         if self.presence is not None:
             try:
-                return self.presence.sweep(
+                marked = self.presence.sweep(
                     int(session_id),
                     except_token=except_token,
                     stale_s=LIVE_HEARTBEAT_STALE_SECONDS,
                     min_interval_s=LIVE_SWEEP_MIN_INTERVAL_SECONDS,
                 )
+                if marked:
+                    clear_live_attendee_list_memo(int(session_id))
+                return marked
             except Exception as exc:
                 from live_presence import (
                     LivePresenceUnavailable,
@@ -22919,6 +22966,8 @@ class SchoolDB(LovesDB):
                     self.conn.commit()
         except sqlite3.OperationalError:
             return 0
+        if marked:
+            clear_live_attendee_list_memo(int(session_id))
         return marked
 
     def set_live_session_allow_unmatched_guests(
@@ -23094,6 +23143,8 @@ class SchoolDB(LovesDB):
             raise
         stored = dict(row) if row else {}
         self._mirror_presence_attendee(stored)
+        if stored:
+            clear_live_attendee_list_memo(int(session_id))
         return stored
 
     def _attendee_by_visit_token(self, token: str) -> dict[str, Any] | None:
@@ -23184,7 +23235,9 @@ class SchoolDB(LovesDB):
             self._mirror_presence_session(
                 self.get_live_session(int(existing["live_session_id"]))
             )
-            return self.presence.upsert_attendee(payload)
+            fresh = self.presence.upsert_attendee(payload)
+            clear_live_attendee_list_memo(int(existing["live_session_id"]))
+            return fresh
         self.hot_sqlite_writes += 1
         with self._lock:
             self.conn.execute(
@@ -23205,7 +23258,9 @@ class SchoolDB(LovesDB):
                 "SELECT * FROM live_session_attendees WHERE id = ?",
                 (int(existing["id"]),),
             ).fetchone()
-        return dict(row) if row else dict(existing)
+        result = dict(row) if row else dict(existing)
+        clear_live_attendee_list_memo(int(existing["live_session_id"]))
+        return result
 
     def get_live_session_attendee(
         self, session_id: int, student_id: int
@@ -23423,6 +23478,7 @@ class SchoolDB(LovesDB):
             stored = dict(row)
         stored["visit_token"] = new_token
         self._mirror_presence_attendee(stored)
+        clear_live_attendee_list_memo(int(stored["live_session_id"]))
         return True
 
     def resolve_student_visit_token(
@@ -44963,6 +45019,8 @@ class SchoolDB(LovesDB):
             else:
                 return None
         stored = dict(row) if row else None
+        if stored is not None:
+            clear_live_attendee_list_memo(int(session_id))
         if stored is not None and self.presence is not None:
             try:
                 self.presence.mark_left(int(stored["id"]), now)
@@ -53227,6 +53285,7 @@ class SchoolDB(LovesDB):
                 self.conn.execute("ROLLBACK")
                 raise
             self.conn.execute("COMMIT")
+        clear_live_attendee_list_memo(int(session_id))
         if discard:
             return
         try:
@@ -54326,6 +54385,8 @@ class SchoolDB(LovesDB):
                 raise
             if own:
                 self.conn.execute("COMMIT")
+        for sid in session_ids:
+            clear_live_attendee_list_memo(int(sid))
         return {
             "ok": True,
             "class_id": int(class_id),
@@ -56293,6 +56354,8 @@ class SchoolDB(LovesDB):
                 (int(tracker_id), cid),
             )
             counts["attendance_columns"] += int(cur.rowcount or 0)
+        for sid in session_ids:
+            clear_live_attendee_list_memo(int(sid))
         return counts
 
     def _drop_presence_sessions(self, session_ids: list[int]) -> int:
@@ -56484,6 +56547,7 @@ class SchoolDB(LovesDB):
             else:
                 if self.conn.in_transaction:
                     self.conn.execute("COMMIT")
+        clear_live_attendee_list_memo()
         if scoped_counts["applied"]:
             logger.info(
                 "scoped dismissed cleanup applied=%s participation=%s "

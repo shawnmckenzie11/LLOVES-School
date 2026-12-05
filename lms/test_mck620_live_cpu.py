@@ -186,8 +186,40 @@ class Mck620LiveCpuTests(unittest.TestCase):
         assert second is not None
         self.assertEqual((second.get("teacher_state") or {}).get("stage"), "play")
 
-    def test_live_tab_skips_audit_and_expectations(self) -> None:
-        """Live-tab reloads do not write audit rows or load expectations."""
+    def _class_view_audit_count(self) -> int:
+        """How many student.record.view rows this teacher has for the class."""
+        return int(
+            self.school.conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM access_audit_log
+                WHERE action = 'student.record.view'
+                  AND resource_type = 'class'
+                  AND resource_id = ?
+                  AND actor_user_id = ?
+                """,
+                (str(self.class_id), int(self.teacher["id"])),
+            ).fetchone()["n"]
+        )
+
+    def test_live_tab_logs_one_audit_row_per_window(self) -> None:
+        """The first live-tab open logs one row; a repeat in the window logs none."""
+        before = self._class_view_audit_count()
+        first = self.staff.get(f"/staff/class/{self.class_id}")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(self._class_view_audit_count(), before + 1)
+        repeat = self.staff.get(f"/staff/class/{self.class_id}")
+        self.assertEqual(repeat.status_code, 200)
+        self.assertEqual(self._class_view_audit_count(), before + 1)
+        tagged = self.staff.get(f"/staff/class/{self.class_id}?tab=live")
+        self.assertEqual(tagged.status_code, 200)
+        self.assertEqual(self._class_view_audit_count(), before + 1)
+        ap = self.staff.get(f"/staff/class/{self.class_id}?tab=ap")
+        self.assertEqual(ap.status_code, 200)
+        self.assertGreater(self._class_view_audit_count(), before + 1)
+
+    def test_live_tab_skips_expectations(self) -> None:
+        """Live-tab opens do not load expectations unless that tab is open."""
         calls = {"expectations": 0}
         orig = self.school.list_expectations
 
@@ -196,25 +228,79 @@ class Mck620LiveCpuTests(unittest.TestCase):
             return orig(code)
 
         self.school.list_expectations = wrapped  # type: ignore[method-assign]
-        before = self.school.conn.execute(
-            "SELECT COUNT(*) AS n FROM access_audit_log"
-        ).fetchone()["n"]
         live = self.staff.get(f"/staff/class/{self.class_id}")
         self.assertEqual(live.status_code, 200)
-        after_live = self.school.conn.execute(
-            "SELECT COUNT(*) AS n FROM access_audit_log"
-        ).fetchone()["n"]
-        self.assertEqual(after_live, before)
         self.assertEqual(calls["expectations"], 0)
-        ap = self.staff.get(f"/staff/class/{self.class_id}?tab=ap")
-        self.assertEqual(ap.status_code, 200)
-        after_ap = self.school.conn.execute(
-            "SELECT COUNT(*) AS n FROM access_audit_log"
-        ).fetchone()["n"]
-        self.assertGreater(after_ap, after_live)
         expect = self.staff.get(f"/staff/class/{self.class_id}?tab=expectations")
         self.assertEqual(expect.status_code, 200)
         self.assertGreater(calls["expectations"], 0)
+
+    def test_attendee_leave_is_visible_in_the_same_request(self) -> None:
+        """A leave then a list in one request context returns the fresh roster."""
+        with self.app.test_request_context(f"/staff/class/{self.class_id}"):
+            before = self.school.list_live_session_attendees(
+                self.session_id, present_only=True
+            )
+            present = [
+                int(row["student_id"])
+                for row in before
+                if row.get("student_id") not in (None, "")
+            ]
+            self.assertGreaterEqual(len(present), 2)
+            leaver = present[0]
+            self.school.mark_live_session_attendee_left(
+                self.session_id, student_id=leaver
+            )
+            after = self.school.list_live_session_attendees(
+                self.session_id, present_only=True
+            )
+            after_ids = [
+                int(row["student_id"])
+                for row in after
+                if row.get("student_id") not in (None, "")
+            ]
+            self.assertIn(leaver, present)
+            self.assertNotIn(leaver, after_ids)
+
+    def test_attendee_join_is_visible_in_the_same_request(self) -> None:
+        """A join then a list in one request context includes the new attendee."""
+        rows = self.school.list_live_session_attendees(self.session_id)
+        student_id = next(
+            int(row["student_id"])
+            for row in rows
+            if row.get("student_id") not in (None, "")
+        )
+        codename = next(
+            str(row.get("codename") or "Maple")
+            for row in rows
+            if row.get("student_id") not in (None, "")
+            and int(row["student_id"]) == student_id
+        )
+        self.school.mark_live_session_attendee_left(
+            self.session_id, student_id=student_id
+        )
+        with self.app.test_request_context(f"/staff/class/{self.class_id}"):
+            before = self.school.list_live_session_attendees(
+                self.session_id, present_only=True
+            )
+            before_ids = [
+                int(row["student_id"])
+                for row in before
+                if row.get("student_id") not in (None, "")
+            ]
+            self.assertNotIn(student_id, before_ids)
+            self.school.join_live_class_session(
+                self.session_id, student_id, codename=codename
+            )
+            after = self.school.list_live_session_attendees(
+                self.session_id, present_only=True
+            )
+            after_ids = [
+                int(row["student_id"])
+                for row in after
+                if row.get("student_id") not in (None, "")
+            ]
+            self.assertIn(student_id, after_ids)
 
     def test_end_class_invalidates_session_row_memo(self) -> None:
         """Ending a class is visible on the next get_live_session (eyes already off)."""
