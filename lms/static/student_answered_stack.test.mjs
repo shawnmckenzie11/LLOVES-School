@@ -86,6 +86,42 @@ const boardFinal = finalizeAnsweredStack(boardSplit, {
 });
 assert.deepEqual(boardFinal.onScreen.map((row) => row.id), [9]);
 
+// A just-closed MC stays on screen when keepOnScreen says so, so Close can lock it.
+const closedMc = [{ id: 8, status: "closed", content: { type: "mc" } }];
+const closedMcSplit = partitionAnsweredStack(closedMc, 0, hasAnswered, reopened);
+const closedMcFinal = finalizeAnsweredStack(closedMcSplit, {
+  hasAnswered,
+  keepOnScreen: (item) => String(item?.status || "") === "closed",
+});
+assert.deepEqual(closedMcFinal.onScreen.map((row) => row.id), [8]);
+assert.deepEqual(closedMcFinal.stack.map((row) => row.id), []);
+
+// Older answered rows stay in the list while the just-closed card stays up.
+const closedPlusAnswered = [
+  { id: 1, status: "active", content: { type: "mc" }, my_response: { response: { choice: "C" } } },
+  { id: 8, status: "closed", content: { type: "mc" } },
+];
+const capSplit = partitionAnsweredStack(closedPlusAnswered, 0, hasAnswered, reopened);
+const capFinal = finalizeAnsweredStack(capSplit, {
+  hasAnswered,
+  keepOnScreen: (item) => Number(item?.id) === 8,
+});
+assert.deepEqual(capFinal.onScreen.map((row) => row.id), [8]);
+assert.deepEqual(capFinal.stack.map((row) => row.id), [1]);
+
+// A closed board stays on screen even when an answered MC is also in the list.
+const boardPlusAnswered = [
+  { id: 1, status: "active", content: { type: "mc" }, my_response: { response: { choice: "C" } } },
+  { id: 9, status: "closed", content: { answer_with: "board" } },
+];
+const bpaSplit = partitionAnsweredStack(boardPlusAnswered, 0, hasAnswered, reopened);
+const bpaFinal = finalizeAnsweredStack(bpaSplit, {
+  hasAnswered,
+  keepOnScreen: (item) => String(item?.status || "") === "closed" && item?.content?.answer_with === "board",
+});
+assert.deepEqual(bpaFinal.onScreen.map((row) => row.id), [9]);
+assert.deepEqual(bpaFinal.stack.map((row) => row.id), [1]);
+
 const rows = [
   toAnsweredListRow(
     { id: 1, status: "active", content: { type: "mc" }, my_response: { response: { choice: "A" } } },

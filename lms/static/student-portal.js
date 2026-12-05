@@ -5620,7 +5620,17 @@ function paintLifecycleQuestionStack(payload) {
     reopenedMinimized: studentReopenedMinimized,
     keepOnScreen: (item) => {
       const content = item?.content || item?.prompt?.payload || {};
-      return String(item?.status || "") === "closed" && questionBoardMode(content);
+      const status = String(item?.status || "");
+      if (status !== "closed") return false;
+      const id = String(item?.id || "");
+      const minimized =
+        Boolean(item?.students_minimized) && !studentReopenedMinimized.has(id);
+      if (minimized) return false;
+      // Closed boards keep their ink on screen. A just-closed card that
+      // was already up stays up and inert (MCK-615) until the student
+      // minimizes it or a new open question arrives.
+      if (questionBoardMode(content)) return true;
+      return answeredStackPrevOnScreenIds.includes(id);
     },
   });
   let stackForPill = finalized.stack.slice();

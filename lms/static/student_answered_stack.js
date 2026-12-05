@@ -175,9 +175,16 @@ export function finalizeAnsweredStack(split, options = {}) {
         stacked = [focusRow];
         stackForPill = stackForPill.filter((item) => item !== focusRow);
       }
-    } else if (stackForPill.length && stackForPill.every((item) => keepOnScreen(item))) {
-      stacked = stackForPill.slice();
-      stackForPill = [];
+    } else {
+      // Closed cards the caller wants visible (just-closed results, or a
+      // closed board with ink) stay on screen. Other answered rows stay
+      // in the list. Do not require every list row to be keepOnScreen.
+      const stay = stackForPill.filter((item) => keepOnScreen(item));
+      if (stay.length) {
+        const stayIds = new Set(stay.map((item) => String(item?.id || "")));
+        stacked = stay;
+        stackForPill = stackForPill.filter((item) => !stayIds.has(String(item?.id || "")));
+      }
     }
   }
   return {
