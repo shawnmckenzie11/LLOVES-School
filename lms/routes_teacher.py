@@ -2946,6 +2946,11 @@ def register_teacher(app, school, shared):
             tab=tab,
             library_kind=library_kind,
             ap_view=ap_view,
+            show_weekly_report_link=(
+                (owner := class_owner(school, int(class_id))) is not None
+                and int(owner["id"]) == int(user["id"])
+                and has_feature(user, "weekly_engagement_report")
+            ),
             exit_feedback=exit_feedback,
             feedback_grid=feedback_grid,
             live_packs=live_packs,
@@ -4894,6 +4899,90 @@ def register_teacher(app, school, shared):
         return redirect(
             url_for("staff_course", class_id=class_id, tab="ap", view="participation")
         )
+
+    def _weekly_report_week_arg() -> str | None:
+        """The ``week`` query value as ``YYYY-MM-DD``, ``None`` when absent.
+
+        Aborts 400 for anything that is not a real date from 2020 to 2100.
+        """
+        from datetime import date as _date
+
+        raw = str(request.args.get("week") or "").strip()
+        if not raw:
+            return None
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+            abort(400)
+        try:
+            day = _date.fromisoformat(raw)
+        except ValueError:
+            abort(400)
+        if not _date(2020, 1, 1) <= day <= _date(2100, 12, 31):
+            abort(400)
+        return raw
+
+    @bp.route("/staff/classes/<int:class_id>/weekly-report")
+    @staff_required
+    def staff_weekly_report_page(class_id: int):
+        """MCK-544: one class's weekly engagement report, whole roster, Pro only.
+
+        Only the teacher who owns the class may open it. An IT user who is
+        not the owner, an unknown class, and a Basic plan all get the same
+        404, so the page is not discoverable. The report is computed on the
+        server, in one pass for the roster. Nothing from it is logged or
+        stored in the browser.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+        """
+        from datetime import timedelta as _timedelta
+
+        try:
+            from engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
+            from engagement_report_data import (
+                WeeklyReportUnavailable,
+                weekly_report_for_class,
+            )
+        except ImportError:  # pragma: no cover - package-style import
+            from lms.engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
+            from lms.engagement_report_data import (
+                WeeklyReportUnavailable,
+                weekly_report_for_class,
+            )
+
+        user = current_user()
+        owner = class_owner(school, int(class_id))
+        if user is None or owner is None or int(owner["id"]) != int(user["id"]):
+            abort(404)
+        week = _weekly_report_week_arg()
+        try:
+            reports = weekly_report_for_class(school, class_id, week=week)
+        except WeeklyReportUnavailable:
+            abort(404)
+        window = week_window(week)
+        current_start = week_window(None).start.date()
+        cls = school.enrich_class(school.game.get_class(class_id))
+        first = window.start.date()
+        page = render_template(
+            "staff/weekly_report.html",
+            user=user,
+            class_id=class_id,
+            cls=cls,
+            reports=reports,
+            week_label=window.label,
+            prev_week=(first - _timedelta(days=7)).isoformat(),
+            next_week=(
+                (first + _timedelta(days=7)).isoformat() if first < current_start else None
+            ),
+            is_current_week=first == current_start,
+            caveat_text=(
+                ATTENDANCE_CAVEAT_TEXT
+                if any(r["quick"]["attendance"].get("caveat") for r in reports)
+                else ""
+            ),
+        )
+        response = make_response(page)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     def _serve_catchup_page(token: str, link: dict[str, Any]):
         """Shared catch-up page: pick a codename, then PIN (MCK-207)."""

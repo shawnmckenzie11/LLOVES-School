@@ -1207,6 +1207,10 @@
         <a href="{{ url_for('staff_course', class_id=cls.id, tab='ap', view='roster') }}"
            data-ap-tab="roster"
            class="{{ 'on' if ap_view == 'roster' else '' }}">Roster &amp; PINs</a>
+        {% if show_weekly_report_link %}
+        <a href="{{ url_for('staff_weekly_report_page', class_id=cls.id) }}"
+           class="ap-weekly-report-link">Weekly report</a>
+        {% endif %}
       </nav>
       {% include "staff/_show_test_students.html" %}
       </div>

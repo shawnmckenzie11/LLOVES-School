@@ -16,6 +16,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 from pathlib import Path
 
@@ -259,8 +260,11 @@ class PlanGateRegistryTests(unittest.TestCase):
         self.assertTrue(plan_default("pro", KEY))
 
 
-class LoaderTests(unittest.TestCase):
-    """A real End Class twice, then fixed timestamps so the week never drifts."""
+class LoaderFixture:
+    """A real End Class twice, then fixed timestamps so the week never drifts.
+
+    Mixed into the loader tests here and the MCK-544 route tests.
+    """
 
     WEEK = "2026-12-02"  # Mon Nov 30 - Sun Dec 6, 2026
 
@@ -273,6 +277,7 @@ class LoaderTests(unittest.TestCase):
         self.client = self.app.test_client()
         self._ctx = self.app.app_context()
         self._ctx.push()
+        ERD.clear_caveat_cache()
         self.school.activate_from_semester_json()
         self.teacher = self.school.register_staff("teacher@example.com")
         offering = self.school.assign_course(
@@ -427,6 +432,10 @@ class LoaderTests(unittest.TestCase):
     def _report(self, student: int, **kw) -> dict:
         return ERD.weekly_report_for_student(self.school, self.cid, student, week=self.WEEK, **kw)
 
+
+class LoaderTests(LoaderFixture, unittest.TestCase):
+    """Loader behaviour against the seeded class."""
+
     def test_runs_in_week_only(self) -> None:
         r = self._report(self.aspen)
         runs = r["reporting_period"]["runs"]
@@ -489,9 +498,11 @@ class LoaderTests(unittest.TestCase):
     def test_off_roster_student_is_none(self) -> None:
         self.assertIsNone(self._report(999999))
 
-    def _table_digest(self) -> dict[str, int]:
-        """Row counts for every user table in the school and game databases."""
-        out: dict[str, int] = {}
+    def _table_digest(self) -> dict[str, str]:
+        """SHA-256 of every row of every user table in the school and game databases."""
+        import hashlib
+
+        out: dict[str, str] = {}
         for prefix, conn in (("school", self.school.conn), ("game", self.school.game.conn)):
             names = [
                 str(r[0])
@@ -502,16 +513,26 @@ class LoaderTests(unittest.TestCase):
                 )
             ]
             for name in names:
-                out[f"{prefix}.{name}"] = int(
-                    conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                rows = sorted(
+                    repr(tuple(r)) for r in conn.execute(f'SELECT * FROM "{name}"')
                 )
+                out[f"{prefix}.{name}"] = hashlib.sha256(
+                    "\n".join(rows).encode("utf-8")
+                ).hexdigest()
         return out
 
     def test_report_writes_nothing(self) -> None:
+        """No table changes by one row or one byte (a per-table content hash)."""
         before = self._table_digest()
+        self.assertGreater(len(before), 20)
         self._report(self.aspen)
         self._report(self.birch)
-        self.assertEqual(before, self._table_digest())
+        ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
+        after = self._table_digest()
+        self.assertEqual(
+            [t for t in before if before[t] != after.get(t)], [], "a table changed"
+        )
+        self.assertEqual(set(before), set(after))
 
     def test_plan_gate_follows_the_class_teacher(self) -> None:
         self.assertTrue(ERD.weekly_report_enabled(self.school, self.cid))
@@ -531,11 +552,13 @@ class LoaderTests(unittest.TestCase):
         self.school.conn.execute("UPDATE users SET plan = 'pro' WHERE id = ?", (int(basic["id"]),))
         self.assertTrue(has_feature(self.school.get_user_by_email("basic@example.com"), KEY))
 
-    def test_teacher_settings_show_no_new_row(self) -> None:
-        """MCK-543 ships no teacher UI; MCK-544 removes the hide."""
+    def test_teacher_settings_shows_the_pro_row(self) -> None:
+        """MCK-544 ships the page, so the plan table lists it (Pro only)."""
         rows = teacher_plan_comparison_rows(self.school.get_user_by_email("teacher@example.com"))
-        self.assertNotIn(KEY, json.dumps(rows))
-        self.assertNotIn("Weekly engagement report", json.dumps(rows))
+        row = next(r for r in rows if r["key"] == KEY)
+        self.assertEqual(row["label"], "Weekly engagement report")
+        self.assertFalse(row["basic_included"])
+        self.assertTrue(row["pro_included"])
 
     def test_unowned_class_is_off(self) -> None:
         self.assertFalse(ERD.weekly_report_enabled(self.school, 987654))
@@ -691,6 +714,168 @@ class LoaderTests(unittest.TestCase):
         r = self._report(self.birch)
         self.assertEqual(r["quick"]["group_work"]["skipped_activities"], 0)
 
+
+    # ---- MCK-544: class-level pass, caveat scope, statement bound ----
+
+    def _count_statements(self, fn) -> int:
+        """Run ``fn`` and count every SQL statement on the school and game connections."""
+        seen: list[str] = []
+        conns = [self.school.conn, self.school.game.conn]
+        for c in conns:
+            c.set_trace_callback(seen.append)
+        try:
+            fn()
+        finally:
+            for c in conns:
+                c.set_trace_callback(None)
+        return len(seen)
+
+    def _add_history(self, n: int, *, other_class: bool) -> None:
+        """Insert ``n`` old ended runs (and sessions) outside the week."""
+        offering = int(
+            self.school.game.get_class(self.cid).get("offering_id") or 1
+        )
+        start = getattr(self, "_hist_next", 0)
+        self._hist_next = start + n
+        for i in range(start, start + n):
+            cid = self.cid + 100 if other_class else self.cid
+            key = f"hist-{'o' if other_class else 'c'}-{i}"
+            ended = f"2026-09-{1 + i % 25:02d}T15:00:00"
+            self._sql(
+                "INSERT INTO live_class_sessions (class_id, offering_id, session_code, "
+                "status, started_at, ended_at, run_key, mgs_session_id) "
+                "VALUES (?, ?, ?, 'ended', ?, ?, ?, ?)",
+                (cid, offering, f"H{'O' if other_class else 'C'}{i:04d}", ended, ended, key,
+                 9000 + i),
+            )
+            self._sql(
+                "INSERT OR REPLACE INTO participation_runs (class_id, run_key, is_real, "
+                "auto_is_real, discarded) VALUES (?, ?, 1, 1, 0)",
+                (cid, key),
+            )
+            self._sql(
+                "INSERT OR REPLACE INTO lesson_slides_latest (class_id, live_module, "
+                "live_slot, run_key, session_code, ended_at, presentation_url, "
+                "questions_json, updated_at, is_test) VALUES (?, ?, ?, ?, '', ?, '', '[]', ?, 0)",
+                (cid, f"M{1 + i // 9}", f"H{i}", key, ended, ended),
+            )
+            self._answer(key, "item:h", self.aspen, "catchup", ended)
+
+    def test_statement_count_is_bounded_by_the_week_not_by_history(self) -> None:
+        """A class with 10x the history reads the same number of statements."""
+        ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)  # warm lazy init
+        ERD.clear_caveat_cache()
+        small = self._count_statements(
+            lambda: ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
+        )
+        self._add_history(8, other_class=False)
+        self._add_history(8, other_class=True)
+        ERD.clear_caveat_cache()
+        medium = self._count_statements(
+            lambda: ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
+        )
+        self._add_history(80, other_class=False)
+        self._add_history(80, other_class=True)
+        ERD.clear_caveat_cache()
+        large = self._count_statements(
+            lambda: ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
+        )
+        self.assertEqual(small, medium)
+        self.assertEqual(medium, large)
+        self.assertLess(large, 400)
+
+    def test_class_pass_reads_less_than_one_report_per_student(self) -> None:
+        """The roster comes from one pass: no per-student fan-out of class reads."""
+        ERD.clear_caveat_cache()
+        one_pass = self._count_statements(
+            lambda: ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
+        )
+
+        def each() -> None:
+            for sid in (self.aspen, self.birch, self.cedar):
+                ERD.clear_caveat_cache()
+                ERD.weekly_report_for_student(self.school, self.cid, sid, week=self.WEEK)
+
+        separate = self._count_statements(each)
+        self.assertLess(one_pass, separate)
+
+    def test_default_roster_in_name_order_without_the_test_student(self) -> None:
+        reports = ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
+        self.assertEqual([r["subject"]["name"] for r in reports], ["Aspen", "Birch", "Cedar"])
+        test_ids = [
+            k
+            for k in self.school.class_codenames(self.cid, include_test_students=True)
+            if k not in {self.aspen, self.birch, self.cedar}
+        ]
+        self.assertTrue(test_ids, "fixture should have a Test Student")
+        self.assertIsNone(self._report(test_ids[0]))
+        only = ERD.weekly_report_for_class(
+            self.school, self.cid, student_ids=[self.birch, 999999], week=self.WEEK
+        )
+        self.assertEqual([r["subject"]["name"] for r in only], ["Birch"])
+
+    def test_class_pass_equals_the_student_form(self) -> None:
+        now = datetime(2026, 12, 4, 12, 0, 0)
+        whole = {
+            r["subject"]["student_id"]: r
+            for r in ERD.weekly_report_for_class(
+                self.school, self.cid, week=self.WEEK, now=now
+            )
+        }
+        for sid, report in whole.items():
+            alone = ERD.weekly_report_for_student(
+                self.school, self.cid, sid, week=self.WEEK, now=now
+            )
+            self.assertEqual(alone, report)
+
+    def test_caveat_plan_is_scoped_to_the_class_week_and_cached(self) -> None:
+        """One scoped plan per class-week: week-start `since`, this class, these runs."""
+        import mck542_attendance_recompute as M542
+
+        calls: list[dict] = []
+        held: list[bool] = []
+        real = M542.plan_recompute
+
+        def spy(school, since="", class_ids=None, run_keys=None):
+            lock = getattr(school, "_lock", None)
+            held.append(bool(lock is not None and getattr(lock, "_is_owned", lambda: False)()))
+            calls.append({"since": since, "class_ids": class_ids, "run_keys": run_keys})
+            return real(school, since=since, class_ids=class_ids, run_keys=run_keys)
+
+        with patch.object(M542, "plan_recompute", spy):
+            ERD.clear_caveat_cache()
+            ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
+            ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
+            ERD.weekly_report_for_student(self.school, self.cid, self.aspen, week=self.WEEK)
+        self.assertEqual(len(calls), 1, "once per class-week, then cached")
+        call = calls[0]
+        self.assertEqual(call["since"], "2026-11-29")
+        self.assertNotEqual(call["since"], "0000-01-01")
+        self.assertEqual(call["class_ids"], {self.cid})
+        self.assertEqual(call["run_keys"], {self.run_a, self.run_b, "run-e"})
+        self.assertEqual(held, [False], "the school lock is not held across the plan read")
+
+    def test_caveat_is_not_planned_for_a_week_before_oct_21(self) -> None:
+        import mck542_attendance_recompute as M542
+
+        with patch.object(M542, "plan_recompute") as plan:
+            r = ERD.weekly_report_for_class(self.school, self.cid, week="2026-10-14")
+        plan.assert_not_called()
+        self.assertTrue(all(not x["quick"]["attendance"]["caveat"] for x in r))
+
+    def test_plan_recompute_reads_only_the_asked_class(self) -> None:
+        import mck542_attendance_recompute as M542
+
+        self._add_history(5, other_class=True)
+        plans = M542.plan_recompute(
+            self.school, since="2026-01-01", class_ids={self.cid}
+        )
+        self.assertTrue(plans)
+        self.assertEqual({p.class_id for p in plans}, {self.cid})
+        keyed = M542.plan_recompute(
+            self.school, since="2026-01-01", class_ids={self.cid}, run_keys={self.run_a}
+        )
+        self.assertEqual([p.run_key for p in keyed], [self.run_a])
 
 
 if __name__ == "__main__":
