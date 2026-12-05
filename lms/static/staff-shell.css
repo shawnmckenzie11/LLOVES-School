@@ -3399,10 +3399,11 @@ body.staff-shell.course-live #class-list-pane.class-list-drawer {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  width: clamp(220px, 24vw, 320px);
-  max-width: min(320px, calc(100vw - 1.25rem));
+  /* MCK-610: 3×56px question columns, '+N earlier' chip, and Course/Part./Score. */
+  width: 540px;
+  max-width: min(540px, calc(100vw - 1.25rem));
   margin: 0;
-  padding: 0.45rem 0.55rem 0.65rem;
+  padding: 0.45rem 0.4rem 0.65rem;
   background: var(--live-pane-bg, #fff);
   border: 1px solid var(--live-border, #d5dde6);
   border-radius: 0 10px 10px 0;
@@ -3413,6 +3414,9 @@ body.staff-shell.course-live #class-list-pane.class-list-drawer {
 }
 body.staff-shell.course-live.class-list-open #class-list-pane.class-list-drawer {
   transform: translateX(0);
+  /* Above .onb-check (z-index 85) so the Getting started card cannot
+     cover the lower pane, including at a 390px viewport. */
+  z-index: 90;
 }
 body.staff-shell.course-live #class-list-pane.class-list-drawer[hidden] {
   display: none !important;
@@ -3429,6 +3433,17 @@ body.staff-shell.course-live #class-list-pane .class-list-head {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem 0.55rem;
+}
+body.staff-shell #class-list-pane.is-chip-in-head .class-list-head .ap-att-earlier {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0.2rem 0.55rem;
+  flex: 0 0 auto;
+}
+body.staff-shell #class-list-pane.is-chip-in-head .ap-att-earlier-veil {
+  display: none;
 }
 body.staff-shell.course-live #class-list-pane.class-list-drawer * {
   pointer-events: auto;
@@ -4667,12 +4682,6 @@ body.staff-shell .ap-att-readonly .ap-att-row {
   cursor: default;
   pointer-events: none;
 }
-body.staff-shell .ap-att-readonly .ap-att-plus {
-  pointer-events: auto;
-  cursor: pointer;
-  position: relative;
-  z-index: 1;
-}
 body.staff-shell .ap-att-row.is-late .ap-att-check {
   color: #b45309;
   font-weight: 700;
@@ -5477,30 +5486,59 @@ body.staff-shell .track-live-root .ap-att-mood {
   font-size: 1.15rem;
   justify-self: end;
 }
-body.staff-shell .track-live-root .ap-att-plus {
-  justify-self: end;
-  min-width: 2.4rem;
-  min-height: 1.7rem;
-  padding: 0.1rem 0.35rem;
-  font-size: 0.78rem;
-  font-weight: 750;
-  line-height: 1;
+/* MCK-610: newest-first 56px question columns, sticky name and Course/Part./Score,
+   '+N earlier' chip in the last header slot. */
+body.staff-shell #class-list-pane {
+  --ap-q-col: 56px;
+  --ap-chip-w: 72px;
+  --ap-left-w: 88px;
+  --ap-crs-w: 48px;
+  --ap-part-w: 52px;
+  --ap-score-w: 48px;
+  --ap-right-gap: 8px;
+  --ap-right-w: calc(var(--ap-crs-w) + var(--ap-part-w) + var(--ap-score-w) + 2 * var(--ap-right-gap));
+  --ap-row-h: 44px;
+  --ap-row-font: 18px;
+  padding: 0.4rem 0.5rem 0.45rem;
+}
+@media (max-height: 700px) {
+  body.staff-shell #class-list-pane {
+    --ap-row-h: 36px;
+    --ap-row-font: 16px;
+  }
+}
+body.staff-shell #class-list-pane .ap-att-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+body.staff-shell #class-list-pane .ap-att-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
 }
 body.staff-shell #class-list-pane .ap-att-cols,
 body.staff-shell #class-list-pane .ap-att-row {
   display: grid;
-  grid-template-columns: 1.25rem minmax(4.5rem, 1fr) 2.4rem 2.2rem auto;
-  gap: 0.25rem 0.4rem;
-  align-items: baseline;
-}
-body.staff-shell #class-list-pane .ap-att-cols[data-show-team="1"],
-body.staff-shell #class-list-pane .ap-att-list[data-show-team="1"] .ap-att-row,
-body.staff-shell #class-list-pane #ap-att-list[data-show-team="1"] .ap-att-row {
-  grid-template-columns: 1.25rem minmax(4.5rem, 1fr) 2.4rem 2.2rem auto;
+  grid-template-columns:
+    var(--ap-left-w)
+    repeat(var(--ap-q-n, 0), var(--ap-q-col))
+    var(--ap-right-w);
+  column-gap: 8px;
+  align-items: center;
+  min-width: calc(var(--ap-left-w) + var(--ap-q-n, 0) * var(--ap-q-col) + var(--ap-right-w) + 16px);
+  padding-right: 0;
 }
 body.staff-shell #class-list-pane .ap-att-cols {
-  padding: 0 0.15rem 0.2rem;
-  font-size: 0.68rem;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f8fafc;
+  min-height: var(--ap-row-h);
+  padding: 0 0 0.08rem 0;
+  font-size: 0.7rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -5512,12 +5550,70 @@ body.staff-shell #class-list-pane .ap-att-cols[hidden] {
 body.staff-shell #class-list-pane .ap-att-cols[data-show-team="0"] .ap-att-col-team {
   display: none;
 }
+body.staff-shell #class-list-pane .ap-att-who,
+body.staff-shell #class-list-pane .ap-att-col-who {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  min-height: var(--ap-row-h);
+  padding-right: 0.2rem;
+  background: var(--live-pane-bg, #fff);
+}
+body.staff-shell #class-list-pane .ap-att-col-who {
+  background: #f8fafc;
+}
+body.staff-shell #class-list-pane .ap-att-totals,
+body.staff-shell #class-list-pane .ap-att-col-totals {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: var(--ap-crs-w) var(--ap-part-w) var(--ap-score-w);
+  column-gap: var(--ap-right-gap);
+  justify-items: end;
+  align-items: center;
+  min-height: var(--ap-row-h);
+  background: var(--live-pane-bg, #fff);
+  box-shadow: -8px 0 8px var(--live-pane-bg, #fff);
+}
+body.staff-shell #class-list-pane .ap-att-col-totals {
+  background: #f8fafc;
+  box-shadow: -8px 0 8px #f8fafc;
+}
+body.staff-shell #class-list-pane .ap-att-scroll.has-earlier-chip .ap-att-row .ap-att-totals {
+  /* Hide marks under the chip slot without a white body veil, so row
+     dividers continue through to Course / Part. / Score. */
+  box-shadow: calc(-1 * var(--ap-chip-w)) 0 0 0 var(--live-pane-bg, #fff);
+}
 body.staff-shell #class-list-pane .ap-att-course,
-body.staff-shell #class-list-pane .ap-att-game,
-body.staff-shell #class-list-pane .ap-att-team {
-  font-size: 0.78rem;
-  font-variant-numeric: tabular-nums;
+body.staff-shell #class-list-pane .ap-att-part,
+body.staff-shell #class-list-pane .ap-att-score,
+body.staff-shell #class-list-pane .ap-att-col-course,
+body.staff-shell #class-list-pane .ap-att-col-part,
+body.staff-shell #class-list-pane .ap-att-col-score {
+  width: 100%;
   text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+body.staff-shell #class-list-pane .ap-att-q,
+body.staff-shell #class-list-pane .ap-att-col-q {
+  text-align: center;
+  font-size: var(--ap-row-font);
+}
+body.staff-shell #class-list-pane .ap-att-q.is-right { color: #0f766e; font-weight: 700; }
+body.staff-shell #class-list-pane .ap-att-q.is-wrong { color: #b91c1c; font-weight: 700; }
+body.staff-shell #class-list-pane .ap-att-q.is-in { color: #475569; }
+body.staff-shell #class-list-pane .ap-att-q.is-missed { color: #94a3b8; }
+body.staff-shell #class-list-pane .ap-att-course,
+body.staff-shell #class-list-pane .ap-att-part,
+body.staff-shell #class-list-pane .ap-att-score,
+body.staff-shell #class-list-pane .ap-att-team {
+  font-size: var(--ap-row-font);
   color: #1e293b;
   font-weight: 650;
 }
@@ -5527,8 +5623,35 @@ body.staff-shell #class-list-pane .ap-att-team {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-body.staff-shell #class-list-pane {
-  padding: 0.4rem 0.5rem 0.45rem;
+body.staff-shell #class-list-pane .ap-att-earlier-veil {
+  position: absolute;
+  top: 0;
+  width: var(--ap-chip-w);
+  background: #f8fafc;
+  z-index: 4;
+  pointer-events: none;
+}
+body.staff-shell #class-list-pane .ap-att-earlier {
+  position: absolute;
+  top: 0;
+  width: var(--ap-chip-w);
+  height: var(--ap-row-h);
+  z-index: 5;
+  margin: 0;
+  padding: 0 0.25rem;
+  border: 0;
+  border-radius: 999px;
+  background: #e8eef5;
+  color: #334155;
+  font-family: inherit;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  text-transform: none;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
 }
 body.staff-shell #class-list-pane #ap-panel-att {
   flex: 1 1 auto;
@@ -5576,53 +5699,42 @@ body.staff-shell #class-list-pane .ap-guest-on-chip {
 body.staff-shell #class-list-pane #ap-att-list {
   display: flex;
   flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
+  flex: 0 0 auto;
+  overflow: visible;
   gap: 0;
 }
 body.staff-shell #class-list-pane .ap-att-readonly .ap-att-row,
 body.staff-shell #class-list-pane .ap-att-row {
-  min-height: 1.35rem;
+  min-height: var(--ap-row-h);
   margin: 0;
-  padding: 0.05rem 0.2rem;
+  padding: 0;
   border: 0;
   border-radius: 0;
   border-bottom: 1px solid #e2e8f0;
-  background: transparent;
+  background: var(--live-pane-bg, #fff);
   align-items: center;
+  font-size: var(--ap-row-font);
 }
 body.staff-shell #class-list-pane .ap-att-row.is-present,
 body.staff-shell #class-list-pane .ap-att-row.is-guest {
-  background: transparent;
+  background: var(--live-pane-bg, #fff);
 }
 body.staff-shell #class-list-pane .ap-att-name {
-  font-size: 0.78rem;
+  font-size: var(--ap-row-font);
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-body.staff-shell #class-list-pane .ap-att-course,
-body.staff-shell #class-list-pane .ap-att-game,
-body.staff-shell #class-list-pane .ap-att-team {
-  font-size: 0.72rem;
-}
-body.staff-shell #class-list-pane .ap-att-plus {
-  min-width: 1.55rem;
-  min-height: 1.15rem;
-  padding: 0 0.15rem;
-  font-size: 0.68rem;
-}
 body.staff-shell #class-list-pane .ap-att-check {
-  font-size: 0.72rem;
+  flex: 0 0 1.1rem;
+  width: 1.1rem;
+  font-size: var(--ap-row-font);
   line-height: 1;
+  text-align: center;
 }
-body.staff-shell #class-list-pane .ap-att-cols {
-  padding: 0 0.2rem 0.08rem;
-  font-size: 0.62rem;
-}
+
 body.staff-shell .ap-choice-stack {
   display: flex;
   flex-direction: column;
@@ -11504,3 +11616,52 @@ canvas.ls-review-board {
   left: 0.2rem;
 }
 
+
+/* MCK-618: Formative row in the question editor. */
+body.staff-shell .live-add-q-formative-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+body.staff-shell .live-add-q-formative-points {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+body.staff-shell .live-add-q-points-seg {
+  display: inline-flex;
+  border: 1px solid var(--border, #cbd5e1);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+body.staff-shell .live-add-q-points-seg button {
+  min-width: 44px;
+  min-height: 44px;
+  border: 0;
+  border-right: 1px solid var(--border, #cbd5e1);
+  background: transparent;
+  color: inherit;
+  font-weight: 700;
+}
+
+body.staff-shell .live-add-q-points-seg button:last-child {
+  border-right: 0;
+}
+
+body.staff-shell .live-add-q-points-seg button[aria-checked="true"] {
+  background: #2563eb;
+  color: #fff;
+}
+
+body.staff-shell .live-add-q-points-seg button:disabled {
+  opacity: 0.55;
+}
+
+body.staff-shell .live-add-q-formative-row[hidden] {
+  display: none;
+}

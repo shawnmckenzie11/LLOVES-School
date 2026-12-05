@@ -115,6 +115,16 @@ def create_live_bank_question(
     if kind == "poll":
         payload["options"] = []
         payload["choices"] = []
+        try:
+            from formative_item import apply_to_payload, wants_formative
+        except ImportError:
+            from lms.formative_item import apply_to_payload, wants_formative
+        if wants_formative(body):
+            payload["answer_with"] = str(body.get("answer_with") or "board")
+            body["live_points"] = apply_to_payload(
+                payload, body.get("live_points", body.get("livePoints"))
+            )
+            body["live_response_mode"] = "individual"
     if kind == "team_draw":
         payload["type"] = "team_draw"
         payload["publish_modes"] = ["group_submit"]

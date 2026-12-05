@@ -477,6 +477,11 @@
   font-size: 0.75rem;
 }
 
+.wb-live-panel-status.is-approved {
+  color: #4ade80;
+  font-weight: 650;
+}
+
 .wb-live-feedback .wb-live-pen {
   display: inline-flex;
   align-items: center;
@@ -1032,4 +1037,146 @@ body.student-home:has(#canvas-pane:not([hidden])) {
 .qboard-tools {
   display: flex;
   justify-content: flex-end;
+}
+
+/* MCK-618: Formative review in the board grid and side panel. */
+.wb-formative-review .wb-fx-hidden {
+  display: none !important;
+}
+
+.wb-fx {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+
+.wb-fx-label {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0;
+  font-weight: 650;
+}
+
+.wb-fx-source {
+  font-weight: 400;
+  font-size: 0.85rem;
+  opacity: 0.75;
+}
+
+.wb-fx textarea {
+  width: 100%;
+  min-height: 6rem;
+  font-family: inherit;
+  font-size: 1rem;
+}
+
+.wb-fx-points {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.wb-fx-points button {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.5);
+  background: transparent;
+  color: inherit;
+  font-weight: 700;
+}
+
+.wb-fx-points button[aria-checked="true"] {
+  background: #2dd4bf;
+  border-color: #2dd4bf;
+  color: #042f2e;
+}
+
+.wb-fx-approve {
+  min-height: 44px;
+  border-radius: 8px;
+  border: 0;
+  background: #2563eb;
+  color: #fff;
+  font-weight: 700;
+}
+
+.wb-fx-approve:disabled {
+  opacity: 0.5;
+}
+
+.wb-fx-status {
+  margin: 0;
+  min-height: 0;
+  font-size: 0.9rem;
+}
+
+.wb-fx-status:empty {
+  display: none;
+}
+
+.wb-fx-status.is-approved {
+  color: #4ade80;
+  font-weight: 650;
+}
+
+.wb-fx-needs {
+  min-height: 44px;
+  padding: 0 0.8rem;
+  border-radius: 999px;
+  border: 1px solid #f59e0b;
+  background: transparent;
+  color: #fbbf24;
+  font-weight: 650;
+}
+
+.wb-fx-needs.is-zero {
+  border-color: rgba(148, 163, 184, 0.55);
+  color: #cbd5e1;
+}
+
+.wb-fx-needs[aria-pressed="true"] {
+  background: #f59e0b;
+  color: #1f1300;
+}
+
+.wb-fx-needs.is-zero[aria-pressed="true"] {
+  background: #475569;
+  color: #f8fafc;
+}
+
+.wb-live-tile {
+  position: relative;
+}
+
+.wb-fx-badge {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.wb-live-tile.is-draft .wb-fx-badge {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+
+.wb-live-tile.is-draft .wb-fx-badge::before {
+  content: "● ";
+}
+
+.wb-live-tile.is-approved .wb-fx-badge {
+  background: rgba(34, 197, 94, 0.2);
+  color: #4ade80;
+}
+
+.wb-live-tile.is-none {
+  opacity: 0.85;
+}
+
+.wb-fx-filter .wb-live-tile.is-approved {
+  display: none;
 }

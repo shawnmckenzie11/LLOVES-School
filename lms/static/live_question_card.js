@@ -379,6 +379,20 @@ export function lifecycleAnswerKind(item) {
  * @param {QuestionFormatter} formatQuestionHtml
  * @returns {string}
  */
+
+/**
+ * Type kicker on a student live card. Formative stays "Formative", not "POLL".
+ * @param {any} body Question payload.
+ * @param {string} [fallbackKind]
+ * @returns {string}
+ */
+export function liveQuestionTypeLabel(body, fallbackKind) {
+  const payload = body && typeof body === "object" ? body : {};
+  if (payload.formative_item) return "Formative";
+  const raw = String(payload.type || fallbackKind || "Question").trim();
+  return raw ? raw.toUpperCase() : "QUESTION";
+}
+
 export function liveQuestionHeadHtml(content, fallbackKind, formatQuestionHtml) {
   const body = content && typeof content === "object" ? content : {};
   const title = String(body.title || "").trim();
@@ -389,10 +403,13 @@ export function liveQuestionHeadHtml(content, fallbackKind, formatQuestionHtml) 
     Boolean(String(body.image_url || "").trim()) &&
     body.image_as_board_background !== false;
   const imageBody = boardBg ? { ...body, image_url: "", image_urls: [] } : body;
+  const typeLabel = liveQuestionTypeLabel(body, fallbackKind);
+  const kickerClass =
+    typeLabel === "Formative"
+      ? "student-live-card-kicker is-formative"
+      : "student-live-card-kicker";
   return `<div class="student-live-card-head">
-          <span class="student-live-card-kicker">${escapeText(
-            String(body.type || fallbackKind || "Question").toUpperCase()
-          )}</span>
+          <span class="${kickerClass}">${escapeText(typeLabel)}</span>
         </div>
         ${questionImageHtmlStudent(imageBody)}
         <h2>${lifecyclePromptHtml({

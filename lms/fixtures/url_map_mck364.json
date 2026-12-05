@@ -519,6 +519,16 @@
       "api_lesson_slides_explore_full_participation"
     ],
     [
+      "/api/classes/<int:class_id>/lesson-slides/formative-review",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS",
+        "POST"
+      ],
+      "api_lesson_formative_review"
+    ],
+    [
       "/api/classes/<int:class_id>/lesson-slides/table",
       [
         "GET",
@@ -984,6 +994,15 @@
       "api_live_session_canvas_presence"
     ],
     [
+      "/api/live-sessions/<int:session_id>/class-list-grid",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "api_live_class_list_grid"
+    ],
+    [
       "/api/live-sessions/<int:session_id>/flags",
       [
         "GET",
@@ -1237,6 +1256,14 @@
       "api_question_board_clear"
     ],
     [
+      "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/boards/<path:board_key>/formative-approve",
+      [
+        "OPTIONS",
+        "POST"
+      ],
+      "api_formative_approve"
+    ],
+    [
       "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/boards/<path:board_key>/ink",
       [
         "OPTIONS",
@@ -1267,6 +1294,15 @@
         "POST"
       ],
       "api_question_boards_show_all"
+    ],
+    [
+      "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/formative-review",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "api_formative_review"
     ],
     [
       "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/participation",
@@ -2780,6 +2816,15 @@
         "OPTIONS"
       ],
       "staff_participation_page"
+    ],
+    [
+      "/staff/classes/<int:class_id>/weekly-report",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "staff_weekly_report_page"
     ],
     [
       "/staff/offerings/<int:offering_id>/lesson-slides/<lesson_key>.html",

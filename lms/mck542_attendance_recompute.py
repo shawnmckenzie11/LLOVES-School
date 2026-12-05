@@ -114,13 +114,20 @@ def plan_recompute(
     school: Any,
     since: str = DEFAULT_SINCE,
     class_ids: set[int] | None = None,
+    run_keys: set[str] | None = None,
 ) -> list[ColumnPlan]:
     """Compare each stored End Class column with its own session. Read only.
+
+    The session read is scoped by ``class_ids`` in SQL, so a one-class call
+    never reads another class's history. ``run_keys`` limits the per-column
+    work to those runs; the ambiguous-column check still sees every session
+    of the class.
 
     Args:
         school: Open ``SchoolDB``.
         since: First day (``YYYY-MM-DD``) of live sessions to scan.
         class_ids: Only these classes. ``None`` scans every class.
+        run_keys: Only these run keys. ``None`` plans every run.
 
     Returns:
         One plan per mapped live session started on or after ``since``.
@@ -128,19 +135,29 @@ def plan_recompute(
     from participation_real_students import exclude_participation_answer_student_ids
 
     game = school.game
+    scope_sql = ""
+    scope_params: list[Any] = []
+    if class_ids is not None:
+        wanted_classes = sorted({int(c) for c in class_ids})
+        if not wanted_classes:
+            return []
+        scope_sql = f" AND class_id IN ({','.join('?' * len(wanted_classes))})"
+        scope_params = list(wanted_classes)
     with school._lock:
         live_rows = [
             dict(r)
             for r in school.conn.execute(
-                """
+                f"""
                 SELECT id, class_id, run_key, mgs_session_id,
                        COALESCE(is_test, 0) AS is_test, started_at
                 FROM live_class_sessions
-                WHERE status != 'active'
+                WHERE status != 'active'{scope_sql}
                 ORDER BY class_id, id
-                """
+                """,
+                scope_params,
             ).fetchall()
         ]
+    excluded_by_class: dict[int, set[int]] = {}
     by_column: dict[int, list[dict[str, Any]]] = {}
     for row in live_rows:
         if row["mgs_session_id"] not in (None, ""):
@@ -151,6 +168,8 @@ def plan_recompute(
         if str(row["started_at"] or "")[:10] < since:
             continue
         if class_ids is not None and int(row["class_id"]) not in class_ids:
+            continue
+        if run_keys is not None and run_key not in run_keys:
             continue
         if int(row["is_test"]) or _is_catchup(run_key):
             continue
@@ -186,7 +205,9 @@ def plan_recompute(
             # every attendee row. Then "who joined" is unknown, not empty.
             plan.skip = "no_attendee_rows"
             continue
-        excluded = exclude_participation_answer_student_ids(cid, school)
+        if cid not in excluded_by_class:
+            excluded_by_class[cid] = exclude_participation_answer_student_ids(cid, school)
+        excluded = excluded_by_class[cid]
         correct = {
             int(s)
             for s in school.present_student_ids_for_live_class(cid, session_id=live_id)

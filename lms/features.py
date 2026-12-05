@@ -57,6 +57,8 @@ FEATURE_REGISTRY: dict[str, bool] = {
     "group_draw": False,
     "portfolio_gdoc": False,
     "news_wire_extras": False,
+    # Weekly student engagement report (MCK-543 compute, MCK-544 page). Pro only.
+    "weekly_engagement_report": False,
 }
 
 FEATURE_KEYS: tuple[str, ...] = tuple(FEATURE_REGISTRY)
@@ -87,6 +89,7 @@ FEATURE_DISPLAY_LABELS: dict[str, str] = {
     "group_draw": "Group draw",
     "portfolio_gdoc": "Portfolio to Google Doc",
     "news_wire_extras": "News wire extras",
+    "weekly_engagement_report": "Weekly engagement report",
 }
 
 # school_settings key. Set after the first grant so a later boot does not
