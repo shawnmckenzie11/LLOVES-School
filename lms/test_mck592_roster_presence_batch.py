@@ -324,7 +324,8 @@ class StudentPollPresenceBatchTests(ChallengeHarness):
         body_text = rv.get_data(as_text=True)
         self.assertEqual(rv.status_code, 200, body_text[:400])
         self.assertGreater(self._list_calls, 0)
-        self.assertEqual(self._overlay.get_by_ids_calls, self._list_calls)
+        # One Postgres roster batch; later lists in this /state reuse it.
+        self.assertEqual(self._overlay.get_by_ids_calls, 1)
 
     def test_visit_token_resolved_once_per_student_poll(self) -> None:
         """Visit-token lookup memoizes to one ``resolve`` per HTTP request."""

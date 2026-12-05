@@ -195,16 +195,23 @@ def _question_row(
         from lms.vote_build import is_vote_mc
 
     is_vote = record_only or is_vote_mc(payload)
+    try:
+        from formative_item import is_formative
+    except ImportError:
+        from lms.formative_item import is_formative
+    formative = is_formative(payload)
     weight = 0 if is_vote else item_participation_weight(
         str(prompt_kind or ""), item_json=item_json
     )
-    editable = (not record_only) and bucket in EDITABLE_BUCKETS and not is_vote
+    # Formative points go through Approve & send only — no second Explore path.
+    editable = (not record_only) and bucket in EDITABLE_BUCKETS and not is_vote and not formative
     return {
         "question_key": str(question_key),
         "bucket": bucket,
         "stem": str(payload.get("text") or payload.get("prompt") or "").strip()[:300],
         "weight": int(weight),
         "editable": editable,
+        "formative": bool(formative),
         "has_correct": bucket in CORRECT_BUCKETS,
         "record_only": bool(record_only),
         "offered_at": str(offered_at or ""),
@@ -370,6 +377,66 @@ def _changes(school: Any, class_id: int, run_key: str) -> dict[tuple[int, str], 
     }
 
 
+
+def _formative_cell_states(
+    school: Any, class_id: int, run_key: str, questions: list[dict[str, Any]]
+) -> dict[tuple[int, str], dict[str, Any]]:
+    """Approved or pending Formative rows for one run, keyed by student and question.
+
+    Pending answers have earned 0 and are not participated. Approved rows
+    carry the teacher's final points. Catch-up credit is unchanged here
+    (MCK-608: post-class board credit stays on the course column).
+    """
+    keys = [str(q["question_key"]) for q in questions if q.get("formative")]
+    if not keys:
+        return {}
+    placeholders = ",".join("?" * len(keys))
+    with school._lock:
+        rows = school.conn.execute(
+            f"""
+            SELECT f.student_id, f.question_key, f.status, f.final_points,
+                   f.points_possible_snapshot
+            FROM formative_feedback f
+            JOIN live_class_sessions s ON s.id = f.live_session_id
+            WHERE f.class_id = ? AND s.run_key = ? AND f.question_key IN ({placeholders})
+            """,
+            (int(class_id), str(run_key), *keys),
+        ).fetchall()
+        credit = school.conn.execute(
+            f"""
+            SELECT student_id, question_key, worth, delta, completed
+            FROM board_poll_credit
+            WHERE run_key = ? AND question_key IN ({placeholders})
+            """,
+            (str(run_key), *keys),
+        ).fetchall()
+    from formative_item import STUDENT_STATUSES
+
+    out: dict[tuple[int, str], dict[str, Any]] = {}
+    for row in credit:
+        if not int(row["completed"] or 0):
+            continue
+        key = (int(row["student_id"]), str(row["question_key"]))
+        worth = int(row["worth"] or 0)
+        out[key] = {
+            "submitted": True,
+            "approved": False,
+            "earned": 0,
+            "possible": worth or 1,
+        }
+    for row in rows:
+        key = (int(row["student_id"]), str(row["question_key"]))
+        approved = str(row["status"] or "") in STUDENT_STATUSES
+        possible = int(row["points_possible_snapshot"] or (out.get(key) or {}).get("possible") or 1)
+        out[key] = {
+            "submitted": True,
+            "approved": approved,
+            "earned": int(row["final_points"] or 0) if approved else 0,
+            "possible": possible,
+        }
+    return out
+
+
 def read_run_cells(
     school: Any,
     class_id: int,
@@ -398,6 +465,7 @@ def read_run_cells(
     qs = questions if questions is not None else run_questions(school, class_id, run_key)
     answers = _answers_by_cell(school, class_id, run_key)
     changes = _changes(school, class_id, run_key)
+    formative_cells = _formative_cell_states(school, class_id, run_key, qs)
     if student_ids is None:
         ids = sorted({sid for sid, _ in answers} | {sid for sid, _ in changes})
     else:
@@ -412,6 +480,17 @@ def read_run_cells(
                 "participated": stored is not None,
                 "correct": auto_correct(q["bucket"], q["_payload"], answer if stored else None),
             }
+            if q.get("formative"):
+                fx = formative_cells.get((sid, qkey), {})
+                approved = bool(fx.get("approved"))
+                submitted = stored is not None or bool(fx.get("submitted"))
+                raw = {
+                    "participated": approved,
+                    "correct": None,
+                    "pending": submitted and not approved,
+                    "earned": int(fx.get("earned") or 0) if approved else 0,
+                    "possible": int(fx.get("possible") or q.get("weight") or 1),
+                }
             adjusted = dict(raw)
             change = changes.get((sid, qkey))
             if change is not None:
@@ -622,6 +701,29 @@ def _live_session_ids_for_run(school: Any, class_id: int, run_key: str) -> list[
     return [int(row["id"]) for row in rows]
 
 
+def live_chip_participation_totals(
+    school: Any, class_id: int, live_session_id: int, student_id: int
+) -> tuple[float, int]:
+    """In-class chip for one student on one live session: individual plus group.
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        live_session_id: ``live_class_sessions.id``.
+        student_id: Roster id.
+
+    Returns:
+        ``(earned, offered)`` from the same card the student's phone shows.
+    """
+    card = school._live_student_card(int(class_id), int(live_session_id), int(student_id))
+    earned, offered = _parse_tier1_parts(str(card.get("tier1") or "0/0"))
+    if card.get("group_activity"):
+        ge, go = _parse_tier1_parts(str(card.get("group_engagement") or "0/0"))
+        earned += ge
+        offered += go
+    return earned, offered
+
+
 def run_chip_participation_totals(
     school: Any, class_id: int, run_key: str, student_id: int
 ) -> tuple[float, int] | None:
@@ -649,8 +751,7 @@ def run_chip_participation_totals(
     cid = int(class_id)
     best: tuple[float, int] | None = None
     for live_session_id in session_ids:
-        card = school._live_student_card(cid, live_session_id, sid)
-        earned, offered = _parse_tier1_parts(str(card.get("tier1") or "0/0"))
+        earned, offered = live_chip_participation_totals(school, cid, live_session_id, sid)
         if best is None or offered > best[1] or (offered == best[1] and earned > best[0]):
             best = (earned, offered)
     return best if best is not None else (0.0, 0)
@@ -686,6 +787,59 @@ def run_graded_cell_participation_delta(
         adj_part = 1 if cell["adjusted"]["participated"] else 0
         delta += weight * (adj_part - raw_part)
     return delta
+
+
+def official_run_participation(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    student_id: int,
+    *,
+    cells: dict[tuple[int, str], dict[str, Any]] | None = None,
+    questions: list[dict[str, Any]] | None = None,
+) -> tuple[float, int]:
+    """Official participation (earned, offered) for one student on one run.
+
+    This is the same number Explore shows: the in-class chip when a live
+    session exists, otherwise the weekly-report totals, plus teacher cell
+    edits from :func:`read_run_cells`. Vote and win bonuses are in earned.
+    The offered denominator is not increased by a bonus.
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        run_key: Participation run key.
+        student_id: Roster id.
+        cells: ``read_run_cells`` output, when the caller already has it.
+        questions: ``run_questions`` output, when the caller already has it.
+
+    Returns:
+        ``(earned, offered)``. Earned is never negative.
+    """
+    qs = questions if questions is not None else run_questions(school, class_id, run_key)
+    sid = int(student_id)
+    if cells is None:
+        cells = read_run_cells(
+            school, class_id, run_key, student_ids=[sid], questions=qs
+        )
+    cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
+    chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
+    if chip_totals is not None:
+        earned, offered = chip_totals
+        return max(0.0, float(earned) + cell_delta), int(offered)
+    report = run_report_participation_totals(school, class_id, run_key, sid)
+    if report is not None:
+        return max(0.0, float(report[0]) + cell_delta), int(report[1])
+    part_n = 0.0
+    part_of = 0
+    for q in qs:
+        if int(q.get("weight") or 0) <= 0:
+            continue
+        part_of += int(q["weight"])
+        cell = cells.get((sid, str(q.get("question_key") or "")))
+        if cell is not None:
+            part_n += int(q["weight"]) * int(cell["adjusted"]["participated"])
+    return max(0.0, float(part_n)), int(part_of)
 
 
 def run_students(school: Any, class_id: int, run_key: str) -> list[dict[str, Any]]:
@@ -746,41 +900,28 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
             board = ""
             if pointer.get("copy_run_key") and (pointer.get("copy_board_key") or pointer.get("board_key")):
                 board = f"{pointer['copy_run_key']}|{pointer.get('copy_board_key') or pointer.get('board_key')}"
-            out_cells.append(
-                {
-                    "question_key": q["question_key"],
-                    "participated": bool(adj["participated"]),
-                    "correct": adj["correct"],
-                    "auto_participated": bool(cell["raw"]["participated"]),
-                    "auto_correct": cell["raw"]["correct"],
-                    "changed": cell["changed"],
-                    "source": cell["source"],
-                    "answer": answer_text(q["bucket"], q["_payload"], cell["answer"]),
-                    "board_key": board,
-                }
-            )
-        cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
-        chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
-        if chip_totals is not None:
-            earned, offered = chip_totals
-            # Explore = chip at End (in-class board credit included)
-            # + teacher cell edits. Post-class board credit stays on
-            # the course column and is not added here.
-            part_n = float(earned) + cell_delta
-            part_of = int(offered)
-        else:
-            report = run_report_participation_totals(school, class_id, run_key, sid)
-            if report is not None:
-                part_n = float(report[0]) + cell_delta
-                part_of = int(report[1])
-            else:
-                part_n = part_of = 0.0
-                for q in qs:
-                    cell = cells[(sid, q["question_key"])]
-                    if q["weight"] > 0:
-                        part_of += q["weight"]
-                        part_n += q["weight"] * int(cell["adjusted"]["participated"])
-        part_n = max(0.0, float(part_n))
+            out_cell = {
+                "question_key": q["question_key"],
+                "participated": bool(adj["participated"]),
+                "correct": adj["correct"],
+                "auto_participated": bool(cell["raw"]["participated"]),
+                "auto_correct": cell["raw"]["correct"],
+                "changed": cell["changed"],
+                "source": cell["source"],
+                "answer": answer_text(q["bucket"], q["_payload"], cell["answer"]),
+                "board_key": board,
+            }
+            if q.get("formative"):
+                out_cell["pending"] = bool(adj.get("pending"))
+                out_cell["earned"] = int(adj.get("earned") or 0)
+                out_cell["possible"] = int(adj.get("possible") or q.get("weight") or 1)
+            out_cells.append(out_cell)
+        # Explore = official_run_participation (chip or report totals
+        # + teacher cell edits). Post-class board credit stays on the
+        # course column and is not added here.
+        part_n, part_of = official_run_participation(
+            school, class_id, run_key, sid, cells=cells, questions=qs
+        )
         rows.append(
             {
                 **student,
@@ -802,6 +943,7 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                 "bucket": q["bucket"],
                 "stem": q["stem"],
                 "editable": q["editable"],
+                "formative": bool(q.get("formative")),
                 "has_correct": q["has_correct"],
                 "counted": q["weight"] > 0,
                 "weight": q["weight"],
@@ -813,6 +955,188 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
             }
         )
     return {"ok": True, "run_key": str(run_key), "questions": questions, "students": rows}
+
+
+def live_closed_questions(school: Any, session_id: int) -> list[dict[str, Any]]:
+    """Closed individual graded questions of a live session, oldest first.
+
+    Same picks as the End capture: individual publish and response mode, no
+    vote source, and ``participation_grade`` not 0. The payload is the
+    prompt's when it has one, else the playlist item's.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+
+    Returns:
+        ``_question_row`` dicts, each with ``prompt_id`` added.
+    """
+    with school._lock:
+        rows = school.conn.execute(
+            """
+            SELECT i.placement_key, i.item_json, i.prompt_id, i.published_at,
+                   pr.payload, COALESCE(pr.kind, '') AS kind
+            FROM live_session_items i
+            LEFT JOIN live_session_prompts pr ON pr.id = i.prompt_id
+            WHERE i.live_session_id = ? AND i.status = 'closed'
+              AND i.published_at IS NOT NULL AND i.prompt_id IS NOT NULL
+              AND COALESCE(NULLIF(TRIM(i.publish_mode), ''), 'individual') = 'individual'
+              AND COALESCE(NULLIF(TRIM(i.response_mode), ''), 'individual') = 'individual'
+            ORDER BY i.published_at, i.id
+            """,
+            (int(session_id),),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        raw = row["payload"] if str(row["payload"] or "").strip() not in ("", "{}") else row["item_json"]
+        payload = _loads(raw)
+        if isinstance(payload.get("vote_source"), dict):
+            continue
+        if payload.get("participation_grade", 1) == 0:
+            continue
+        question = _question_row(
+            question_key=f"item:{row['placement_key']}",
+            item_json=str(raw or "{}"),
+            prompt_kind=str(row["kind"] or ""),
+            offered_at=str(row["published_at"] or ""),
+            record_only=False,
+        )
+        question["prompt_id"] = int(row["prompt_id"])
+        out.append(question)
+    return out
+
+
+def live_explore_signature(school: Any, session_id: int) -> tuple:
+    """Cheap revision of everything the live grid reads, for caching.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+    """
+    sid = int(session_id)
+    with school._lock:
+        session = school.conn.execute(
+            "SELECT class_id, COALESCE(engagement_rev, 0) AS engagement_rev "
+            "FROM live_class_sessions WHERE id = ?",
+            (sid,),
+        ).fetchone()
+        items = school.conn.execute(
+            "SELECT COUNT(*), MAX(updated_at) FROM live_session_items "
+            "WHERE live_session_id = ? AND status = 'closed'",
+            (sid,),
+        ).fetchone()
+        answers = school.conn.execute(
+            """
+            SELECT COUNT(*), MAX(r.updated_at) FROM live_session_responses r
+            INNER JOIN live_session_items i ON i.prompt_id = r.prompt_id
+            WHERE i.live_session_id = ? AND i.status = 'closed'
+            """,
+            (sid,),
+        ).fetchone()
+        roster = 0
+        rev = 0
+        if session is not None:
+            rev = int(session["engagement_rev"] or 0)
+            row = school.conn.execute(
+                "SELECT COUNT(*) AS n FROM students WHERE class_id = ?",
+                (int(session["class_id"]),),
+            ).fetchone()
+            roster = int(row["n"] if row is not None else 0)
+    return (
+        tuple(items),
+        tuple(answers),
+        int(getattr(school, "_live_card_gen", 0)),
+        rev,
+        roster,
+    )
+
+
+def live_explore_payload(school: Any, session_id: int) -> dict[str, Any]:
+    """Read-only live version of the Explore grid for one active session.
+
+    Columns are the closed individual questions. Cells, ``auto_correct`` and
+    Score use the Explore code on live responses. Participation is the same
+    in-class chip Explore shows for the run. Cached by ``live_explore_signature``.
+
+    Args:
+        school: Open school database.
+        session_id: ``live_class_sessions.id``.
+
+    Returns:
+        ``{ok, session_id, questions, students}`` shaped like ``explore_payload``
+        without answer text, boards, or edit flags.
+    """
+    sid = int(session_id)
+    sig = live_explore_signature(school, sid)
+    cache = school.__dict__.setdefault("_live_explore_cache", {})
+    hit = cache.get(sid)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    with school._lock:
+        session = school.conn.execute(
+            "SELECT class_id FROM live_class_sessions WHERE id = ?", (sid,)
+        ).fetchone()
+    if session is None:
+        raise ExploreError("Session not found", 404)
+    cid = int(session["class_id"])
+    qs = live_closed_questions(school, sid)
+    answers: dict[tuple[int, int], dict[str, Any]] = {}
+    if qs:
+        marks = ",".join("?" * len(qs))
+        with school._lock:
+            rows = school.conn.execute(
+                f"""
+                SELECT student_id, prompt_id, response_json FROM live_session_responses
+                WHERE prompt_id IN ({marks}) AND student_id IS NOT NULL
+                """,
+                [q["prompt_id"] for q in qs],
+            ).fetchall()
+        for row in rows:
+            answers[(int(row["student_id"]), int(row["prompt_id"]))] = _loads(row["response_json"])
+    ids = set(school.present_student_ids_for_live_class(cid, session_id=sid))
+    ids |= {student for student, _ in answers}
+    from participation_real_students import exclude_participation_answer_student_ids
+
+    names = school._student_display_names(cid)
+    keep = sorted(
+        (ids & set(names)) - set(exclude_participation_answer_student_ids(cid, school)),
+        key=lambda s: (names.get(s, "").casefold(), s),
+    )
+    students: list[dict[str, Any]] = []
+    for student in keep:
+        cells: list[dict[str, Any]] = []
+        score_n = score_of = 0
+        for q in qs:
+            answer = answers.get((student, q["prompt_id"]))
+            correct = auto_correct(q["bucket"], q["_payload"], answer)
+            if correct is not None:
+                score_of += 1
+                score_n += int(correct)
+            cells.append({"participated": answer is not None, "correct": correct})
+        part_n, part_of = live_chip_participation_totals(school, cid, sid, student)
+        students.append(
+            {
+                "student_id": student,
+                "cells": cells,
+                "participation": {"n": part_n, "of": part_of},
+                "score": {"n": score_n, "of": score_of},
+            }
+        )
+    questions = [
+        {
+            "question_key": q["question_key"],
+            "number": number,
+            "bucket": q["bucket"],
+            "stem": q["stem"],
+            "has_correct": q["has_correct"],
+        }
+        for number, q in enumerate(qs, start=1)
+    ]
+    payload = {"ok": True, "session_id": sid, "questions": questions, "students": students}
+    if len(cache) > 8:
+        cache.clear()
+    cache[sid] = (sig, payload)
+    return payload
 
 
 def _flag(value: Any) -> int | None:
@@ -873,6 +1197,8 @@ def set_cell_change(
     from school_db import _now
 
     q = _check_cell(school, class_id, run_key, question_key, student_id)
+    if q.get("formative"):
+        raise ExploreError("Set Formative points with Approve & send.")
     if not q["editable"]:
         raise ExploreError("This question type can't be changed here.")
     part = _flag(participated)
@@ -1005,7 +1331,7 @@ def _bulk_missed_unlocked(
 ) -> list[tuple[int, str]]:
     """Missed weight>0 cells of the selected grid students. Caller holds the transaction."""
     _run_open_for_changes(school, class_id, run_key)
-    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0]
+    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0 and not q.get("formative")]
     students = [s for s in run_students(school, class_id, run_key) if s["student_id"] in wanted]
     cells = read_run_cells(
         school, class_id, run_key, student_ids=[s["student_id"] for s in students], questions=qs
@@ -1019,7 +1345,7 @@ def _bulk_missed_unlocked(
 
 def missed_summary(school: Any, class_id: int, run_key: str) -> dict[str, int]:
     """How many students and cells the bulk button would change, for its confirm."""
-    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0]
+    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0 and not q.get("formative")]
     students = run_students(school, class_id, run_key)
     cells = read_run_cells(
         school, class_id, run_key, student_ids=[s["student_id"] for s in students], questions=qs

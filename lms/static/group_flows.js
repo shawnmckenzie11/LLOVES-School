@@ -282,6 +282,37 @@ export function turnsCardIsStale(prev, next) {
 }
 
 /**
+ * True when ``next`` group_submit would undo a newer local or server submit.
+ * A slow /state must not repaint an open MC card after this phone locked in.
+ * @param {any} prev Current ``group_submit``.
+ * @param {any} next Incoming ``group_submit``.
+ * @returns {boolean}
+ */
+export function groupSubmitCardIsStale(prev, next) {
+  if (turnsCardIsStale(prev, next)) return true;
+  const prevSub = Boolean(prev?.submitted || prev?.locked);
+  const nextSub = Boolean(next?.submitted || next?.locked);
+  if (prevSub && !nextSub) return true;
+  const a = Number(prev?.rev);
+  const b = Number(next?.rev);
+  if (Number.isFinite(a) && Number.isFinite(b) && b < a) return true;
+  return false;
+}
+
+/**
+ * Keep the newer group_submit snapshot. Stale server rows lose to local submit.
+ * @param {any} prev
+ * @param {any} next
+ * @returns {any}
+ */
+export function mergeGroupSubmitState(prev, next) {
+  if (!next || typeof next !== "object") return prev;
+  if (!prev || typeof prev !== "object") return next;
+  if (groupSubmitCardIsStale(prev, next)) return prev;
+  return next;
+}
+
+/**
  * Take-turns card: spots, remaining options, one cue line, Undo.
  * @param {any} group ``item.group_submit`` with ``turns``
  * @param {{options: {id: string, label: string}[], itemId: number, note?: string}} opts

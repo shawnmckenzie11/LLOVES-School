@@ -1113,33 +1113,28 @@ def _cap_text(raw: Any) -> str:
     return text
 
 
-def contributor_ids(rows: list[dict[str, Any]]) -> set[int]:
-    """Roster ids that left a stroke or a text label on one board.
+def contributor_ids(rows: list[dict[str, Any]], *, board_key: str = "") -> set[int]:
+    """Roster ids with visible student ink on one board.
 
-    Teacher ink does not count. A stroke that was erased is gone from
-    the fold, so that student is waiting again. An unfinished stroke
-    still counts: they have added to the board.
+    Teacher ink does not count. Strokes, text, and equations count.
+    Board pictures are not included (same as main).
 
     Args:
         rows: Stored rows for one board.
+        board_key: Optional ``team:`` or ``solo:`` hint for callers.
     """
+    from board_contribution import folded_contributor_ids
     from board_ops import fold_one_board
 
     view = fold_one_board(rows, include_feedback=False)
-    found: set[int] = set()
-    for stroke in view.get("strokes") or []:
-        if not isinstance(stroke, dict) or not stroke.get("points"):
-            continue
-        owner = str(stroke.get("owner") or "")
-        if owner.isdigit():
-            found.add(int(owner))
-    for label in view.get("texts") or []:
-        if not isinstance(label, dict) or not str(label.get("text") or "").strip():
-            continue
-        owner = str(label.get("owner") or "")
-        if owner.isdigit():
-            found.add(int(owner))
-    return found
+    key = str(board_key or "").strip()
+    if not key:
+        for row in rows:
+            candidate = str(row.get("board_key") or "").strip()
+            if candidate:
+                key = candidate
+                break
+    return folded_contributor_ids(view, key)
 
 
 def team_id_for_sort(school: Any, session_id: int, sort_order: int) -> int | None:
@@ -1231,7 +1226,8 @@ def group_board_blocked(
         rows = _rows_without_relock(school, run_key, f"team:{int(sort)}")
     except Exception:  # noqa: BLE001 - a missing table should not stall Skip
         return []
-    contributed = contributor_ids(rows)
+    board_key = f"team:{int(sort)}"
+    contributed = contributor_ids(rows, board_key=board_key)
     return [
         sid
         for sid in school._present_without_skips(item, int(team_id))
@@ -1349,7 +1345,7 @@ def _live_award_ids(
         item: Lifecycle row.
         member_ids: Roster ids on the board at submit time.
     """
-    skipped = school._skipped_ids_for_live_item(int(item["id"]))
+    skipped = school._skipped_ids_for_live_item(item)
     mode = str(item.get("response_mode") or item.get("publish_mode") or "")
     group = mode == "group_shared" or str(item.get("publish_mode") or "") == "group_shared"
     session_id = int(item.get("live_session_id") or 0)
@@ -1369,6 +1365,8 @@ def _gate_members(
     item: dict[str, Any],
     member_ids: list[int],
     rows: list[dict[str, Any]],
+    *,
+    board_key: str,
 ) -> list[int]:
     """Members who still block Submit. Skipped and absent members do not.
 
@@ -1377,11 +1375,12 @@ def _gate_members(
         item: Lifecycle row.
         member_ids: Roster ids on this board.
         rows: Stored ink for the board.
+        board_key: Board key for contribution rules.
     """
-    skipped = school._skipped_ids_for_live_item(int(item["id"]))
+    skipped = school._skipped_ids_for_live_item(item)
     session_id = int(item.get("live_session_id") or 0)
     present = _present_roster_ids(school, session_id) if session_id else None
-    contributed = contributor_ids(rows)
+    contributed = contributor_ids(rows, board_key=str(board_key))
     blocked = []
     for sid in member_ids:
         if present is not None and int(sid) not in present:
@@ -1646,7 +1645,7 @@ def submit_live_board(
     members = _member_ids(
         school, int(session_id), group=group, student_id=int(student_id), board_key=board_key
     )
-    if group and _gate_members(school, item, members, gate_rows):
+    if group and _gate_members(school, item, members, gate_rows, board_key=board_key):
         raise QuestionBoardError(GATE_LINE, 409)
     mode = answer_with_of(payload)
     now = _now_stamp(school)
@@ -1665,16 +1664,20 @@ def submit_live_board(
             size = copy_byte_size(copy)
             if size > COPY_CAP_BYTES:
                 raise QuestionBoardError(SIZE_LINE, 413)
+            try:
+                from board_contribution import board_rows_meet_submit_requirements
+            except ImportError:
+                from lms.board_contribution import board_rows_meet_submit_requirements
+            if not board_rows_meet_submit_requirements(
+                rows,
+                board_key,
+                seq,
+                copy,
+                typed_text=typed,
+                answer_with=mode,
+            ):
+                raise QuestionBoardError(EMPTY_LINE, 400)
             strokes = copy.get("strokes") or []
-            labels = copy.get("texts") or []
-            board_image = copy.get("board_image")
-            has_image = isinstance(board_image, dict) and str(
-                board_image.get("url") or ""
-            ).strip()
-            if not strokes and not labels and not typed.strip() and not has_image:
-                raise QuestionBoardError(EMPTY_LINE, 400)
-            if mode == "board" and not strokes and not labels and not has_image:
-                raise QuestionBoardError(EMPTY_LINE, 400)
             prior = school.conn.execute(
                 """
                 SELECT submitted_at, board_seq, student_edit_unlocked
@@ -1750,7 +1753,7 @@ def submit_live_board(
             _abort_write(school, started)
     if group and landed:
         present = _present_roster_ids(school, int(session_id))
-        drew = contributor_ids(gate_rows)
+        drew = contributor_ids(gate_rows, board_key=board_key)
         awarded = [sid for sid in drew if sid in present]
         if typed.strip() and int(student_id) in present and int(student_id) not in awarded:
             awarded.append(int(student_id))
@@ -2287,7 +2290,8 @@ def read_student_question_board(
         "image_url": str(payload.get("image_url") or "") if image_is_background(payload) else "",
         "stem": str(payload.get("text") or payload.get("prompt") or ""),
         "feedback": str(saved.get("feedback_text") or ""),
-        "submit_ready": (not group) or not _gate_members(
+        "submit_ready": (not group)
+        or not _gate_members(
             school,
             item,
             _member_ids(
@@ -2298,6 +2302,7 @@ def read_student_question_board(
                 board_key=board_key,
             ),
             rows,
+            board_key=board_key,
         ),
         "formative": {
             "members": question_board_legend(
@@ -2363,13 +2368,22 @@ def append_question_board_ops(
         item_op.pop("layer", None)
         scrubbed.append(item_op)
     try:
+        from board_contribution import refuse_team_board_image_writes
+    except ImportError:
+        from lms.board_contribution import refuse_team_board_image_writes
+    try:
+        who_gate = "teacher" if owner == "teacher" else str(int(student_id))
+        refuse_team_board_image_writes(str(board_key), scrubbed, owner=who_gate)
+    except ValueError as exc:
+        raise QuestionBoardError(str(exc), 400) from exc
+    try:
         from board_student_images import BoardImageMissing, sanitize_board_image_ops
     except ImportError:
         from lms.board_student_images import BoardImageMissing, sanitize_board_image_ops
-    cleaned = sanitize_board_image_ops(
-        scrubbed, int(_session["class_id"]), str(run_key), str(board_key)
-    )
     who = "teacher" if owner == "teacher" else str(int(student_id))
+    cleaned = sanitize_board_image_ops(
+        scrubbed, int(_session["class_id"]), str(run_key), str(board_key), owner=who
+    )
     try:
         saved = school.append_live_board_ops(
             int(session_id),
@@ -2390,53 +2404,38 @@ def append_question_board_ops(
         if isinstance(exc, (LivePresenceUnavailable, LivePresenceCircuitOpen)):
             raise QuestionBoardError("Board is busy — try again.", 503) from exc
         raise
-    if owner != "teacher" and _ops_award_participation(cleaned):
+    if owner != "teacher" and _ops_award_participation(cleaned, board_key):
         from board_poll_score import note_contribution
 
         note_contribution(school, int(session_id), int(prompt_id), int(student_id))
     return saved
 
 
-def _ops_award_participation(ops: list[dict[str, Any]]) -> bool:
-    """True when a student batch contains a stroke or text, not only an erase.
+def _ops_award_participation(ops: list[dict[str, Any]], board_key: str) -> bool:
+    """True when a student batch is visible board content, not only erase.
 
     Args:
         ops: Cleaned board ops.
+        board_key: Destination board key.
     """
+    from board_contribution import op_counts_as_student_contribution
+
     for op in ops:
-        if not isinstance(op, dict):
-            continue
-        kind = str(op.get("type") or op.get("op") or "")
-        if kind in {"stroke_remove", "cursor"}:
-            continue
-        if kind in {"stroke_add", "pts_append", "stroke_end"}:
-            return True
-        if kind == "text_upsert" and str(op.get("text") or "").strip():
-            return True
-        points = op.get("points")
-        if isinstance(points, list) and points:
+        if op_counts_as_student_contribution(op, board_key):
             return True
     return False
 
 
-def _presence_awards_participation(body: dict[str, Any]) -> bool:
-    """True when a phone presence write is a stroke or text.
+def _presence_awards_participation(body: dict[str, Any], board_key: str) -> bool:
+    """True when a phone presence write is visible student board content.
 
     Args:
         body: Presence JSON from the phone.
+        board_key: Destination board key.
     """
-    if str(body.get("op") or body.get("type") or "") in {
-        "stroke_remove",
-        "board_wipe",
-        "board_unwipe",
-    }:
-        return False
-    if str(body.get("text_id") or "").strip() and str(body.get("text") or "").strip():
-        return True
-    points = body.get("points")
-    if isinstance(points, list) and points:
-        return True
-    return body.get("point") not in (None, "")
+    from board_contribution import presence_body_counts_as_student_contribution
+
+    return presence_body_counts_as_student_contribution(body, board_key)
 
 
 def body_is_presence(body: Any) -> bool:
@@ -2677,7 +2676,7 @@ def apply_question_presence(
         raise
     except Exception as exc:  # noqa: BLE001
         raise QuestionBoardError(DOWN_LINE, 503) from exc
-    if _presence_awards_participation(body):
+    if _presence_awards_participation(body, board_key):
         from board_poll_score import note_contribution
 
         note_contribution(school, int(session_id), int(prompt_id), int(student_id))
@@ -3180,13 +3179,25 @@ def submit_catchup_board(
         raise QuestionBoardError(SIZE_LINE, 413)
     if _copy_is_submitted(school, int(link["class_id"]), run_key, board_key):
         raise QuestionBoardError(LOCKED_LINE, 409)
-    strokes = copy.get("strokes") or []
-    labels = copy.get("texts") or []
-    if not strokes and not labels and not typed.strip():
+    try:
+        from board_contribution import board_rows_meet_submit_requirements
+    except ImportError:
+        from lms.board_contribution import board_rows_meet_submit_requirements
+    mode = answer_with_of(payload)
+    if not board_rows_meet_submit_requirements(
+        rows,
+        board_key,
+        seq,
+        copy,
+        typed_text=typed,
+        answer_with=mode,
+        include_board_image=False,
+    ):
         raise QuestionBoardError(EMPTY_LINE, 400)
+    strokes = copy.get("strokes") or []
     now = _now_stamp(school)
     pointer = answer_pointer(
-        answer_with=answer_with_of(payload),
+        answer_with=mode,
         text=typed,
         board_key=board_key,
         board_seq=seq,
@@ -3250,6 +3261,9 @@ def submit_catchup_board(
                         """,
                         (body, now, int(again["id"])),
                     )
+                _mark_catchup_formative_pending(
+                    school, item, payload, str(link["run_key"]), int(student_id)
+                )
             _finish_write(school, started)
         except QuestionBoardError:
             raise
@@ -3263,6 +3277,41 @@ def submit_catchup_board(
         "editing_locked": True,
         "read_only": True,
     }
+
+
+def _mark_catchup_formative_pending(
+    school: Any, item: Any, payload: dict[str, Any], link_run_key: str, student_id: int
+) -> None:
+    """Catch-up submit on a Formative: completed with earned 0 until approved.
+
+    The credit row uses ``-participation_items.id`` as its prompt id, so it
+    never meets a live prompt. Caller holds ``school._lock``.
+
+    Args:
+        school: Open school database.
+        item: ``participation_items`` row.
+        payload: Its question JSON.
+        link_run_key: Catch-up link run key.
+        student_id: Roster id.
+    """
+    try:
+        from formative_item import is_formative, mark_pending
+        from participation_weight import board_poll_worth
+    except ImportError:
+        from lms.formative_item import is_formative, mark_pending
+        from lms.participation_weight import board_poll_worth
+
+    if not is_formative(payload):
+        return
+    worth = board_poll_worth(str(item["prompt_kind"] or ""), payload) or 1
+    mark_pending(
+        school,
+        run_key=str(link_run_key),
+        credit_prompt_id=-int(item["id"]),
+        student_id=int(student_id),
+        question_key=str(item["question_key"]),
+        worth=int(worth),
+    )
 
 
 def _group_catchup_board_item(
@@ -3336,9 +3385,21 @@ def submit_group_catchup_board(
     size = copy_byte_size(copy)
     if size > COPY_CAP_BYTES:
         raise QuestionBoardError(SIZE_LINE, 413)
-    strokes = copy.get("strokes") or []
-    labels = copy.get("texts") or []
-    if not strokes and not labels and not typed.strip():
+    try:
+        from board_contribution import board_rows_meet_submit_requirements
+    except ImportError:
+        from lms.board_contribution import board_rows_meet_submit_requirements
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    mode = answer_with_of(payload) if payload else str(item.get("prompt_kind") or "board")
+    if not board_rows_meet_submit_requirements(
+        rows,
+        board_key,
+        seq,
+        copy,
+        typed_text=typed,
+        answer_with=mode,
+        include_board_image=False,
+    ):
         raise QuestionBoardError(EMPTY_LINE, 400)
     now = _now_stamp(school)
     with school._lock:

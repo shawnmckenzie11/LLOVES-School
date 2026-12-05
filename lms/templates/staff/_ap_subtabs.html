@@ -1,0 +1,25 @@
+{# A&P sub-nav. The Weekly report link has no data-ap-tab, so tab JS leaves it alone. #}
+      <nav class="ap-subtabs" aria-label="Attendance and Participation">
+        <a href="{{ url_for('staff_course', class_id=cls.id, tab='ap', view='overview') }}"
+           data-ap-tab="overview"
+           class="{{ 'on' if ap_view == 'overview' else '' }}">Overview</a>
+        <a href="{{ url_for('staff_course', class_id=cls.id, tab='ap', view='past') }}"
+           data-ap-tab="past"
+           class="{{ 'on' if ap_view == 'past' else '' }}">Past Modules</a>
+        <a href="{{ url_for('staff_course', class_id=cls.id, tab='ap', view='attendance') }}"
+           data-ap-tab="attendance"
+           class="{{ 'on' if ap_view == 'attendance' else '' }}">Attendance</a>
+        <a href="{{ url_for('staff_course', class_id=cls.id, tab='ap', view='participation') }}"
+           data-ap-tab="participation"
+           class="{{ 'on' if ap_view == 'participation' else '' }}">Participation</a>
+        <a href="{{ url_for('staff_course', class_id=cls.id, tab='ap', view='feedback') }}"
+           data-ap-tab="feedback"
+           class="{{ 'on' if ap_view == 'feedback' else '' }}">Feedback</a>
+        <a href="{{ url_for('staff_course', class_id=cls.id, tab='ap', view='roster') }}"
+           data-ap-tab="roster"
+           class="{{ 'on' if ap_view == 'roster' else '' }}">Roster &amp; PINs</a>
+        {% if show_weekly_report_link or weekly_report_current|default(false) %}
+        <a href="{{ url_for('staff_weekly_report_page', class_id=cls.id) }}"
+           class="ap-weekly-report-link{{ ' on' if weekly_report_current|default(false) else '' }}">Weekly report</a>
+        {% endif %}
+      </nav>

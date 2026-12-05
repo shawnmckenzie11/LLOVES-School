@@ -66,6 +66,9 @@ def format_fraction(
     return f"{e}/{p}"
 
 
+SKIP_OFFERED = 1
+
+
 def member_ids_from_json(raw: Any) -> list[int]:
     """Parse a send-time roster snapshot. Bad JSON is an empty list.
 
@@ -88,6 +91,49 @@ def member_ids_from_json(raw: Any) -> list[int]:
         except (TypeError, ValueError):
             continue
     return sorted(set(out))
+
+
+def team_member_engagement_rows(
+    *,
+    team_member_ids: list[int],
+    skipped_ids: set[int],
+    engaged_member_ids: list[int],
+    submitted: bool,
+    earned: int,
+    possible: int,
+) -> list[tuple[int, int, int]]:
+    """Per-student earned and possible for one team on one group question.
+
+    Students skipped before any send count ``0`` on ``SKIP_OFFERED`` (0/1).
+    A student on the send snapshot still earns ``earned`` / ``possible`` even
+    if they were skipped later (earned never goes down). Non-skipped members
+    who were not on the snapshot but the team sent get zero with full offered. An unsubmitted team
+    offers ``possible`` with zero earned for every member still on the roster.
+
+    Args:
+        team_member_ids: Roster ids on this team for the item.
+        skipped_ids: Students skipped on this question.
+        engaged_member_ids: Send-time snapshot when ``submitted`` is true.
+        submitted: Whether this team row has a final send.
+        earned: Points from ``_group_engagement_points`` for this send.
+        possible: Maximum from ``_group_engagement_points`` for this send.
+    """
+    engaged = {int(raw) for raw in engaged_member_ids}
+    members = sorted({int(raw) for raw in team_member_ids} | (engaged if submitted else set()))
+    offered = int(possible if possible else MC_POSSIBLE)
+    rows: list[tuple[int, int, int]] = []
+    for sid in members:
+        if sid in skipped_ids and not (submitted and sid in engaged):
+            rows.append((sid, 0, SKIP_OFFERED))
+            continue
+        if not submitted:
+            rows.append((sid, 0, offered))
+            continue
+        if sid in engaged:
+            rows.append((sid, int(earned), offered))
+        else:
+            rows.append((sid, 0, offered))
+    return rows
 
 
 def check_message(right: int, total: int) -> str:

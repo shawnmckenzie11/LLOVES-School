@@ -346,6 +346,7 @@ def serialize_staff_question(
         "has_answers": bool(school and question_has_answers(school, int(question["id"]))),
         "answer_with": str(payload.get("answer_with") or ""),
         "type": str(payload.get("type") or ""),
+        "formative_item": bool(payload.get("formative_item")),
     }
     # A hero copied from a choice is not the question graph. An image the
     # author put in the stem stays, even when Canvas repeated it on a choice.
@@ -710,6 +711,7 @@ def apply_question_editor_save(
             payload["show_live_results"] = False
         else:
             payload.pop("image_as_board_background", None)
+        _apply_formative_edit(school, int(question_id), stored, payload, body)
         item_type = "essay_question"
         school.upsert_library_question_overlay(
             int(library_id),
@@ -865,6 +867,50 @@ def apply_question_editor_save(
             saved["win_bonus"] = bonuses["win_bonus"]
         saved["copied"] = False
     return saved
+
+
+def _apply_formative_edit(
+    school: Any,
+    question_id: int,
+    stored: dict[str, Any],
+    payload: dict[str, Any],
+    body: dict[str, Any],
+) -> None:
+    """Keep a Formative edit valid (MCK-618).
+
+    Points are whole numbers 1 to 5 and cannot change once students
+    answered, because earned points were frozen against the old max.
+
+    Args:
+        school: Open school database.
+        question_id: Bank question id.
+        stored: Payload before the edit.
+        payload: Payload being saved. Changed in place.
+        body: Editor body.
+
+    Raises:
+        ValueError: Bad points, or a points change after answers.
+    """
+    try:
+        from formative_item import FORMATIVE_FLAG, apply_to_payload, wants_formative
+    except ImportError:
+        from lms.formative_item import FORMATIVE_FLAG, apply_to_payload, wants_formative
+
+    if not (wants_formative(body) or stored.get(FORMATIVE_FLAG)):
+        return
+    if "live_points" in body or "livePoints" in body:
+        raw = body.get("live_points", body.get("livePoints"))
+    else:
+        raw = stored.get("live_points", stored.get("points_possible"))
+    points = apply_to_payload(payload, raw)
+    before = stored.get("live_points", stored.get("points_possible"))
+    try:
+        changed = int(before) != points
+    except (TypeError, ValueError):
+        changed = True
+    if changed and question_has_answers(school, int(question_id)):
+        raise ValueError("Points can't change after students have answered.")
+    body["live_points"] = points
 
 
 def _unique_planned_questions(

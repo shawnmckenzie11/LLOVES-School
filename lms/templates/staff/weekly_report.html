@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Weekly engagement report · {{ cls.section_code or cls.ontario_code or cls.course_code }} · {{ school_name }}</title>
+  <link rel="stylesheet" href="/static/lloves.css">
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/staff-shell.css">
+  {% include "_sentry_browser.html" %}
+  <style>
+    body.staff-shell .wr-weeknav { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; margin: .5rem 0 1rem; }
+    body.staff-shell .wr-weeknav .wr-week { font-weight: 600; }
+    body.staff-shell .wr-weeknav .btn[aria-disabled="true"] { opacity: .5; pointer-events: none; }
+    body.staff-shell .wr-table { border-collapse: collapse; width: 100%; margin: .75rem 0; }
+    body.staff-shell .wr-table td,
+    body.staff-shell .wr-table th { border: 1px solid var(--border, #ddd); padding: .4rem .6rem; text-align: left; vertical-align: top; font-weight: 400; }
+    body.staff-shell .wr-table thead th { white-space: nowrap; font-weight: 600; }
+    body.staff-shell .wr-muted { color: var(--muted, #666); font-size: .9em; }
+    body.staff-shell .wr-detail summary { cursor: pointer; color: var(--muted, #555); }
+    body.staff-shell .wr-detail ul { margin: .35rem 0 0 1rem; padding: 0; }
+    body.staff-shell .wr-pro-card { max-width: 32rem; margin: 1.5rem 0; padding: 1.25rem 1.5rem; }
+    body.staff-shell .wr-pro-card h2 { margin-top: 0; }
+    @media print { .no-print { display: none; } }
+  </style>
+</head>
+<body class="staff-shell staff-weekly-report">
+  {# Cut-offs match the shipped engagement_rubric.json (display only). #}
+  {% macro wr_extra(official) -%}
+    {%- set extra = official.answered - official.offered -%}
+    {%- if extra == extra|int -%}{{ extra|int }}{%- else -%}{{ extra }}{%- endif -%}
+  {%- endmacro %}
+  <div class="wrap course-shell">
+    <nav class="staff-top-menu no-print" aria-label="Staff navigation">
+      <a class="staff-top-btn" href="{{ url_for('staff_home') }}">Dashboard</a>
+      {% if user and user.role == 'it' %}<a class="staff-top-btn" href="{{ url_for('staff_bots') }}">Bots</a>{% endif %}
+      {% for item in nav_courses %}
+      <a class="staff-top-btn{% if item.class_id and item.class_id == cls.id %} on{% endif %}"
+         href="{{ item.href }}">{{ item.label }}</a>
+      {% endfor %}
+      <span class="staff-top-spacer"></span>
+      {% with help_summary_class='staff-top-link' %}{% include "staff/_help_menu.html" %}{% endwith %}
+      {% with account_summary_class='staff-top-link' %}{% include "staff/_account_menu.html" %}{% endwith %}
+    </nav>
+
+    <div class="topbar">
+      <div>
+        <h1>{{ cls.section_code or cls.ontario_code or cls.course_code }}</h1>
+      </div>
+    </div>
+
+    <div id="ap-root" data-class-id="{{ cls.id }}" data-ap-view="">
+      <div class="ap-tab-head">
+      {% include "staff/_ap_subtabs.html" %}
+      </div>
+    </div>
+
+    {% if plan_blocked %}
+    <section class="card wr-pro-card" data-testid="pro-feature-card">
+      <h2>Weekly engagement report</h2>
+      <p>The weekly engagement report comes with Pro. Ask your admin to upgrade.</p>
+      <p><a href="{{ url_for('staff_settings', section='plan') }}">See plans</a></p>
+    </section>
+    {% else %}
+    <h2>Weekly engagement report</h2>
+    <p class="sub">Every student in {{ cls.section_code or cls.ontario_code or cls.course_code }}, one week at a time (Monday to Sunday, Toronto time).</p>
+
+    <div class="wr-weeknav no-print">
+      <a class="btn secondary" href="{{ url_for('staff_weekly_report_page', class_id=class_id, week=prev_week) }}" rel="nofollow">&larr; Previous week</a>
+      <span class="wr-week" data-testid="week-label">{{ week_label }}{% if is_current_week %} (this week){% endif %}</span>
+      {% if next_week %}
+      <a class="btn secondary" href="{{ url_for('staff_weekly_report_page', class_id=class_id, week=next_week) }}" rel="nofollow">Next week &rarr;</a>
+      {% else %}
+      <span class="btn secondary" aria-disabled="true" title="Next week's report isn't ready yet." data-testid="next-week-disabled">Next week &rarr;</span>
+      {% endif %}
+    </div>
+
+    {% if reports %}
+    <table class="wr-table card">
+      <thead>
+        <tr>
+          <th scope="col">Student</th>
+          <th scope="col">Attendance</th>
+          <th scope="col">Participation</th>
+          <th scope="col">Group work</th>
+          <th scope="col">Suggested level</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in reports %}
+        {% set att = r.quick.attendance %}
+        {% set ind = r.quick.individual %}
+        {% set grp = r.quick.group_work %}
+        <tr>
+          <td>{{ r.subject.name }}</td>
+          <td>
+            {% if att.held %}
+              {{ att.present }} of {{ att.held }} lesson{{ '' if att.held == 1 else 's' }}
+              {% if att.unavailable %}<br><span class="wr-muted">{{ att.unavailable }} not recorded</span>{% endif %}
+            {% else %}
+              <span class="wr-muted">No lessons this week</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if ind.official.offered %}
+              {{ ind.official.answered }} of {{ ind.official.offered }} points
+              {% if ind.official.answered > ind.official.offered %}
+              <br><span class="wr-muted">incl. {{ wr_extra(ind.official) }} bonus</span>
+              {% endif %}
+            {% else %}
+              <span class="wr-muted">&ndash;</span>
+            {% endif %}
+            {% if r.detail.live_vs_catchup.catchup_answered %}
+              <br><span class="wr-muted">{{ r.detail.live_vs_catchup.catchup_answered }} answered in catch-up</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if grp.activities_offered %}
+              {{ grp.actions_total }} action{{ '' if grp.actions_total == 1 else 's' }} in {{ grp.activities_offered }} activit{{ 'y' if grp.activities_offered == 1 else 'ies' }}
+              {% if grp.skipped_activities %}<br><span class="wr-muted">{{ grp.skipped_activities }} skipped</span>{% endif %}
+            {% else %}
+              <span class="wr-muted">&ndash;</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if ind.level %}
+              <span title="Level {{ ind.level }}">L{{ ind.level }}</span>
+            {% else %}
+              {{ ind.label }}
+            {% endif %}
+            <details class="wr-detail">
+              <summary>Why</summary>
+              <p class="wr-muted">{{ ind.explanation }}</p>
+              {% if ind.status == 'scored' and ind.level and ind.score is not none %}
+              <p class="wr-muted" data-testid="level-why">
+                {%- if ind.level >= 4 -%}
+                The suggested level is L4 because the week's score ({{ ind.score }}) meets the L4 threshold (0.82).
+                {%- elif ind.level == 3 -%}
+                The suggested level is L3 because the week's score ({{ ind.score }}) is at or above the L3 threshold (0.68) and below L4 (0.82).
+                {%- elif ind.level == 2 -%}
+                The suggested level is L2 because the week's score ({{ ind.score }}) is at or above the L2 threshold (0.52) and below L3 (0.68).
+                {%- else -%}
+                The suggested level is L1 because the week's score ({{ ind.score }}) is below the L2 threshold (0.52).
+                {%- endif -%}
+              </p>
+              {% endif %}
+              {% if not ind.official.offered %}
+              <p class="wr-muted">not recorded</p>
+              {% endif %}
+              {% if r.detail.per_run %}
+              <ul>
+                {% for run in r.detail.per_run %}
+                <li>{{ run.label or 'Lesson' }} ({{ run.ended_on }}):
+                  {% if run.attended is none %}attendance not recorded{% elif run.attended %}present{% else %}absent{% endif %},
+                  {% if run.individual.official.offered %}
+                    {{ run.individual.official.answered }} of {{ run.individual.official.offered }} points{% if run.individual.official.answered > run.individual.official.offered %}, incl. {{ wr_extra(run.individual.official) }} bonus{% endif %}{% if run.individual.answered %}, {{ run.individual.answered }} answered{% endif %}
+                  {% else %}
+                    not recorded
+                  {% endif %}</li>
+                {% endfor %}
+              </ul>
+              {% endif %}
+            </details>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="hint">No students on this class roster yet.</p>
+    {% endif %}
+
+    <p class="hint wr-muted" data-testid="board-points-note">Catch-up board points are not included in this score.</p>
+    <p class="hint wr-muted" data-testid="module-note">These numbers cover only the lessons that ended this week. The module percentages on the Participation tab are all-time totals for each module, so they will not match a single week.</p>
+    {% endif %}
+  </div>
+</body>
+</html>

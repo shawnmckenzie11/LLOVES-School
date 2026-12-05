@@ -92,9 +92,14 @@ class AddNewFormTests(unittest.TestCase):
         self.assertIn("const NEW_QUESTION_POINTS = 1;", EDITOR_JS)
         start = EDITOR_JS.index('  if (mode === "add") {\n    body.live_points')
         block = EDITOR_JS[start : EDITOR_JS.index("}", EDITOR_JS.index("body.live_show_results", start))]
-        self.assertIn("body.live_points = NEW_QUESTION_POINTS;", block)
+        # MCK-618: a Formative add posts its 1-5 control instead of the fixed 1.
+        self.assertIn(
+            "body.live_points = pickerIsFormative(picker) ? formativePoints : NEW_QUESTION_POINTS;",
+            block,
+        )
         self.assertIn('body.live_show_results = !(kind === "poll" && pickerIsShowYourWork(picker));', block)
-        self.assertEqual(EDITOR_JS.count("body.live_points"), 1)
+        # The second write is a Formative edit that changed its points (MCK-618).
+        self.assertEqual(EDITOR_JS.count("body.live_points"), 2)
 
     def test_the_server_accepts_that_body(self) -> None:
         """1 point and results shown parse as written. An edit that omits them stores nothing."""

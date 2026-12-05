@@ -53,6 +53,20 @@
           </div>
         </div>
         <p id="live-add-q-poll-hint" class="hint compact" hidden>Students answer by typing.</p>
+        <div id="live-add-q-formative-fields" class="live-add-q-formative-row" hidden>
+          <span class="live-add-q-formative-with">Answer with: <b>Whiteboard</b></span>
+          <span class="live-add-q-formative-points">
+            <span id="live-add-q-points-label" class="live-relocate-move-field">Points</span>
+            <span class="live-add-q-points-seg" role="radiogroup" aria-labelledby="live-add-q-points-label">
+              <button type="button" role="radio" data-formative-points="1" aria-checked="true">1</button>
+              <button type="button" role="radio" data-formative-points="2" aria-checked="false">2</button>
+              <button type="button" role="radio" data-formative-points="3" aria-checked="false">3</button>
+              <button type="button" role="radio" data-formative-points="4" aria-checked="false">4</button>
+              <button type="button" role="radio" data-formative-points="5" aria-checked="false">5</button>
+            </span>
+          </span>
+          <p id="live-add-q-points-locked" class="hint compact" hidden>Points can't change after students have answered.</p>
+        </div>
       </div>
       <details id="live-add-q-equation-details" class="live-add-q-equation-block live-add-q-main">
         <summary>+ Add an equation</summary>
@@ -139,6 +153,7 @@
   <button type="button" role="menuitem" data-add-type="numeric"><span class="live-add-type-icon" aria-hidden="true">#</span><span><b>Numeric</b><small>Type a number</small></span></button>
   <button type="button" role="menuitem" data-add-type="poll"><span class="live-add-type-icon" aria-hidden="true">▥</span><span><b>Poll</b><small>Open text answer</small></span></button>
   <button type="button" role="menuitem" data-add-type="show_your_work"><span class="live-add-type-icon" aria-hidden="true">✎</span><span><b>Show Your Work</b><small>Answer on a board</small></span></button>
+  <button type="button" role="menuitem" data-add-type="formative"><span class="live-add-type-icon" aria-hidden="true">✓</span><span><b>Formative</b><small>Board, points and feedback</small></span></button>
   <button type="button" role="menuitem" data-add-type="rank"><span class="live-add-type-icon" aria-hidden="true">≡</span><span><b>Ranking</b><small>Put in order</small></span></button>
 </div>
 <dialog id="live-add-q-discard-dialog" class="live-relocate-dialog" aria-labelledby="live-add-q-discard-title">

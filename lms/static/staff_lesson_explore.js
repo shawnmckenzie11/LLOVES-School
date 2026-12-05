@@ -429,12 +429,16 @@ export async function openExplore(classId, row) {
         const chip = document.createElement("button");
         chip.type = "button";
         chip.className = "ls-cell";
-        const answered = Boolean(cell.auto_participated);
+        const answered = Boolean(cell.auto_participated) || Boolean(cell.pending);
         let text = "No answer";
-        if (answered) {
+        if (q.formative || cell.possible != null) {
+          if (cell.pending) text = `Pending 0/${Number(cell.possible) || q.weight || 0}`;
+          else if (answered) text = `${Number(cell.earned) || 0}/${Number(cell.possible) || q.weight || 0}`;
+        } else if (answered) {
           if (q.bucket === "syw") text = "Board";
           else text = cell.answer || "Answered";
         }
+        if (cell.pending) chip.classList.add("ls-cell-pending");
         if (!answered) chip.classList.add("ls-cell-none");
         if (cell.source === "catchup") {
           chip.classList.add("ls-cell-catchup");

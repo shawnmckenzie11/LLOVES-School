@@ -13,6 +13,22 @@ export class FakeEl {
     this.classList = new ClassList(this); this.style = {}; this.dataset = {};
     this._text = ""; this.hidden = false; this.open = false; this.value = ""; this.checked = false;
     this.width = 0; this.height = 0;
+    this._innerHTML = "";
+  }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(html) {
+    this._innerHTML = String(html);
+    this.children = [];
+  }
+  querySelector(sel) {
+    const tool = String(sel).match(/data-tool="([^"]+)"/)?.[1];
+    if (!tool || !this._innerHTML.includes(`data-tool="${tool}"`)) {
+      return null;
+    }
+    const el = new FakeEl("button");
+    el.dataset.tool = tool;
+    el.setAttribute("data-tool", tool);
+    return el;
   }
   get className() { return [...this.classList.set].join(" "); }
   set className(v) { this.classList.set = new Set(String(v).split(/\s+/).filter(Boolean)); }

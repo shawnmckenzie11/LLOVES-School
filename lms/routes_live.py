@@ -1111,6 +1111,15 @@ def register_live(app, school, shared):
                 correct_answer=body.get("correct_answer", body.get("correctAnswer")),
                 tolerance=body.get("tolerance"),
                 tolerance_kind=body.get("tolerance_kind", body.get("toleranceKind")),
+                integer_only=(
+                    bool(body.get("integer_only"))
+                    if "integer_only" in body
+                    else (
+                        bool(body.get("integerOnly"))
+                        if "integerOnly" in body
+                        else None
+                    )
+                ),
                 equation=body.get("equation") or body.get("equation_latex"),
                 image_url=body.get("image_url") or body.get("imageUrl"),
                 save_to_bank=save_to_bank,
@@ -1134,6 +1143,7 @@ def register_live(app, school, shared):
                         "win_bonus",
                         "voteBonus",
                         "winBonus",
+                        "formative_item",
                     )
                     if key in body
                 },
@@ -6199,6 +6209,63 @@ def register_live(app, school, shared):
         return jsonify(reply)
 
     @bp.route(
+        "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/formative-review",
+        methods=["GET"],
+    )
+    @login_required
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_formative_review(session_id: int, prompt_id: int):
+        """MCK-618: teacher review state (drafts included) for one Formative question."""
+        from question_board import QuestionBoardError
+
+        try:
+            from formative_item import live_review
+        except ImportError:
+            from lms.formative_item import live_review
+
+        _row, denied = _teacher_formative_session(session_id)
+        if denied is not None:
+            return denied
+        try:
+            reply = live_review(school, session_id, prompt_id)
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        response = jsonify(reply)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @bp.route(
+        "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/boards/<path:board_key>/formative-approve",
+        methods=["POST"],
+    )
+    @login_required
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_formative_approve(session_id: int, prompt_id: int, board_key: str):
+        """MCK-618: approve feedback and points for one student. Only that student is told."""
+        from question_board import QuestionBoardError
+
+        try:
+            from formative_item import live_approve
+        except ImportError:
+            from lms.formative_item import live_approve
+
+        _row, denied = _teacher_formative_session(session_id)
+        if denied is not None:
+            return denied
+        body = request.get_json(silent=True) or {}
+        try:
+            reply = live_approve(
+                school, session_id, prompt_id, board_key, body.get("text"), body.get("points")
+            )
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify(reply)
+
+    @bp.route(
         "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/board-snapshots/<snapshot_id>.png"
     )
     def serve_board_snapshot(session_id: int, prompt_id: int, snapshot_id: str):
@@ -7109,6 +7176,49 @@ def register_live(app, school, shared):
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @bp.route(
+        "/api/classes/<int:class_id>/lesson-slides/formative-review",
+        methods=["GET", "POST"],
+    )
+    @login_required
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_lesson_formative_review(class_id: int):
+        """MCK-618: review or approve stored Formative answers after class."""
+        from question_board import QuestionBoardError
+
+        try:
+            from formative_item import lesson_approve, lesson_review
+        except ImportError:
+            from lms.formative_item import lesson_approve, lesson_review
+
+        denied = _require_class_staff(class_id)
+        if denied:
+            return denied
+        body = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
+        args = body if request.method == "POST" else request.args
+        run_key = str(args.get("run_key") or "")
+        question_key = str(args.get("question_key") or "")
+        try:
+            if request.method == "POST":
+                reply = lesson_approve(
+                    school,
+                    class_id,
+                    run_key,
+                    question_key,
+                    str(body.get("board_key") or ""),
+                    body.get("text"),
+                    body.get("points"),
+                )
+            else:
+                reply = lesson_review(school, class_id, run_key, question_key)
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        response = jsonify(reply)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     def _explore_owner(class_id: int):
         """Staff who own the class (or IT in its tenant), else a refusal response."""
         denied = _require_class_staff(class_id)
@@ -7139,6 +7249,25 @@ def register_live(app, school, shared):
         try:
             payload = explore_payload(school, class_id, run_key)
             payload["missed"] = missed_summary(school, class_id, run_key)
+        except ExploreError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), exc.status
+        return _explore_reply(payload)
+
+    @bp.route("/api/live-sessions/<int:session_id>/class-list-grid")
+    @login_required
+    def api_live_class_list_grid(session_id: int):
+        """MCK-610: read-only live Explore grid for the teacher's Class List.
+
+        Fetched when a question closes and when the Class List opens, never
+        from the 2-4 s /state poll. Cached by item and response revision.
+        """
+        from lesson_slides_explore import ExploreError, live_explore_payload
+
+        _row, error = _active_owned_live_session(session_id)
+        if error is not None:
+            return error
+        try:
+            payload = live_explore_payload(school, session_id)
         except ExploreError as exc:
             return jsonify({"ok": False, "error": str(exc)}), exc.status
         return _explore_reply(payload)

@@ -352,7 +352,7 @@ class TurnsClientTests(unittest.TestCase):
         self.assertIn("} finally {", flow)
         self.assertIn("reenableTurnButtons(itemId);", flow)
         self.assertIn("queueGroupFlowResync();", flow)
-        self.assertIn("!turnsCardIsStale(row.group_submit, data.group_submit)", flow)
+        self.assertIn("mergeGroupSubmitState(row.group_submit, data.group_submit)", flow)
         resync = js[js.index("function queueGroupFlowResync"):]
         self.assertIn('lastPollStamp = "";', resync[:600])
         # A touch never lifts a card on a phone; a lift needs a real move.

@@ -30,11 +30,11 @@ function catchupDrawOn() {
 }
 
 /**
- * Option rows for a solo group-rank catch-up. Ids are the ones the server sent.
+ * Option rows for a rank catch-up. Ids are the ones the server sent.
  * @param {any} content
  * @returns {{id: string, label: string}[]}
  */
-function groupRankOptions(content) {
+function rankOptions(content) {
   const body = content && typeof content === "object" ? content : {};
   const raw = Array.isArray(body.rank_options)
     ? body.rank_options
@@ -57,17 +57,17 @@ function groupRankOptions(content) {
 }
 
 /**
- * Solo group rank: tap options into an order and send that order.
+ * Rank (group or individual): tap options into an order and send it.
  * Any complete order counts. The page does not show an answer order.
  * @param {any} content
  * @returns {string}
  */
-function groupRankCatchupHtml(content) {
-  const options = groupRankOptions(content);
+function rankCatchupHtml(content) {
+  const options = rankOptions(content);
   const buttons = options
     .map(
       (row) =>
-        `<button type="button" class="prompt-choice" data-catchup-rank="${escapeText(row.id)}">${escapeText(
+        `<button type="button" class="prompt-choice" data-catchup-rank="${escapeText(row.id)}" data-catchup-rank-label="${escapeText(row.label)}">${escapeText(
           row.label
         )}</button>`
     )
@@ -75,6 +75,7 @@ function groupRankCatchupHtml(content) {
   return `<div class="student-live-answer-controls" data-catchup-rank-n="${options.length}">
     <ol class="catchup-rank-order" data-catchup-rank-order></ol>
     <div class="catchup-rank-options">${buttons}</div>
+    <button type="button" class="catchup-rank-reset" data-catchup-rank-reset>Start over</button>
     <button type="button" class="prompt-submit" data-live-submit="catchup-rank" disabled>Submit Answer</button>
   </div>`;
 }
@@ -94,9 +95,29 @@ function boardFeedbackBlock(text) {
 }
 
 /**
+ * MCK-618: Formative status line on a catch-up card.
+ * @param {any} view ``{state, earned?, possible?}`` from the server, approved only.
+ * @returns {string}
+ */
+export function formativeStatusHtml(view) {
+  if (!view || typeof view !== "object") return "";
+  if (view.state === "unanswered") {
+    return `<p class="formative-status"><span class="formative-wait-tag">Not answered yet</span></p>`;
+  }
+  const possible = Math.max(0, Number(view.possible) || 0);
+  if (view.state === "waiting") {
+    return `<p class="formative-status"><span class="formative-wait-tag">Waiting for feedback</span><span class="formative-score-chip">–/${possible}</span></p>`;
+  }
+  if (view.state === "approved") {
+    return `<p class="formative-status"><span class="formative-score-chip is-approved">${Math.max(0, Number(view.earned) || 0)}/${possible}</span></p>`;
+  }
+  return "";
+}
+
+/**
  * One catch-up question as a live question card.
- * Rank and Artifact need the live session, so they take a typed answer.
- * A group rank is ordered here and sent as a complete list.
+ * Artifact needs the live session, so it takes a typed answer.
+ * A rank, group or individual, is ordered here and sent as a complete list.
  * An individual draw uses the drawing board. Submit sends the PNG.
  * @param {any} question ``{question_key, content, prompt_kind, answered}``
  * @param {string} tag "Answered after class" copy.
@@ -106,7 +127,7 @@ export function catchupCardHtml(question, tag) {
   const content = question && typeof question.content === "object" ? question.content : {};
   const promptKind = String(question?.prompt_kind || "");
   const liveKind = lifecycleAnswerKind({ content, prompt: { kind: promptKind } });
-  const kind = liveKind === "rank" || liveKind === "artifact" ? "text" : liveKind;
+  const kind = liveKind === "artifact" ? "text" : liveKind;
   const boardMode = String(content.answer_with || (question?.board_answer ? "board" : ""));
   const board = boardMode === "board" || boardMode === "both" || Boolean(question?.board_answer);
   const boardImage =
@@ -118,8 +139,8 @@ export function catchupCardHtml(question, tag) {
     ? `<div class="qboard-slot" data-qboard-catchup="${escapeText(String(question?.item_id || ""))}" data-qboard-group-key="${escapeText(groupKey)}" data-qboard-mode="${escapeText(boardMode)}" data-qboard-readonly="${question?.read_only ? "1" : "0"}" data-qboard-image="${escapeText(boardImage)}"></div>`
     : question?.answered
     ? `<p class="student-live-own-answer">${escapeText(tag)}</p>`
-    : question?.group_rank
-      ? groupRankCatchupHtml(content)
+    : question?.group_rank || liveKind === "rank"
+      ? rankCatchupHtml(content)
       : liveKind === "team_draw"
         ? catchupDrawOn()
           ? catchupDrawControlsHtml()
@@ -130,8 +151,11 @@ export function catchupCardHtml(question, tag) {
     question?.question_key || ""
   )}" data-catchup-category="${escapeText(category)}"${question?.group_rank ? ' data-group-rank="1"' : ""}${question?.group_item ? ' data-group-item="1"' : ""}>
         ${liveQuestionHeadHtml(content, promptKind, formatQuestionHtml)}
-        ${body}
-        ${boardFeedbackBlock(question?.board_feedback)}
+        ${
+          question?.formative
+            ? `${formativeStatusHtml(question.formative)}${boardFeedbackBlock(question?.board_feedback)}${body}`
+            : `${body}${boardFeedbackBlock(question?.board_feedback)}`
+        }
       </article>`;
 }
 
@@ -166,32 +190,77 @@ function cardAnswer(card) {
 }
 
 /**
- * Tap a group-rank option into the next spot, or tap it again to take it out.
+ * Readable plain text for an option label: drops $ delimiters, turns
+ * \frac{a}{b} into a/b, removes other LaTeX commands and braces, strips
+ * invisible characters, and collapses whitespace.
+ * @param {string} source
+ * @returns {string}
+ */
+function rankSpokenLabel(source) {
+  let text = String(source || "").replace(/[\u200B-\u200F\u2060\uFEFF]/g, "");
+  let prev = "";
+  while (prev !== text) {
+    prev = text;
+    text = text.replace(/\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, "$1/$2");
+  }
+  return text
+    .replace(/\$/g, "")
+    .replace(/\\[a-zA-Z]+\s*/g, "")
+    .replace(/\\./g, "")
+    .replace(/[{}]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Tap a rank option into the next spot. A placed option leaves the pool;
+ * tapping its row (or its x) puts it back. The pool hides once full.
+ * Reset clears the order. Submit stays off until every option has a spot.
  * @param {Element} card
- * @param {Element} button
+ * @param {Element | null} button Option tapped, or null to reset.
  */
 function toggleCatchupRank(card, button) {
   const list = card.querySelector("[data-catchup-rank-order]");
   if (!list) return;
-  const id = button.getAttribute("data-catchup-rank") || "";
-  const existing = list.querySelector(`[data-catchup-rank-id="${CSS.escape(id)}"]`);
-  if (existing) {
-    existing.remove();
-    button.classList.remove("is-selected");
+  if (!button) {
+    list.replaceChildren();
+    card.querySelectorAll("[data-catchup-rank]").forEach((btn) => {
+      btn.hidden = false;
+    });
   } else {
-    const spot = list.querySelectorAll("[data-catchup-rank-id]").length + 1;
-    const row = document.createElement("li");
-    row.setAttribute("data-catchup-rank-id", id);
-    row.textContent = `${spot}. ${button.textContent || ""}`;
-    list.appendChild(row);
-    button.classList.add("is-selected");
+    const id = button.getAttribute("data-catchup-rank") || "";
+    const existing = list.querySelector(`[data-catchup-rank-id="${CSS.escape(id)}"]`);
+    if (existing) {
+      existing.remove();
+      button.hidden = false;
+    } else {
+      const row = document.createElement("li");
+      row.setAttribute("data-catchup-rank-id", id);
+      const badge = document.createElement("span");
+      badge.className = "catchup-rank-badge";
+      const label = document.createElement("span");
+      label.className = "catchup-rank-label";
+      // Clone the rendered option (KaTeX included) so the row matches the pool.
+      label.append(...[...button.childNodes].map((node) => node.cloneNode(true)));
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "catchup-rank-remove";
+      // Built from the option's source text, never KaTeX's MathML. setAttribute escapes it.
+      const item = rankSpokenLabel(button.getAttribute("data-catchup-rank-label") || "");
+      remove.setAttribute("aria-label", item ? `Remove ${item} from your order` : "Remove from your order");
+      remove.textContent = "×";
+      row.append(badge, label, remove);
+      list.appendChild(row);
+      button.hidden = true;
+    }
   }
-  list.querySelectorAll("[data-catchup-rank-id]").forEach((node, index) => {
-    const label = node.textContent?.replace(/^\d+\.\s*/, "") || "";
-    node.textContent = `${index + 1}. ${label}`;
+  list.querySelectorAll(".catchup-rank-badge").forEach((badge, index) => {
+    badge.textContent = String(index + 1);
   });
   const need = Number(card.querySelector("[data-catchup-rank-n]")?.getAttribute("data-catchup-rank-n")) || 0;
   const ready = list.querySelectorAll("[data-catchup-rank-id]").length === need && need > 0;
+  const pool = card.querySelector(".catchup-rank-options");
+  if (pool instanceof HTMLElement) pool.hidden = ready;
   const submit = card.querySelector("[data-live-submit]");
   if (submit instanceof HTMLButtonElement) submit.disabled = !ready;
 }
@@ -261,8 +330,13 @@ function mountCatchup() {
     const target = event.target instanceof Element ? event.target : null;
     const card = target?.closest(".student-live-card");
     if (!card) return;
-    const rankPick = target.closest("[data-catchup-rank]");
-    if (rankPick && card) {
+    const placed = target.closest("[data-catchup-rank-id]");
+    const rankPick = placed
+      ? card.querySelector(
+          `[data-catchup-rank="${CSS.escape(placed.getAttribute("data-catchup-rank-id") || "")}"]`
+        )
+      : target.closest("[data-catchup-rank]");
+    if (rankPick || target.closest("[data-catchup-rank-reset]")) {
       toggleCatchupRank(card, rankPick);
       return;
     }

@@ -44,6 +44,8 @@ def lesson_slide_engagement_kind(question: dict[str, Any]) -> str:
     )
     if type_token == "team_rank" or (type_token in _RANK_TYPE_TOKENS and groupish):
         return "rank"
+    if type_token in {"numeric", "integer_only"} and groupish:
+        return "numeric"
     if type_token in _MC_TYPE_TOKENS and groupish:
         return "mc"
     return ""
@@ -70,7 +72,7 @@ def apply_lesson_slide_engagement_labels(
         catchup_completed: Students who saved a catch-up completion.
     """
     token = str(kind or "").strip().lower()
-    if token not in {"rank", "mc"}:
+    if token not in {"rank", "mc", "numeric"}:
         return
     question["mode"] = "group"
     question["weight"] = 1
@@ -771,9 +773,6 @@ def build_lesson_slides_table(school: Any, class_id: int) -> dict[str, Any]:
     }
 
 
-# Attendance counts from this date on may be too high until the MCK-542 apply runs.
-ATTENDANCE_CAVEAT_SINCE = "2026-10-21"
-ATTENDANCE_CAVEAT = "Attendance since Oct 21 may be too high. A fix is coming."
 _BOARD_ANSWER_WITH = frozenset({"board", "both"})
 _POLL_TYPE_TOKENS = frozenset({"poll", "share", "open", "open_ended"})
 _RANKING_TYPE_TOKENS = frozenset({"rank", "ranking", "team_rank"})
@@ -882,11 +881,6 @@ def build_lesson_slides_runs(school: Any, class_id: int) -> dict[str, Any]:
         row["attended_count"] = attended_count(school, class_id, str(row.get("run_key") or ""))
         rows.append(row)
     payload["rows"] = rows
-    payload["attendance_caveat"] = (
-        ATTENDANCE_CAVEAT
-        if any(str(r.get("last_run_at") or "") >= ATTENDANCE_CAVEAT_SINCE for r in rows)
-        else ""
-    )
     return payload
 
 

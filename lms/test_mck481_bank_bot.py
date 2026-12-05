@@ -515,7 +515,7 @@ class BankBotTests(unittest.TestCase):
         self.assertEqual(wrong_type.status_code, 400)
 
     def test_pages_expose_the_controls(self) -> None:
-        """The bank tab and the live class both offer remove and generate."""
+        """The bank tab keeps its tools; live class folds them into Import from bank."""
         bank = self.client.get(f"/staff/class/{self.class_id}?tab=question-banks")
         live = self.client.get(f"/staff/class/{self.class_id}?tab=live")
         self.assertEqual(bank.status_code, 200)
@@ -525,9 +525,21 @@ class BankBotTests(unittest.TestCase):
         self.assertIn('id="qbank-generate"', bank_html)
         self.assertIn('id="qbank-removed"', bank_html)
         self.assertIn("Remove from bank?", bank_html)
-        self.assertIn('id="live-bank-bot-btn"', live_html)
-        self.assertIn('id="live-bank-bot-confirm"', live_html)
-        self.assertIn("/static/bank_bot.js", live_html)
+        self.assertNotIn('id="live-bank-bot-btn"', live_html)
+        self.assertNotIn('id="live-bank-bot-dialog"', live_html)
+        self.assertNotIn('id="live-bank-bot-confirm"', live_html)
+        self.assertIn('id="live-import-mc-btn"', live_html)
+        self.assertIn('aria-haspopup="dialog"', live_html)
+        self.assertIn('aria-controls="bank-mc-picker-dialog"', live_html)
+        add_at = live_html.find('id="live-add-question-btn"')
+        import_at = live_html.find('id="live-import-mc-btn"')
+        hide_at = live_html.find('id="live-hide-key-btn"')
+        self.assertTrue(0 < add_at < import_at < hide_at)
+        picker = (LMS_DIR / "static" / "bank_mc_picker.js").read_text(encoding="utf-8")
+        self.assertIn("Generate ranking", picker)
+        self.assertIn("Recently removed", picker)
+        self.assertIn("Select questions to remove", picker)
+        self.assertIn("/static/bank_bot.js", picker)
         student = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
         teacher_poll = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
         self.assertNotIn("bank-bot", student)
