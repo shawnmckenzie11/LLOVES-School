@@ -52074,7 +52074,7 @@ class SchoolDB(LovesDB):
             t1 = COPY_TIER_DONE
         else:
             t1 = f"{answered}/{offered}"
-        t2 = COPY_TIER_NA
+        t2 = self._catchup_group_tier_cell(cid, sid, run_key) or COPY_TIER_NA
         mc_total = 0
         mc_correct = 0
         for row in item_rows:
@@ -52101,6 +52101,24 @@ class SchoolDB(LovesDB):
         else:
             t3 = f"{round(100.0 * mc_correct / mc_total):.0f}%"
         return {"t1": t1, "t2": t2, "t3": t3}
+
+    def _catchup_group_tier_cell(self, class_id: int, student_id: int, run_key: str) -> str:
+        """MCK-614 Group cell: the student's Explore ``earned/possible`` for the run.
+
+        Reuses ``group_engagement_fractions`` as is, so the cell matches
+        Explore, with 2/1 rank bonuses as stored. A student with no rows
+        reads ``0/N``, N being the largest possible any student has in the
+        run (catalogue-only items with no scored rows are not counted).
+        Returns "" when nobody has a scored group row. Read-only.
+        """
+        if not run_key:
+            return ""
+        fractions = self.group_engagement_fractions(int(class_id), run_key=run_key)
+        own = fractions.get(int(student_id))
+        if own:
+            return own
+        offered = max((int(text.split("/", 1)[1]) for text in fractions.values()), default=0)
+        return f"0/{offered}" if offered > 0 else ""
 
     def _catchup_board_feedback(
         self, link: dict[str, Any], student_id: int, item_id: int, question_key: str

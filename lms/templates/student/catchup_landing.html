@@ -53,9 +53,9 @@
             <p class="cl-row-label">{{ row.label }}</p>
           </div>
           <div class="cl-tier-row cl-tier-row--compact" aria-label="Participation tiers">
-            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_individual }}</span><span class="cl-tier-val">{{ row.tiers.t1 }}</span></div>
-            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_group }}</span><span class="cl-tier-val">{{ row.tiers.t2 }}</span></div>
-            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_understanding }}</span><span class="cl-tier-val">{{ row.tiers.t3 }}</span></div>
+            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_individual }}</span><span class="cl-tier-val{% if row.tiers.t1 == copy.tier_na %} is-na{% endif %}">{{ row.tiers.t1 }}</span></div>
+            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_group }}</span><span class="cl-tier-val{% if row.tiers.t2 == copy.tier_na %} is-na{% endif %}">{{ row.tiers.t2 }}</span></div>
+            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_understanding }}</span><span class="cl-tier-val{% if row.tiers.t3 == copy.tier_na %} is-na{% endif %}">{{ row.tiers.t3 }}</span></div>
           </div>
         </a>
         {% endfor %}
@@ -68,9 +68,9 @@
       <p class="cl-matched-kicker">{{ matched.label }}</p>
       {% if matched.title %}<h2 id="cl-matched-label" class="cl-class-title">{{ matched.title }}</h2>{% endif %}
       <div class="cl-tier-row" aria-label="Participation tiers">
-        <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_individual }}</span><span class="cl-tier-val">{{ matched.tiers.t1 }}</span></div>
-        <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_group }}</span><span class="cl-tier-val">{{ matched.tiers.t2 }}</span></div>
-        <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_understanding }}</span><span class="cl-tier-val">{{ matched.tiers.t3 }}</span></div>
+        <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_individual }}</span><span class="cl-tier-val{% if matched.tiers.t1 == copy.tier_na %} is-na{% endif %}">{{ matched.tiers.t1 }}</span></div>
+        <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_group }}</span><span class="cl-tier-val{% if matched.tiers.t2 == copy.tier_na %} is-na{% endif %}">{{ matched.tiers.t2 }}</span></div>
+        <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_understanding }}</span><span class="cl-tier-val{% if matched.tiers.t3 == copy.tier_na %} is-na{% endif %}">{{ matched.tiers.t3 }}</span></div>
       </div>
       <p class="cl-open-until">{{ matched.open_until_line }}</p>
       <a class="cl-btn cl-btn-primary" href="{{ matched.url }}">{{ copy.open_catchup }}</a>
@@ -90,9 +90,9 @@
             {% if row.title %}<p class="cl-row-title">{{ row.title }}</p>{% endif %}
           </div>
           <div class="cl-tier-row cl-tier-row--compact" aria-label="Participation tiers">
-            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_individual }}</span><span class="cl-tier-val">{{ row.tiers.t1 }}</span></div>
-            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_group }}</span><span class="cl-tier-val">{{ row.tiers.t2 }}</span></div>
-            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_understanding }}</span><span class="cl-tier-val">{{ row.tiers.t3 }}</span></div>
+            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_individual }}</span><span class="cl-tier-val{% if row.tiers.t1 == copy.tier_na %} is-na{% endif %}">{{ row.tiers.t1 }}</span></div>
+            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_group }}</span><span class="cl-tier-val{% if row.tiers.t2 == copy.tier_na %} is-na{% endif %}">{{ row.tiers.t2 }}</span></div>
+            <div class="cl-tier"><span class="cl-tier-key">{{ copy.tier_understanding }}</span><span class="cl-tier-val{% if row.tiers.t3 == copy.tier_na %} is-na{% endif %}">{{ row.tiers.t3 }}</span></div>
           </div>
         </a>
         {% endfor %}

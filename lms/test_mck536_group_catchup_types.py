@@ -9,6 +9,9 @@ and do not touch live_group_responses or team rows.
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -427,6 +430,88 @@ class GroupCatchupTypesTests(ChallengeHarness):
         self.assertEqual(self._responses_snapshot(), responses_before)
         live_after = json.loads(self._totals_snapshot())["live"]
         self.assertEqual(live_after, live_before)
+
+    def test_individual_rank_catchup_is_tap_to_order_and_counts_once(self) -> None:
+        """MCK-614: an individual rank catch-up offers rank options and scores once."""
+        row = self._rank_row(key=True)
+        rv = self.client.post(
+            f"/api/live-sessions/{self.session_id}/items/{row['id']}/publish",
+            json={"publish_mode": "individual"},
+        )
+        self.assertEqual(rv.status_code, 200, rv.get_data(as_text=True)[:200])
+        item = rv.get_json()["item"]
+        prompt = self.school._prompt_for_live_item(self._live(item))
+        order = self._real_ids(item)
+        self.school.submit_live_prompt_response(
+            int(prompt["id"]), self.ids["Ava"], {"order": order}
+        )
+        self._end()
+        token = self._token()
+        ben = self.ids["Ben"]
+        rank = next(
+            q for q in self.school.catchup_questions(token, ben)
+            if str(q.get("prompt_kind") or "") == "rank"
+        )
+        self.assertFalse(rank.get("group_rank"))
+        self.assertFalse(rank.get("group_item"))
+        content = rank.get("content") or {}
+        options = content.get("rank_options") or content.get("options") or []
+        self.assertEqual(len(options), len(order))
+        dumped = json.dumps(content)
+        for banned in BANNED_PAYLOAD:
+            self.assertNotIn(f'"{banned}"', dumped, banned)
+        module = str(self.school.get_catchup_link(token)["live_module"])
+        before = self.school.participation_student_module_answered(self.class_id, module, ben)
+        ids = [str(o.get("id") if isinstance(o, dict) else o) for o in options]
+        key = rank["question_key"]
+        self.assertTrue(self.school.submit_catchup_answer(token, ben, key, json.dumps(ids)))
+        self.assertFalse(self.school.submit_catchup_answer(token, ben, key, json.dumps(ids)))
+        with self.school._lock:
+            n = self.school.conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM participation_answers
+                WHERE class_id = ? AND student_id = ? AND question_key = ?
+                """,
+                (self.class_id, ben, key),
+            ).fetchone()["n"]
+        self.assertEqual(int(n), 1)
+        after = self.school.participation_student_module_answered(self.class_id, module, ben)
+        self.assertEqual(after, before + 1)
+        self.assertNotIn((ben, key), self._rows())
+
+    def test_rank_catchup_card_moves_placed_items_out_of_the_pool(self) -> None:
+        """MCK-614: the shared rank card (group and individual) hides placed options."""
+        js = (LMS_DIR / "static" / "catchup.js").read_text(encoding="utf-8")
+        self.assertIn("button.hidden = true;", js)
+        self.assertIn("pool.hidden = ready;", js)
+        self.assertIn("`Remove ${item} from your order`", js)
+        self.assertIn('"Remove from your order"', js)
+        self.assertIn('question?.group_rank || liveKind === "rank"', js)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_rank_remove_label_reads_equation_source_not_mathml(self) -> None:
+        """MCK-614: a KaTeX option's × label and row never use MathML text."""
+        js = (LMS_DIR / "static" / "catchup.js").read_text(encoding="utf-8")
+        match = re.search(r"function rankSpokenLabel\(source\) \{.*?\n\}\n", js, re.S)
+        self.assertIsNotNone(match)
+        fn = match.group(0)
+        cases = {
+            "$\\frac{1}{2}$": "1/2",
+            "B": "B",
+            "Subtract 3 from both sides": "Subtract 3 from both sides",
+            "$x^2 + \\sqrt{9}$\u200b  ok": "x^2 + 9 ok",
+            "": "",
+        }
+        script = fn + "process.stdout.write(JSON.stringify(JSON.parse(process.argv[1]).map(rankSpokenLabel)));"
+        out = subprocess.run(
+            ["node", "-e", script, json.dumps(list(cases))],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(json.loads(out), list(cases.values()))
+        # Row clones the rendered option; label comes from the source attribute.
+        self.assertIn("node.cloneNode(true)", js)
+        self.assertIn('rankSpokenLabel(button.getAttribute("data-catchup-rank-label")', js)
+        self.assertNotIn("button.textContent", js[js.index("function toggleCatchupRank"):])
 
     def test_group_catchup_phone_presence_saves_and_is_refused_after_submit(self) -> None:
         """Phone points and Clear persist on a Group catch-up board.
