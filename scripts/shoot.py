@@ -4418,6 +4418,220 @@ def prepare_mck548(path: Path) -> tuple[int, str]:
     return class_id, run_key
 
 
+def _seed_mck544_week(con: sqlite3.Connection, class_id: int) -> None:
+    """Give the Oct 5 week of demo runs attendance and logged signals (fake).
+
+    Each of ``demo-run-1..3`` gets a gradebook column, a present flag per
+    student (a fixed pattern) and rollup rows, so the report shows a mix of
+    levels. Safe to run again: it replaces its own rows.
+
+    Args:
+        con: Open sqlite connection to the local demo database.
+        class_id: Demo class id.
+    """
+    label = "MCK-544 demo"
+    con.execute(
+        "DELETE FROM session_scores WHERE session_id IN "
+        "(SELECT id FROM sessions WHERE class_id = ? AND header_label = ?)",
+        (class_id, label),
+    )
+    con.execute("DELETE FROM sessions WHERE class_id = ? AND header_label = ?", (class_id, label))
+    con.execute(
+        "DELETE FROM engagement_rollup WHERE class_id = ? AND run_key IN "
+        "('demo-run-1', 'demo-run-2', 'demo-run-3')",
+        (class_id,),
+    )
+    roster = [
+        int(r[0])
+        for r in con.execute(
+            "SELECT id FROM students WHERE class_id = ? AND COALESCE(is_test_student, 0) = 0 "
+            "ORDER BY id",
+            (class_id,),
+        ).fetchall()
+    ]
+    days = {"demo-run-1": "2026-10-05", "demo-run-2": "2026-10-08", "demo-run-3": "2026-10-11"}
+    for n, (run_key, day) in enumerate(days.items()):
+        cur = con.execute(
+            "INSERT INTO sessions (class_id, starts_at, header_label, status) "
+            "VALUES (?, ?, ?, 'ended')",
+            (class_id, day, label),
+        )
+        column = int(cur.lastrowid)
+        con.execute(
+            "INSERT OR REPLACE INTO participation_runs "
+            "(class_id, run_key, is_real, auto_is_real, discarded) VALUES (?, ?, 1, 1, 0)",
+            (class_id, run_key),
+        )
+        con.execute(
+            "UPDATE live_class_sessions SET mgs_session_id = ? WHERE class_id = ? AND run_key = ?",
+            (column, class_id, run_key),
+        )
+        live_row = con.execute(
+            "SELECT id FROM live_class_sessions WHERE class_id = ? AND run_key = ?",
+            (class_id, run_key),
+        ).fetchone()
+        live_id = int(live_row[0]) if live_row else None
+        if live_id is not None:
+            con.execute(
+                "DELETE FROM engagement_events WHERE class_id = ? AND run_key = ?",
+                (class_id, run_key),
+            )
+            for q in range(1, 5):
+                con.execute(
+                    "INSERT INTO engagement_events (class_id, live_session, run_key, first_name, "
+                    "item_ref, kind, ts, payload) VALUES (?, ?, ?, '', ?, 'item.offered', ?, "
+                    "'{\"mode\":\"individual\"}')",
+                    (class_id, live_id, run_key, f"item:q{q}", f"{day}T18:0{q}:00"),
+                )
+        for i, sid in enumerate(roster):
+            present = 0 if (i + n) % 5 == 4 else 1
+            con.execute(
+                "INSERT INTO session_scores (session_id, student_id, present) VALUES (?, ?, ?)",
+                (column, sid, present),
+            )
+            if not present:
+                continue
+            answered = (3, 2, 4, 3, 1, 3, 4, 2, 3, 3, 3)[i % 11]
+            if live_id is not None:
+                for q in range(1, answered + 1):
+                    con.execute(
+                        "INSERT INTO engagement_events (class_id, live_session, run_key, "
+                        "student_id, first_name, item_ref, kind, ts, payload) "
+                        "VALUES (?, ?, ?, ?, '', ?, 'answer.submit', ?, '{}')",
+                        (class_id, live_id, run_key, sid, f"item:q{q}", f"{day}T18:1{q}:00"),
+                    )
+            rows = [("individual_answer", answered, 4, None), ("checkin", 1, None, None)]
+            if (i + n) % 3:
+                rows.append(("group_vote", 1 + (i % 2), 2, 0.5))
+            for signal, count, offered, share in rows:
+                con.execute(
+                    "INSERT INTO engagement_rollup (class_id, live_session, run_key, rolled_at, "
+                    "scope, student_id, team_id, signal, count, offered, share_of_group, payload) "
+                    "VALUES (?, 1, ?, ?, 'student', ?, ?, ?, ?, ?, ?, '{}')",
+                    (class_id, run_key, day + "T18:10:00", sid,
+                     1 if signal == "group_vote" else None, signal, count, offered, share),
+                )
+
+
+def prepare_mck544(path: Path, plan: str = "pro") -> int:
+    """Seed the MCK-548 demo runs and put the demo teacher on ``plan``.
+
+    ``pro`` leaves the launch grant as it is. ``basic`` drops the teacher's
+    per-feature rows so the plan default decides, which is how a Basic
+    teacher reads the plan gate. Fake data only.
+
+    Args:
+        path: LMS sqlite path.
+        plan: ``pro`` or ``basic``.
+
+    Returns:
+        Shawn's class id.
+    """
+    class_id, _run_key = prepare_mck548(path)
+    con = sqlite3.connect(path)
+    try:
+        uid = int(
+            con.execute("SELECT teacher_user_id FROM classes WHERE id = ?", (class_id,)).fetchone()[0]
+        )
+        _seed_mck544_week(con, class_id)
+        con.execute("UPDATE users SET plan = ? WHERE id = ?", (plan, uid))
+        if plan == "basic":
+            con.execute("DELETE FROM user_features WHERE user_id = ?", (uid,))
+        else:
+            con.execute(
+                "INSERT INTO user_features (user_id, feature_key, enabled, updated_at) "
+                "VALUES (?, 'weekly_engagement_report', 1, '2026-12-01T00:00:00') "
+                "ON CONFLICT(user_id, feature_key) DO UPDATE SET enabled = 1",
+                (uid,),
+            )
+        con.commit()
+    finally:
+        con.close()
+    return class_id
+
+
+def shoot_mck544(base: str, state_path: Path, out_dir: Path, path: Path, widths: list[int]) -> list[Path]:
+    """Weekly report for a Pro teacher, then the Basic-plan 404 and hidden link.
+
+    The server keeps the plan in the database, so this flips the demo
+    teacher's plan between the two passes. The URL pins week=2026-10-05, the week the demo runs ended, so the
+    table has official points to photograph. The page default, without
+    ?week=, is the most recent completed Toronto week. Loopback only.
+
+    Returns:
+        PNG paths.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        for width in widths:
+            context = browser.new_context(
+                storage_state=str(state_path),
+                viewport={"width": int(width), "height": 900},
+            )
+            page = context.new_page()
+            errors: list[str] = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            class_id = prepare_mck544(path, "pro")
+            report = assert_loopback(
+                f"{origin}/staff/classes/{class_id}/weekly-report?week=2026-10-05"
+            )
+            page.goto(report, wait_until="domcontentloaded")
+            page.locator("table.wr-table tbody tr").first.wait_for(state="visible", timeout=30000)
+            dest = out_dir / f"mck544-weekly-report-pro-{width}.png"
+            page.screenshot(path=str(dest), full_page=True)
+            written.append(dest)
+            page.goto(
+                assert_loopback(f"{origin}/staff/class/{class_id}?tab=ap&view=participation"),
+                wait_until="domcontentloaded",
+            )
+            page.locator("a.ap-weekly-report-link").wait_for(state="visible", timeout=30000)
+            dest = out_dir / f"mck544-course-link-pro-{width}.png"
+            page.locator("nav.ap-subtabs").first.screenshot(path=str(dest))
+            written.append(dest)
+            page.goto(
+                assert_loopback(f"{origin}/staff/settings?section=plan"),
+                wait_until="domcontentloaded",
+            )
+            dest = out_dir / f"mck544-settings-plan-pro-{width}.png"
+            page.screenshot(path=str(dest), full_page=True)
+            written.append(dest)
+
+            prepare_mck544(path, "basic")
+            response = page.goto(report, wait_until="domcontentloaded")
+            status = response.status if response else 0
+            dest = out_dir / f"mck544-weekly-report-basic-404-{width}.png"
+            page.screenshot(path=str(dest), full_page=True)
+            written.append(dest)
+            (out_dir / f"mck544-basic-status-{width}.txt").write_text(f"{status}\n")
+            page.goto(
+                assert_loopback(f"{origin}/staff/class/{class_id}?tab=ap&view=participation"),
+                wait_until="domcontentloaded",
+            )
+            hidden = page.locator("a.ap-weekly-report-link").count() == 0
+            dest = out_dir / f"mck544-course-link-basic-{width}.png"
+            page.locator("nav.ap-subtabs").first.screenshot(path=str(dest))
+            written.append(dest)
+            (out_dir / f"mck544-basic-link-hidden-{width}.txt").write_text(f"{hidden}\n")
+            page.goto(
+                assert_loopback(f"{origin}/staff/settings?section=plan"),
+                wait_until="domcontentloaded",
+            )
+            dest = out_dir / f"mck544-settings-plan-basic-{width}.png"
+            page.screenshot(path=str(dest), full_page=True)
+            written.append(dest)
+            prepare_mck544(path, "pro")
+            context.close()
+            if errors:
+                raise SystemExit("page errors: " + "; ".join(errors))
+        browser.close()
+    return written
+
+
 def shoot_mck548(base: str, state_path: Path, out_dir: Path, path: Path, widths: list[int]) -> list[Path]:
     """Explore grid, cell popover, review panel, and Submissions board panel.
 
@@ -9846,6 +10060,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck529",
             "mck547",
             "mck548",
+            "mck544",
             "mck554",
             "mck551",
             "mck556",
@@ -9964,6 +10179,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.scenario == "mck548":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck548(args.base, state, out, path, widths))
+        if args.scenario == "mck544":
+            widths = [int(part) for part in args.widths.split(",") if part.strip()]
+            written.extend(shoot_mck544(args.base, state, out, path, widths))
         if args.scenario == "mck554":
             widths = [int(part) for part in args.widths.split(",") if part.strip()]
             written.extend(shoot_mck554(args.base, state, out, path, widths))

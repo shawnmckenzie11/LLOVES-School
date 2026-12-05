@@ -2818,6 +2818,15 @@
       "staff_participation_page"
     ],
     [
+      "/staff/classes/<int:class_id>/weekly-report",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "staff_weekly_report_page"
+    ],
+    [
       "/staff/offerings/<int:offering_id>/lesson-slides/<lesson_key>.html",
       [
         "GET",

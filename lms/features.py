@@ -57,14 +57,9 @@ FEATURE_REGISTRY: dict[str, bool] = {
     "group_draw": False,
     "portfolio_gdoc": False,
     "news_wire_extras": False,
-    # Weekly student engagement report (MCK-543). Pro only.
+    # Weekly student engagement report (MCK-543 compute, MCK-544 page). Pro only.
     "weekly_engagement_report": False,
 }
-
-#: Registry keys with no teacher-facing screen yet. They gate code and show in
-#: the IT console, but the teacher Settings plan table leaves them out until
-#: the feature ships. Drop a key from this set in the PR that adds its screen.
-UNRELEASED_FEATURE_KEYS: frozenset[str] = frozenset({"weekly_engagement_report"})
 
 FEATURE_KEYS: tuple[str, ...] = tuple(FEATURE_REGISTRY)
 BASIC_ON: tuple[str, ...] = tuple(
@@ -175,7 +170,6 @@ def plan_comparison_rows() -> list[dict[str, Any]]:
     """Read-only Basic vs Pro rows derived from ``FEATURE_REGISTRY``.
 
     Pro includes every registry key. Basic follows each registry boolean.
-    Keys in ``UNRELEASED_FEATURE_KEYS`` are left out.
     Prefer :func:`teacher_plan_comparison_rows` on the Settings page.
 
     Returns:
@@ -183,8 +177,6 @@ def plan_comparison_rows() -> list[dict[str, Any]]:
     """
     rows: list[dict[str, Any]] = []
     for key in FEATURE_KEYS:
-        if key in UNRELEASED_FEATURE_KEYS:
-            continue
         basic_on = bool(FEATURE_REGISTRY.get(key, False))
         rows.append(
             {
@@ -226,8 +218,6 @@ def teacher_plan_comparison_rows(
     flags = feature_flags if feature_flags is not None else feature_map(user)
     rows: list[dict[str, Any]] = []
     for key in FEATURE_KEYS:
-        if key in UNRELEASED_FEATURE_KEYS:
-            continue
         basic_on = bool(FEATURE_REGISTRY.get(key, False))
         effective = bool(flags.get(key, False))
         rows.append(

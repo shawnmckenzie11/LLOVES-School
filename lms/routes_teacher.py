@@ -2953,6 +2953,11 @@ def register_teacher(app, school, shared):
             tab=tab,
             library_kind=library_kind,
             ap_view=ap_view,
+            show_weekly_report_link=(
+                (owner := class_owner(school, int(class_id))) is not None
+                and int(owner["id"]) == int(user["id"])
+                and has_feature(user, "weekly_engagement_report")
+            ),
             exit_feedback=exit_feedback,
             feedback_grid=feedback_grid,
             live_packs=live_packs,
@@ -4900,6 +4905,165 @@ def register_teacher(app, school, shared):
             return denied
         return redirect(
             url_for("staff_course", class_id=class_id, tab="ap", view="participation")
+        )
+
+    def _weekly_report_week_arg() -> str | None:
+        """The ``week`` query value as ``YYYY-MM-DD``, ``None`` when absent.
+
+        Aborts 400 for anything that is not a real date from 2020 to 2100.
+        """
+        from datetime import date as _date
+
+        raw = str(request.args.get("week") or "").strip()
+        if not raw:
+            return None
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+            abort(400)
+        try:
+            day = _date.fromisoformat(raw)
+        except ValueError:
+            abort(400)
+        if not _date(2020, 1, 1) <= day <= _date(2100, 12, 31):
+            abort(400)
+        return raw
+
+    def _latest_completed_week_start():
+        """Monday date of the most recent completed Toronto week."""
+        from datetime import timedelta as _timedelta
+
+        try:
+            from engagement_report import week_window
+        except ImportError:  # pragma: no cover - package-style import
+            from lms.engagement_report import week_window
+
+        current = week_window(None)
+        return (current.start - _timedelta(days=7)).date()
+
+    def _weekly_report_page_response(
+        *,
+        user,
+        class_id: int,
+        cls,
+        plan_blocked: bool,
+        reports=(),
+        week_label: str = "",
+        prev_week: str | None = None,
+        next_week: str | None = None,
+        is_current_week: bool = False,
+        caveat_text: str = "",
+        status: int = 200,
+    ):
+        """Render the weekly report (or the owner-only plan 404) in the A&P shell."""
+        page = render_template(
+            "staff/weekly_report.html",
+            user=user,
+            class_id=class_id,
+            cls=cls,
+            nav_courses=_staff_nav_courses(int(user["id"])),
+            ap_view="",
+            show_weekly_report_link=True,
+            weekly_report_current=True,
+            plan_blocked=plan_blocked,
+            reports=list(reports or []),
+            week_label=week_label,
+            prev_week=prev_week,
+            next_week=next_week,
+            is_current_week=is_current_week,
+            caveat_text=caveat_text,
+        )
+        response = make_response(page, status)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @bp.route("/staff/classes/<int:class_id>/weekly-report")
+    @staff_required
+    def staff_weekly_report_page(class_id: int):
+        """MCK-544: one class's weekly engagement report, whole roster, Pro only.
+
+        Only the teacher who owns the class may open it. An IT user who is
+        not the owner, and an unknown class, get a plain 404 so the page does
+        not reveal that a class exists. The class owner on a plan without the
+        feature gets a styled 404 in the Attendance & Participation shell,
+        with a link to Settings > Plan. The report is computed on the server,
+        in one pass for the roster. Nothing from it is logged or stored in
+        the browser.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+        """
+        from datetime import timedelta as _timedelta
+
+        try:
+            from engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
+            from engagement_report_data import (
+                WeeklyReportUnavailable,
+                weekly_report_for_class,
+            )
+        except ImportError:  # pragma: no cover - package-style import
+            from lms.engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
+            from lms.engagement_report_data import (
+                WeeklyReportUnavailable,
+                weekly_report_for_class,
+            )
+
+        user = current_user()
+        # Same owner check for every caller, before any report or roster read.
+        # Non-owners, unknown classes, and IT who are not the owner get a
+        # plain abort(404). staff_required already sent anonymous users to
+        # sign-in (302) and student-portal sessions to forbidden (403).
+        owner = class_owner(school, int(class_id))
+        if user is None or owner is None or int(owner["id"]) != int(user["id"]):
+            abort(404)
+        if not has_feature(user, "weekly_engagement_report"):
+            # The owner already sees this class shell on Attendance &
+            # Participation. The card names the feature, not a student.
+            cls = school.enrich_class(school.game.get_class(class_id))
+            return _weekly_report_page_response(
+                user=user, class_id=class_id, cls=cls, plan_blocked=True, status=404
+            )
+        week = _weekly_report_week_arg()
+        latest = _latest_completed_week_start()
+        if week is None:
+            week = latest.isoformat()
+        elif week_window(week).start.date() > latest:
+            # In-progress and future weeks would look empty; send the
+            # teacher to the latest completed week instead.
+            return redirect(
+                url_for(
+                    "staff_weekly_report_page",
+                    class_id=class_id,
+                    week=latest.isoformat(),
+                )
+            )
+        try:
+            reports = weekly_report_for_class(school, class_id, week=week)
+        except WeeklyReportUnavailable:
+            # has_feature and the loader's owner-plan check disagreed.
+            cls = school.enrich_class(school.game.get_class(class_id))
+            return _weekly_report_page_response(
+                user=user, class_id=class_id, cls=cls, plan_blocked=True, status=404
+            )
+        window = week_window(week)
+        first = window.start.date()
+        current_start = week_window(None).start.date()
+        cls = school.enrich_class(school.game.get_class(class_id))
+        return _weekly_report_page_response(
+            user=user,
+            class_id=class_id,
+            cls=cls,
+            plan_blocked=False,
+            reports=reports,
+            week_label=window.label,
+            prev_week=(first - _timedelta(days=7)).isoformat(),
+            next_week=(
+                (first + _timedelta(days=7)).isoformat() if first < latest else None
+            ),
+            is_current_week=first == current_start,
+            caveat_text=(
+                ATTENDANCE_CAVEAT_TEXT
+                if any(r["quick"]["attendance"].get("caveat") for r in reports)
+                else ""
+            ),
         )
 
     def _serve_catchup_page(token: str, link: dict[str, Any]):
