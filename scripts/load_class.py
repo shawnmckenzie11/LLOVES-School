@@ -629,6 +629,29 @@ _SNAPSHOT_KINDS = frozenset(_PHONE_LIGHT - {"flag_work"} | {"group_state", "resu
 PUSH_VALVE_S = 180.0
 
 
+def swap_stamp_part(st: dict[str, Any], part: int, pair: Any) -> bool:
+    """Swap one stamp part from a push, as live_push_apply.js does.
+
+    Args:
+        st: A phone with ``parts`` (class, group, self) from its last /state.
+        part: 0 class, 1 group.
+        pair: ``{"prev", "next"}`` from the postcard or the tap reply.
+
+    Returns:
+        False only for a gap (the phone missed a postcard).
+    """
+    parts = st.get("parts")
+    if not isinstance(pair, dict) or not parts:
+        return True
+    if parts[part] == pair.get("next"):
+        return True
+    if parts[part] != pair.get("prev"):
+        return False
+    parts[part] = str(pair.get("next"))
+    st["swapped"] = True
+    return True
+
+
 def _group_postcard(raw: str) -> bool:
     """True for a group ``response_landed`` that names one team.
 
@@ -865,29 +888,26 @@ def builds_per_tap(builds: int, taps: int) -> float | None:
     return int(builds) / int(taps)
 
 
-def state_rebuild_budget(team_size: int) -> int:
-    """Most full ``/state`` builds one tap may cause.
+def state_rebuild_budget() -> int:
+    """Most full ``/state`` builds one tap may cause (MCK-627).
 
-    The tapping team may each rebuild, and the teacher poll always counts
-    as one build. Any other phone is over the cap.
-
-    Args:
-        team_size: Students on the tapping team.
+    Phones apply the tap's push (``group_state``, or the tapper's reply)
+    and poll ``unchanged``, so only the teacher poll builds. Before
+    MCK-627 the whole tapping team rebuilt (team size plus one).
 
     Returns:
-        Hard cap, team size plus the teacher.
+        Hard cap: the teacher poll.
     """
-    return int(team_size) + 1
+    return 1
 
 
-def tap_over_budget(builds: int, team_size: int) -> bool:
-    """True when a tap rebuilt more states than the team plus the teacher.
+def tap_over_budget(builds: int) -> bool:
+    """True when a tap rebuilt more states than the teacher poll.
 
     Args:
         builds: Full ``/state`` responses counted for that tap.
-        team_size: Students on the tapping team.
     """
-    return int(builds) > state_rebuild_budget(team_size)
+    return int(builds) > state_rebuild_budget()
 
 
 def _phone_can_place(payload: dict[str, Any] | None, item_id: int) -> bool:
@@ -1102,23 +1122,6 @@ def start_phone_threads(
                     )
                     return
 
-    def _swap(st: dict[str, Any], part: int, pair: Any) -> bool:
-        """Swap one stamp part from a push, as live_push_apply.js does.
-
-        Returns:
-            False only for a gap (the phone missed a postcard).
-        """
-        parts = st.get("parts")
-        if not isinstance(pair, dict) or not parts:
-            return True
-        if parts[part] == pair.get("next"):
-            return True
-        if parts[part] != pair.get("prev"):
-            return False
-        parts[part] = str(pair.get("next"))
-        st["swapped"] = True
-        return True
-
     def _apply_push(st: dict[str, Any], etype: str, raw: str) -> None:
         """Paint a postcard without /state; one jittered /state on a gap."""
         try:
@@ -1129,9 +1132,9 @@ def start_phone_threads(
             started = (state.get("tap_at") or {}).get(int(st.get("team") or 0))
             if started:
                 rec.add("push_to_screen", 200, (time.monotonic() - started) * 1000, scope=str(sid))
-            ok = _swap(st, 1, body.get("stamp_group"))
+            ok = swap_stamp_part(st, 1, body.get("stamp_group"))
         else:
-            ok = _swap(st, 0, body.get("stamp_class"))
+            ok = swap_stamp_part(st, 0, body.get("stamp_class"))
         if not ok and not st.get("want"):
             rec.add("student_push_gap", 200, 0.0, scope=str(sid))
             st["want"] = True
@@ -1333,7 +1336,7 @@ def start_phone_threads(
                     reply = rv.json()
                 except ValueError:
                     reply = {}
-                if not _swap(chosen, 1, reply.get("stamp_group")):
+                if not swap_stamp_part(chosen, 1, reply.get("stamp_group")):
                     chosen["resync_at"] = time.monotonic() + 1.2
 
     def _fetch_slide_image(sess: Any, raw: str) -> None:
@@ -1978,6 +1981,8 @@ def _budget_student_poll(student: dict[str, Any]) -> int:
         query["seq"] = student["seq"]
     if student.get("stamp"):
         query["stamp"] = student["stamp"]
+        if student.get("parts"):
+            query["parts"] = ".".join(student["parts"])
     prior_ch = str(student.get("prefetch_ch") or "").strip()
     if prior_ch:
         query["prefetch_ch"] = prior_ch
@@ -1990,9 +1995,46 @@ def _budget_student_poll(student: dict[str, Any]) -> int:
         student["seq"] = body.get("state_seq")
     if body.get("stamp"):
         student["stamp"] = str(body["stamp"])
+    if not body.get("unchanged"):
+        student["parts"] = str(body.get("stamp_parts") or "").split(".") if body.get("stamp_parts") else None
+        student["news_id"] = int(body.get("news_tip") or 0)
     _budget_maybe_prefetch(student, body)
     student["payload"] = body
     return 0 if body.get("unchanged") else 1
+
+
+def _budget_apply_pushes(student: dict[str, Any], sid: int) -> None:
+    """Read this phone's postcards since its last /state and swap stamp parts.
+
+    The test app holds a stream for 0.2 s, so one GET returns the resume.
+    A gap leaves the parts alone, and the next poll rebuilds.
+    """
+    if not student.get("parts"):
+        return
+    rv = student["client"].get(
+        f"/api/live/session/{sid}/events",
+        headers={"Last-Event-ID": str(int(student.get("news_id") or 0))},
+    )
+    for frame in rv.get_data(as_text=True).split("\n\n"):
+        etype, news_id, data = "", 0, ""
+        for line in frame.splitlines():
+            if line.startswith("id:"):
+                news_id = int(line[3:].strip() or 0)
+            elif line.startswith("event:"):
+                etype = line[6:].strip()
+            elif line.startswith("data:"):
+                data += line[5:].strip()
+        if not news_id or etype not in ("group_state", "results_view", "surface_show"):
+            continue
+        student["news_id"] = max(int(student.get("news_id") or 0), news_id)
+        try:
+            body = json.loads(data)
+        except ValueError:
+            continue
+        if etype == "group_state":
+            swap_stamp_part(student, 1, body.get("stamp_group"))
+        else:
+            swap_stamp_part(student, 0, body.get("stamp_class"))
 
 
 def _budget_warmup(fx: dict[str, Any]) -> None:
@@ -2011,6 +2053,8 @@ def _budget_rebuilds(fx: dict[str, Any]) -> int:
     Args:
         fx: One retained class fixture with seq and stamp stored.
     """
+    for student in fx["students"]:
+        _budget_apply_pushes(student, fx["session_id"])
     builds = sum(_budget_student_poll(student) for student in fx["students"])
     fx["staff_client"].get(f"/api/live-sessions/{fx['session_id']}/state")
     return builds + 1
@@ -2661,8 +2705,8 @@ def run_sqlite_budget(students: int, out: Path) -> int:
             else:
                 builds = _budget_rebuilds(fx)
                 summary["group_pick_builds"] = builds
-                summary["group_pick_budget"] = state_rebuild_budget(len(members))
-                if tap_over_budget(builds, len(members)):
+                summary["group_pick_budget"] = state_rebuild_budget()
+                if tap_over_budget(builds):
                     errors.append(
                         f"group pick rebuilt {builds}, budget {summary['group_pick_budget']}"
                     )
@@ -2698,10 +2742,11 @@ def run_sqlite_budget(students: int, out: Path) -> int:
                 if rv.status_code != 200:
                     errors.append(f"rank tap status {rv.status_code}")
                 else:
+                    swap_stamp_part(actor, 1, (rv.get_json(silent=True) or {}).get("stamp_group"))
                     builds = _budget_rebuilds(fx)
                     summary["rank_builds"] = builds
-                    summary["rank_budget"] = state_rebuild_budget(len(members))
-                    if tap_over_budget(builds, len(members)):
+                    summary["rank_budget"] = state_rebuild_budget()
+                    if tap_over_budget(builds):
                         errors.append(
                             f"rank tap rebuilt {builds}, budget {summary['rank_budget']}"
                         )
