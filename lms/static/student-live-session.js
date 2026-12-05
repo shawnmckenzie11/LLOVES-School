@@ -2,7 +2,7 @@
  * Student live-session presence: heartbeat while the tab is open.
  *
  * Runs only on ``/student/home``. Tab close/refresh no longer leaves — a
- * ~10s heartbeat (plus staff overlay sweep) sets ``left_at`` after missed
+ * ~20s heartbeat (plus staff overlay sweep) sets ``left_at`` after missed
  * beats. Explicit Leave still posts ``/api/student/leave``.
  */
 (function () {
@@ -11,10 +11,11 @@
   }
 
   // The state poll refreshes presence too, and a student counts as gone
-  // after 90 s (LIVE_HEARTBEAT_STALE_SECONDS). A beat goes out every 30 s,
-  // unless a /state landed inside that window (MCK-620).
-  var HEARTBEAT_MS = 30000;
-  var SKIP_BEAT_AFTER_STATE_MS = 30000;
+  // after 90 s (LIVE_HEARTBEAT_STALE_SECONDS). A beat goes out every 20 s,
+  // unless a /state landed in the last 10 s, so one lost beat still leaves
+  // the student inside the 90 s window (MCK-620).
+  var HEARTBEAT_MS = 20000;
+  var SKIP_BEAT_AFTER_STATE_MS = 10000;
   var heartbeatInFlight = false;
 
   /**

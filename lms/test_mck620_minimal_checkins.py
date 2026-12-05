@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -152,8 +153,8 @@ console.log(JSON.stringify({{
         self.assertEqual(model["cap_no_stream_s"] * 1000, js["capNoStream"])
         self.assertEqual(model["stream_s"] * 1000, js["stream"])
         self.assertEqual(model["no_stream_s"] * 1000, js["noStream"])
-        self.assertEqual(model["beat_s"], 30)
-        self.assertEqual(model["beat_skip_s"], 30)
+        self.assertEqual(model["beat_s"], 20)
+        self.assertEqual(model["beat_skip_s"], 10)
 
     def test_poll_gap_matches_the_js_curve(self) -> None:
         from load_class import phone_checkin_model, phone_poll_gap_s
@@ -216,7 +217,7 @@ console.log(JSON.stringify({{
 
     def test_timer_beat_is_skipped_after_a_fresh_state(self) -> None:
         got = self._run(last_state_ago_ms=5000)
-        self.assertEqual(got["intervalMs"], 30000)
+        self.assertEqual(got["intervalMs"], 20000)
         self.assertEqual(got["afterFirst"], 1)
         self.assertEqual(got["afterTimer"], 1, "a /state 5 s ago covers the timer beat")
 
@@ -225,12 +226,84 @@ console.log(JSON.stringify({{
         self.assertEqual(got["afterTimer"], 2)
 
     def test_timer_beat_goes_out_after_the_window(self) -> None:
-        got = self._run(last_state_ago_ms=31000)
+        got = self._run(last_state_ago_ms=11000)
         self.assertEqual(got["afterTimer"], 2)
 
     def test_retry_event_always_beats(self) -> None:
         got = self._run(last_state_ago_ms=5000)
         self.assertEqual(got["afterRetry"], 2)
+
+
+class PresenceMarginTests(unittest.TestCase):
+    """One lost beat must not push a connected phone past the gone cutoff."""
+
+    @staticmethod
+    def _beat_constants() -> tuple[float, float]:
+        src = SESSION_JS.read_text(encoding="utf-8")
+        beat = int(re.search(r"var HEARTBEAT_MS = (\d+);", src).group(1))
+        skip = int(re.search(r"var SKIP_BEAT_AFTER_STATE_MS = (\d+);", src).group(1))
+        return beat / 1000, skip / 1000
+
+    def _worst_gap_s(self, dropped: bool) -> float:
+        """Longest stretch between presence writes for one quiet phone.
+
+        Sweeps every phase between the timer beat and the /state polls, at
+        the pace the quiet backoff allows. A /state reply inside the skip
+        window covers a timer beat. The server writes presence only when the
+        last write is at least ``LIVE_HEARTBEAT_WRITE_SECONDS`` old, so a
+        touch inside that window is no help. With ``dropped``, one sent beat
+        never arrives.
+        """
+        import bisect
+
+        import school_db
+
+        beat_s, skip_s = self._beat_constants()
+        write_s = school_db.LIVE_HEARTBEAT_WRITE_SECONDS
+        horizon = 700.0
+        worst = 0.0
+        for poll in (20, 24, 30, 36, 45, 54, 60, 66, 72, 73.5):
+            for step in range(int(poll * 2)):
+                for beat_lag, state_lag in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                    for drop_nth in range(10, 18) if dropped else (None,):
+                        states = []
+                        at = step * 0.5
+                        while at < horizon:
+                            states.append(at + state_lag)
+                            at += poll
+                        touches = list(states)
+                        sent = 0
+                        at = 0.0
+                        while at < horizon:
+                            i = bisect.bisect_right(states, at) - 1
+                            if i < 0 or at - states[i] >= skip_s:
+                                if sent != drop_nth:
+                                    touches.append(at + beat_lag)
+                                sent += 1
+                            at += beat_s
+                        last = None
+                        for touch in sorted(touches):
+                            if touch < 200 or touch > horizon - 50:
+                                continue
+                            if last is None:
+                                last = touch
+                            elif touch - last >= write_s:
+                                worst = max(worst, touch - last)
+                                last = touch
+        return worst
+
+    def test_one_lost_beat_keeps_the_student_present(self) -> None:
+        import school_db
+
+        stale = school_db.LIVE_HEARTBEAT_STALE_SECONDS
+        self.assertLess(self._worst_gap_s(dropped=False), stale)
+        worst = self._worst_gap_s(dropped=True)
+        self.assertLess(worst, stale, f"one beat lost: {worst:.1f} s without a presence write")
+
+    def test_stale_cutoff_is_unchanged(self) -> None:
+        import school_db
+
+        self.assertEqual(school_db.LIVE_HEARTBEAT_STALE_SECONDS, 90)
 
 
 class StateRefreshesPresenceTests(unittest.TestCase):
