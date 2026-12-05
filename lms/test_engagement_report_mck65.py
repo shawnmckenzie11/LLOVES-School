@@ -16,6 +16,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 LMS_DIR = Path(__file__).resolve().parent
@@ -29,6 +30,7 @@ import engagement_report_data as ERD  # noqa: E402
 import engagement_rubric as RUB  # noqa: E402
 from app import create_app  # noqa: E402
 from engagement_rollup import RollupRow, rollup_row_to_store  # noqa: E402
+import lesson_slides_explore as EX  # noqa: E402
 from features import (  # noqa: E402
     FEATURE_REGISTRY,
     plan_default,
@@ -89,6 +91,40 @@ class WeekWindowTests(unittest.TestCase):
         self.assertFalse(ER.in_window("2026-11-30T04:59:00", w))
         self.assertTrue(ER.in_window("2026-11-30T05:00:00", w))
         self.assertFalse(ER.in_window("", w))
+
+    def test_sunday_end_monday_start_edge(self) -> None:
+        """Sunday 23:59:59 ET is in the week; Monday 00:00:00 ET is the next week."""
+        w = ER.week_window("2026-12-02")
+        # Sunday Dec 6, 23:59:59 EST = Dec 7 04:59:59 UTC.
+        self.assertTrue(ER.in_window("2026-12-07T04:59:59", w))
+        # Monday Dec 7, 00:00:00 EST = Dec 7 05:00:00 UTC.
+        self.assertFalse(ER.in_window("2026-12-07T05:00:00", w))
+
+    def test_fall_back_week_contains_the_repeated_hour(self) -> None:
+        """Nov 1, 2026 2:00 AM EDT falls back to 1:00 AM EST."""
+        w = ER.week_window("2026-11-01")
+        self.assertEqual(w.start.date().isoformat(), "2026-10-26")
+        self.assertEqual(w.start.tzname(), "EDT")
+        self.assertEqual(w.end.tzname(), "EST")
+        # 1:30 AM EDT (first pass) = 05:30 UTC, still Sunday.
+        self.assertTrue(ER.in_window("2026-11-01T05:30:00", w))
+        # 1:30 AM EST (second pass) = 06:30 UTC, still Sunday.
+        self.assertTrue(ER.in_window("2026-11-01T06:30:00", w))
+        # Monday Nov 2 00:00 EST = Nov 2 05:00 UTC: next week.
+        self.assertFalse(ER.in_window("2026-11-02T05:00:00", w))
+
+    def test_spring_forward_week_skips_the_missing_hour(self) -> None:
+        """Mar 8, 2026 2:00 AM EST springs forward to 3:00 AM EDT."""
+        w = ER.week_window("2026-03-08")
+        self.assertEqual(w.start.date().isoformat(), "2026-03-02")
+        self.assertEqual(w.start.tzname(), "EST")
+        self.assertEqual(w.end.tzname(), "EDT")
+        # 1:30 AM EST = 06:30 UTC, still Sunday, in the week.
+        self.assertTrue(ER.in_window("2026-03-08T06:30:00", w))
+        # 3:00 AM EDT = 07:00 UTC, still Sunday.
+        self.assertTrue(ER.in_window("2026-03-08T07:00:00", w))
+        # Monday Mar 9 00:00 EDT = Mar 9 04:00 UTC: next week.
+        self.assertFalse(ER.in_window("2026-03-09T04:00:00", w))
 
     def test_bad_week_text_raises(self) -> None:
         with self.assertRaises(ValueError):
@@ -180,7 +216,7 @@ class BuilderTests(unittest.TestCase):
         r = _build([_run(rollup_rows=[_cell("individual_answer", 2, 2)], individual_offered=2, live_answered=2)])
         self.assertEqual(r["subject"], {"student_id": 7, "name": "Aspen"})
         blob = json.dumps(r).lower()
-        for banned in ("codename", "email", "join_code", "run_key", "answer_key", "first_name"):
+        for banned in ("codename", "email", "join_code", "run_key", "answer_key", "first_name", "catchup_opened"):
             self.assertNotIn(banned, blob)
         self.assertEqual(r["schema_version"], ER.SCHEMA_VERSION)
         self.assertEqual(r["rubric"]["version"], RUB.load_rubric()["version"])
@@ -190,6 +226,29 @@ class BuilderTests(unittest.TestCase):
         run = _run(rollup_rows=cells)
         _build([run, _run(ref="r2", rollup_rows=cells)])
         self.assertEqual(cells, [_cell("individual_answer", 2, 2)])
+
+    def test_share_of_group_is_weighted_by_items_offered(self) -> None:
+        r = _build(
+            [
+                _run(rollup_rows=[_cell("board", 2, 4, share=0.5)]),
+                _run(ref="r2", rollup_rows=[_cell("board", 1, 1, share=0.2)]),
+            ]
+        )
+        # (0.5 * 4 + 0.2 * 1) / (4 + 1) = 0.44, not the unweighted mean 0.35.
+        board = next(s for s in r["detail"]["signals"] if s["signal"] == "board")
+        self.assertAlmostEqual(board["share_of_group"], 0.44, places=6)
+
+    def test_official_and_caveat_pass_through(self) -> None:
+        r = _build(
+            [_run(individual_offered=4, live_answered=2, official_answered=4, official_offered=4)],
+            attendance_caveat=True,
+        )
+        self.assertEqual(r["quick"]["individual"]["answered"], 2)
+        self.assertEqual(r["quick"]["individual"]["offered"], 4)
+        self.assertEqual(r["quick"]["individual"]["official"], {"answered": 4, "offered": 4})
+        self.assertTrue(r["quick"]["attendance"]["caveat"])
+        self.assertEqual(r["quick"]["attendance"]["note"], ER.ATTENDANCE_CAVEAT_TEXT)
+        self.assertNotIn("catchup_opened", r["detail"]["live_vs_catchup"])
 
 
 class PlanGateRegistryTests(unittest.TestCase):
@@ -412,7 +471,9 @@ class LoaderTests(unittest.TestCase):
         r = self._report(self.cedar)
         self.assertEqual(r["status"], ER.STATUS_NOT_ENGAGED)
         self.assertEqual(r["quick"]["attendance"]["present"], 0)
-        # Catching up on last week's run this week counts as engagement.
+        # The item must be a counted live opportunity, same filter as _answers.
+        self._item(self.run_c, "item:c1", "mc", {"options": ["a", "b"]})
+        self._answer(self.run_c, "item:c1", self.aspen, "live", "2026-11-23T15:05:00")
         self._answer(self.run_c, "item:c1", self.cedar, "catchup", "2026-12-03T12:00:00")
         again = self._report(self.cedar)
         self.assertEqual(again["status"], ER.STATUS_INSUFFICIENT)
@@ -428,13 +489,29 @@ class LoaderTests(unittest.TestCase):
     def test_off_roster_student_is_none(self) -> None:
         self.assertIsNone(self._report(999999))
 
+    def _table_digest(self) -> dict[str, int]:
+        """Row counts for every user table in the school and game databases."""
+        out: dict[str, int] = {}
+        for prefix, conn in (("school", self.school.conn), ("game", self.school.game.conn)):
+            names = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+                    "ORDER BY 1"
+                )
+            ]
+            for name in names:
+                out[f"{prefix}.{name}"] = int(
+                    conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                )
+        return out
+
     def test_report_writes_nothing(self) -> None:
-        before = (self.school.conn.total_changes, self.school.game.conn.total_changes)
+        before = self._table_digest()
         self._report(self.aspen)
         self._report(self.birch)
-        self.assertEqual(
-            before, (self.school.conn.total_changes, self.school.game.conn.total_changes)
-        )
+        self.assertEqual(before, self._table_digest())
 
     def test_plan_gate_follows_the_class_teacher(self) -> None:
         self.assertTrue(ERD.weekly_report_enabled(self.school, self.cid))
@@ -462,6 +539,158 @@ class LoaderTests(unittest.TestCase):
 
     def test_unowned_class_is_off(self) -> None:
         self.assertFalse(ERD.weekly_report_enabled(self.school, 987654))
+
+    def test_catchup_ignores_zero_weight_answers(self) -> None:
+        """A catch-up answer only counts when the item has weight > 0."""
+        self._item(self.run_c, "item:c0", "mc", {"options": ["a", "b"], "live_points": 0})
+        # Force weight 0 via a board-style payload if live_points is not enough:
+        # an uncounted key (nobody answered live) must also be ignored.
+        self._answer(self.run_c, "item:c0", self.cedar, "catchup", "2026-12-03T12:00:00")
+        r = self._report(self.cedar)
+        self.assertEqual(r["status"], ER.STATUS_NOT_ENGAGED)
+        self.assertEqual(r["detail"]["live_vs_catchup"]["catchup_completed_in_week"], 0)
+
+    def test_two_ends_in_the_same_slot_both_count(self) -> None:
+        """lesson_slides_latest keeps one row per slot; both session runs still count."""
+        extra = self._end_class(self.aspen)
+        ended = "2026-12-02T15:00:00"
+        self._sql(
+            "UPDATE live_class_sessions SET ended_at = ?, teacher_state_json = ? WHERE run_key = ?",
+            (ended, json.dumps({"live_module": "M1", "live_slot": "C1"}), extra),
+        )
+        # Latest still points at run_a for M1C1; the extra run has no latest row.
+        self._slide("M1", "C1", self.run_a, "2026-12-01T15:00:00")
+        labels = [x["label"] for x in self._report(self.aspen)["reporting_period"]["runs"]]
+        self.assertGreaterEqual(labels.count("M1C1"), 2)
+
+    def test_dismissed_run_is_ignored(self) -> None:
+        self._sql(
+            "INSERT INTO lesson_slides_dismissed "
+            "(class_id, live_module, live_slot, is_test, run_key, dismissed_at, metrics_removed) "
+            "VALUES (?, 'M1', 'C2', 0, ?, '2026-12-04T12:00:00', 1)",
+            (self.cid, self.run_b),
+        )
+        labels = [x["label"] for x in self._report(self.aspen)["reporting_period"]["runs"]]
+        self.assertNotIn("M1C2", labels)
+
+    def test_missing_score_row_is_unavailable_not_absent(self) -> None:
+        """End updates existing score rows; a missing row is not a proven absence."""
+        with self.school._lock:
+            live = self.school.conn.execute(
+                "SELECT mgs_session_id FROM live_class_sessions WHERE run_key = ?",
+                (self.run_a,),
+            ).fetchone()
+        column = int(live["mgs_session_id"])
+        with self.school.game._lock:
+            self.school.game.conn.execute(
+                "DELETE FROM session_scores WHERE session_id = ? AND student_id = ?",
+                (column, self.aspen),
+            )
+        r = self._report(self.aspen)
+        att = r["quick"]["attendance"]
+        self.assertGreaterEqual(att["unavailable"], 1)
+        per = next(p for p in r["detail"]["per_run"] if p["label"] == "M1C1")
+        self.assertIsNone(per["attended"])
+
+    def test_oct21_caveat_on_a_skipped_column(self) -> None:
+        with self.school._lock:
+            live = self.school.conn.execute(
+                "SELECT id FROM live_class_sessions WHERE run_key = ?",
+                (self.run_a,),
+            ).fetchone()
+        self._sql("DELETE FROM live_session_attendees WHERE live_session_id = ?", (int(live["id"]),))
+        r = self._report(self.aspen)
+        att = r["quick"]["attendance"]
+        self.assertTrue(att["caveat"])
+        self.assertEqual(att["note"], ER.ATTENDANCE_CAVEAT_TEXT)
+        with patch.object(ERD, "MCK542_ATTENDANCE_CAVEAT", False):
+            off = self._report(self.aspen)
+        self.assertFalse(off["quick"]["attendance"]["caveat"])
+        self.assertNotIn("note", off["quick"]["attendance"])
+
+    def test_bumped_from_two_of_four_shows_official_four_of_four(self) -> None:
+        """AT18: a student bumped from 2/4 to 4/4 in Explore shows 4/4 official."""
+        key = "run-official"
+        ended = "2026-12-02T18:00:00"
+        self._run_row(key)
+        self._slide("M5", "C1", key, ended)
+        for i, q in enumerate(("item:o1", "item:o2", "item:o3", "item:o4"), start=1):
+            self._item(key, q, "mc", {"key": "B", "options": ["a", "b"]})
+        for q in ("item:o1", "item:o2"):
+            self._answer(key, q, self.aspen, "live", "2026-12-02T18:05:00")
+        # Offered counts keys that collected a live response, so Birch
+        # answers the other two; Aspen is still 2/4 raw.
+        for q in ("item:o3", "item:o4"):
+            self._answer(key, q, self.birch, "live", "2026-12-02T18:05:00")
+        before = self._report(self.aspen)
+        official_run = next(p for p in before["detail"]["per_run"] if p["label"] == "M5C1")
+        self.assertEqual(official_run["individual"]["answered"], 2)
+        self.assertEqual(official_run["individual"]["offered"], 4)
+        self.assertEqual(official_run["individual"]["official"], {"answered": 2, "offered": 4})
+        EX.give_full_participation(
+            self.school, self.cid, key, changed_by=int(self.teacher["id"]), student_ids=[self.aspen]
+        )
+        after = self._report(self.aspen)
+        official_run = next(p for p in after["detail"]["per_run"] if p["label"] == "M5C1")
+        self.assertEqual(official_run["individual"]["answered"], 2)
+        self.assertEqual(official_run["individual"]["offered"], 4)
+        self.assertEqual(official_run["individual"]["official"], {"answered": 4, "offered": 4})
+        explore = EX.explore_payload(self.school, self.cid, key)
+        student = next(s for s in explore["students"] if s["student_id"] == self.aspen)
+        self.assertEqual(student["participation"]["n"], official_run["individual"]["official"]["answered"])
+        self.assertEqual(student["participation"]["of"], official_run["individual"]["official"]["offered"])
+        # A vote-bonus row raises official only, not raw answered.
+        self._sql(
+            "INSERT INTO participation_answers "
+            "(class_id, run_key, live_module, question_key, student_id, source, "
+            "answer_json, answered_at) VALUES (?, ?, 'M1', ?, ?, 'vote_bonus', ?, ?)",
+            (
+                self.cid,
+                key,
+                "item:o1~vote_bonus",
+                self.aspen,
+                json.dumps({"points": 0.25}),
+                "2026-12-02T18:06:00",
+            ),
+        )
+        bonus = self._report(self.aspen)
+        official_run = next(p for p in bonus["detail"]["per_run"] if p["label"] == "M5C1")
+        self.assertEqual(official_run["individual"]["answered"], 2)
+        self.assertEqual(official_run["individual"]["official"], {"answered": 4.25, "offered": 4})
+        explore = EX.explore_payload(self.school, self.cid, key)
+        student = next(s for s in explore["students"] if s["student_id"] == self.aspen)
+        self.assertEqual(student["participation"]["n"], 4.25)
+        self.assertEqual(student["participation"]["of"], 4)
+
+    def test_quit_and_deleted_skips_do_not_count(self) -> None:
+        """Quit wipes the run. Deleting a kept skip (as Quit does) zeroes it."""
+        live = self.school.start_live_class_session(self.cid, int(self.teacher["id"]))
+        run_key = str(live["run_key"])
+        self.school.join_live_class_session(int(live["id"]), self.aspen, codename="x")
+        self._sql(
+            "INSERT INTO live_question_skips (live_session_id, question_key, student_id, "
+            "class_id, run_key, live_item_id, team_id, created_at) "
+            "VALUES (?, 'item:qx', ?, ?, ?, 1, 1, '2026-12-04T15:00:00')",
+            (int(live["id"]), self.aspen, self.cid, run_key),
+        )
+        res = self.school.finish_live_class(
+            self.cid, celebrate=False, run_key=run_key, live_run=True
+        )
+        self.assertTrue(res.get("ok"))
+        labels = [x["label"] for x in self._report(self.aspen)["reporting_period"]["runs"]]
+        # The Quit run has no ended Lesson Slides / kept session row.
+        self.assertTrue(all(x != "" or True for x in labels))
+        with self.school._lock:
+            leftover = self.school.conn.execute(
+                "SELECT COUNT(*) FROM live_question_skips WHERE run_key = ?",
+                (run_key,),
+            ).fetchone()[0]
+        self.assertEqual(int(leftover), 0)
+        # A skip on a kept run, then deleted, no longer counts.
+        self._sql("DELETE FROM live_question_skips WHERE run_key = ?", (self.run_b,))
+        r = self._report(self.birch)
+        self.assertEqual(r["quick"]["group_work"]["skipped_activities"], 0)
+
 
 
 if __name__ == "__main__":

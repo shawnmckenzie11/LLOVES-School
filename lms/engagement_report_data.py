@@ -6,11 +6,14 @@ reads. Nothing is stored, and no report row exists.
 
 Sources, all existing:
 
-* Runs: ``lesson_slides_latest`` (the Lesson Slides kept runs), kept only
-  when ``participation_runs`` says real and not discarded, and when the end
-  falls inside the Toronto week. A run with no published individual items is
-  still a run. A Quit leaves no such row, so it never appears. Catch-up run
-  keys (``~cu``) are never runs.
+* Runs: each ended ``live_class_sessions`` row (so two Ends in the same
+  class, module, and slot in one week both count). ``lesson_slides_latest``
+  is only a fallback for a kept run that has no session row; that table
+  keeps only the later run per slot. A run counts when
+  ``participation_runs`` says real and not discarded, it is not dismissed
+  from Lesson Slides, and the end falls inside the Toronto week. A run
+  with no published individual items is still a run. A Quit wipes the
+  session, so it never appears. Catch-up run keys (``~cu``) are never runs.
 * Attendance: the End Class gradebook column that
   ``live_class_sessions.mgs_session_id`` points at, the same cells MCK-541
   writes and MCK-542 corrected. A run with no usable column is
@@ -23,12 +26,14 @@ Sources, all existing:
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any
 
 try:
     from engagement_report import (
         FEATURE_KEY,
+        MCK542_ATTENDANCE_CAVEAT,
         RunInput,
         WeekInput,
         build_weekly_report,
@@ -48,6 +53,7 @@ try:
 except ImportError:  # pragma: no cover - package-style import
     from lms.engagement_report import (
         FEATURE_KEY,
+        MCK542_ATTENDANCE_CAVEAT,
         RunInput,
         WeekInput,
         build_weekly_report,
@@ -85,7 +91,7 @@ def weekly_report_enabled(school: Any, class_id: int) -> bool:
 
 
 def _run_end(row: dict[str, Any]) -> Any:
-    """The end instant of one Lesson Slides row, Toronto, or ``None``."""
+    """The end instant of one run, Toronto, or ``None``."""
     stamp = str(row.get("ended_at") or "").strip()
     if int(row.get("ended_at_inferred") or 0) and str(
         row.get("inferred_ended_at") or ""
@@ -94,24 +100,153 @@ def _run_end(row: dict[str, Any]) -> Any:
     return toronto_datetime_from_ended_at(stamp)
 
 
+def _module_slot(
+    school: Any, class_id: int, run_key: str, row: dict[str, Any]
+) -> tuple[str, str]:
+    """Best module and slot labels for a run, without using a later overwrite."""
+    with school._lock:
+        latest = school.conn.execute(
+            """
+            SELECT live_module, live_slot FROM lesson_slides_latest
+            WHERE class_id = ? AND run_key = ? LIMIT 1
+            """,
+            (int(class_id), run_key),
+        ).fetchone()
+    if latest is not None:
+        module = str(latest["live_module"] or "").strip().upper()
+        slot = str(latest["live_slot"] or "").strip().upper()
+        if module or slot:
+            return module, slot
+    module = str(row.get("live_module") or "").strip().upper()
+    slot = str(row.get("live_slot") or "").strip().upper()
+    if module and slot:
+        return module, slot
+    state = row.get("teacher_state") or {}
+    if not isinstance(state, dict):
+        state = {}
+    module = module or str(state.get("live_module") or "").strip().upper()
+    slot = slot or str(state.get("live_slot") or "").strip().upper()
+    if module and slot:
+        return module, slot
+    with school._lock:
+        snap = school.conn.execute(
+            """
+            SELECT MIN(live_module) AS live_module, MIN(live_slot) AS live_slot
+            FROM live_result_snapshots
+            WHERE class_id = ? AND run_key = ?
+            """,
+            (int(class_id), run_key),
+        ).fetchone()
+        if snap is not None:
+            module = module or str(snap["live_module"] or "").strip().upper()
+            slot = slot or str(snap["live_slot"] or "").strip().upper()
+        if not (module and slot):
+            item = school.conn.execute(
+                """
+                SELECT live_module, live_slot FROM participation_items
+                WHERE class_id = ? AND run_key = ?
+                ORDER BY offered_at, id LIMIT 1
+                """,
+                (int(class_id), run_key),
+            ).fetchone()
+            if item is not None:
+                module = module or str(item["live_module"] or "").strip().upper()
+                slot = slot or str(item["live_slot"] or "").strip().upper()
+    return module, slot
+
+
+def _dismissed_run_keys(school: Any, class_id: int) -> set[str]:
+    """Run keys the teacher dismissed from Lesson Slides."""
+    return {key for *_, key in school.lesson_slides_dismissed_keys(int(class_id)) if key}
+
+
+def _parse_teacher_state(raw: Any) -> dict[str, Any]:
+    """``teacher_state_json`` as a dict."""
+    if isinstance(raw, dict):
+        return raw
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _kept_runs(school: Any, class_id: int, window: Any) -> list[dict[str, Any]]:
-    """Kept Lesson Slides runs that ended inside the week, oldest first."""
+    """Kept ended runs in the week, oldest first.
+
+    ``live_class_sessions`` is the per-run source, so two Ends that share a
+    class, module, and slot both count. ``lesson_slides_latest`` only keeps
+    the later of those two; it is used when a kept run has no session row.
+    """
+    cid = int(class_id)
+    dismissed = _dismissed_run_keys(school, cid)
     kept: dict[str, dict[str, Any]] = {}
-    for row in school.list_lesson_slides_latest(int(class_id)):
+    with school._lock:
+        sessions = [
+            dict(r)
+            for r in school.conn.execute(
+                """
+                SELECT id, run_key, ended_at, started_at, session_code,
+                       COALESCE(is_test, 0) AS is_test, status,
+                       teacher_state_json, mgs_session_id
+                FROM live_class_sessions
+                WHERE class_id = ?
+                  AND run_key IS NOT NULL AND TRIM(run_key) != ''
+                  AND status != 'active'
+                """,
+                (cid,),
+            ).fetchall()
+        ]
+    for row in sessions:
         run_key = str(row.get("run_key") or "").strip()
-        if not run_key or "~cu" in run_key:
+        if not run_key or "~cu" in run_key or run_key in dismissed:
+            continue
+        if not school.participation_run_counts_in_tab(cid, run_key):
             continue
         ended = _run_end(row)
         if ended is None or not (window.start <= ended < window.end):
             continue
-        if not school.participation_run_counts_in_tab(int(class_id), run_key):
+        state = _parse_teacher_state(row.get("teacher_state_json"))
+        module, slot = _module_slot(
+            school, cid, run_key, {**row, "teacher_state": state}
+        )
+        kept[run_key] = {
+            **row,
+            "live_module": module,
+            "live_slot": slot,
+            "_ended": ended,
+        }
+    for row in school.list_lesson_slides_latest(cid):
+        run_key = str(row.get("run_key") or "").strip()
+        if (
+            not run_key
+            or "~cu" in run_key
+            or run_key in dismissed
+            or run_key in kept
+        ):
             continue
-        kept[run_key] = {**row, "_ended": ended}
+        ended = _run_end(row)
+        if ended is None or not (window.start <= ended < window.end):
+            continue
+        if not school.participation_run_counts_in_tab(cid, run_key):
+            continue
+        module, slot = _module_slot(school, cid, run_key, row)
+        kept[run_key] = {**row, "live_module": module, "live_slot": slot, "_ended": ended}
     return sorted(kept.values(), key=lambda r: (r["_ended"], str(r["run_key"])))
 
 
 def _attended(school: Any, class_id: int, run_key: str, student_id: int) -> bool | None:
-    """Present flag from the run's End Class column, or ``None``."""
+    """Present flag from the run's End Class column, or ``None``.
+
+    End Class updates present/absent on existing ``session_scores`` rows
+    for every non-test roster student (``_write_attendance_unlocked``),
+    but it only UPDATEs; it does not insert a missing row, and test
+    students are left out. A session with no score row for this student
+    is therefore ``unavailable``, not absent.
+    """
     with school._lock:
         live = school.conn.execute(
             """
@@ -136,7 +271,9 @@ def _attended(school: Any, class_id: int, run_key: str, student_id: int) -> bool
             "SELECT present FROM session_scores WHERE session_id = ? AND student_id = ?",
             (column, int(student_id)),
         ).fetchone()
-    return bool(score is not None and int(score["present"] or 0))
+    if score is None:
+        return None
+    return bool(int(score["present"] or 0))
 
 
 def _answers(
@@ -205,26 +342,83 @@ def _skips(school: Any, class_id: int, run_key: str, student_id: int) -> int:
 def _catchup_completed_in_week(
     school: Any, class_id: int, student_id: int, window: Any
 ) -> int:
-    """Catch-up answers the student finished inside the week, on any counted run."""
+    """Catch-up answers the student finished inside the week, on any counted run.
+
+    Uses the same counted-key and weight filter as :func:`_answers`: only
+    individual items with weight above 0 that the run actually offered live.
+    """
+    cid, sid = int(class_id), int(student_id)
     with school._lock:
         rows = school.conn.execute(
             """
-            SELECT run_key, answered_at FROM participation_answers
+            SELECT run_key, question_key, answered_at FROM participation_answers
             WHERE class_id = ? AND student_id = ? AND source = 'catchup'
             """,
-            (int(class_id), int(student_id)),
+            (cid, sid),
         ).fetchall()
-    counted: dict[str, bool] = {}
-    total = 0
+    by_run: dict[str, set[str]] = {}
     for row in rows:
         if not in_window(row["answered_at"], window):
             continue
         key = str(row["run_key"] or "")
-        if key not in counted:
-            counted[key] = bool(school.participation_run_counts_in_tab(int(class_id), key))
-        if counted[key]:
-            total += 1
+        qkey = str(row["question_key"] or "")
+        if key and qkey:
+            by_run.setdefault(key, set()).add(qkey)
+    total = 0
+    for key, keys in by_run.items():
+        if not school.participation_run_counts_in_tab(cid, key):
+            continue
+        deck = school.participation_deck_items_for_run(cid, key)
+        counted = school.participation_run_live_answered_keys(cid, key)
+        total += count_student_answered_opportunities(
+            deck,
+            keys,
+            include_individual=True,
+            include_group=False,
+            counted_live_keys=counted,
+        )
     return total
+
+
+def _official_for_run(
+    school: Any, class_id: int, run_key: str, student_id: int
+) -> tuple[float, int]:
+    """Official (adjusted) participation for one run, via the Explore read."""
+    try:
+        from lesson_slides_explore import official_run_participation
+    except ImportError:  # pragma: no cover - package-style import
+        from lms.lesson_slides_explore import official_run_participation
+
+    return official_run_participation(school, int(class_id), run_key, int(student_id))
+
+
+def _week_has_attendance_caveat(
+    school: Any, class_id: int, run_keys: list[str]
+) -> bool:
+    """True when this week touches a skipped or affected pre-Oct-21 column.
+
+    Relies on :data:`MCK542_ATTENDANCE_CAVEAT`. Flip that constant to False
+    once the production apply is verified; this function then returns False
+    for every week.
+    """
+    if not MCK542_ATTENDANCE_CAVEAT or not run_keys:
+        return False
+    try:
+        from mck542_attendance_recompute import plan_recompute
+    except ImportError:  # pragma: no cover - package-style import
+        from lms.mck542_attendance_recompute import plan_recompute
+
+    wanted = set(run_keys)
+    plans = plan_recompute(school, since="0000-01-01", class_ids={int(class_id)})
+    for plan in plans:
+        if plan.run_key not in wanted:
+            continue
+        skipped = bool(plan.skip) or bool(plan.conflicts)
+        affected = skipped or bool(plan.to_absent)
+        if not affected:
+            continue
+        return True
+    return False
 
 
 def weekly_report_for_student(
@@ -267,7 +461,8 @@ def weekly_report_for_student(
         return None
     window = week_window(week, now=now)
     runs: list[RunInput] = []
-    for index, row in enumerate(_kept_runs(school, cid, window), start=1):
+    kept = _kept_runs(school, cid, window)
+    for index, row in enumerate(kept, start=1):
         run_key = str(row["run_key"])
         deck = school.participation_deck_items_for_run(cid, run_key)
         counted = school.participation_run_live_answered_keys(cid, run_key)
@@ -279,6 +474,7 @@ def weekly_report_for_student(
         ]
         module = str(row.get("live_module") or "").strip().upper()
         slot = str(row.get("live_slot") or "").strip().upper()
+        official_n, official_of = _official_for_run(school, cid, run_key, sid)
         runs.append(
             RunInput(
                 ref=f"r{index}",
@@ -293,6 +489,8 @@ def weekly_report_for_student(
                 catchup_answered=catchup_n,
                 skipped=_skips(school, cid, run_key, sid),
                 keyed=_keyed_counts(deck, counted),
+                official_answered=official_n,
+                official_offered=official_of,
             )
         )
     stamp = (now or datetime.now(window.start.tzinfo)).isoformat(timespec="seconds")
@@ -304,6 +502,9 @@ def weekly_report_for_student(
             window=window,
             runs=runs,
             catchup_in_window=_catchup_completed_in_week(school, cid, sid, window),
+            attendance_caveat=_week_has_attendance_caveat(
+                school, cid, [str(row["run_key"]) for row in kept]
+            ),
             generated_at=stamp,
         )
     )

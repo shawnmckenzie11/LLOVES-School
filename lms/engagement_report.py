@@ -17,8 +17,9 @@ Scope for the first release:
 * Next steps, the learning-skills grid, and the rubric highlight belong to
   the next ticket and are not in this payload.
 
-The contract says ``name``. It never carries a codename, first name, join
-code, email, run key, or answer key.
+The contract says ``name``. That is the student's roster first name (in
+ALC, names and codenames are the same value). The payload never carries a
+join code, email, run key, or answer key.
 """
 
 from __future__ import annotations
@@ -52,6 +53,14 @@ except ImportError:  # pragma: no cover - package-style import
 FEATURE_KEY = "weekly_engagement_report"
 SCHEMA_VERSION = 1
 TORONTO = ZoneInfo("America/Toronto")
+
+# Flip to False (and drop the branch that reads it) once the MCK-542
+# production apply is verified. Until then, a week that touches a
+# skipped gradebook column or an affected pre-Oct-21 run carries the
+# Lesson Slides caveat line.
+MCK542_ATTENDANCE_CAVEAT = True
+MCK542_SINCE = "2026-10-21"
+ATTENDANCE_CAVEAT_TEXT = "Attendance since Oct 21 may be too high. A fix is coming."
 
 STATUS_SCORED = "scored"
 STATUS_INSUFFICIENT = "insufficient_evidence"
@@ -227,6 +236,9 @@ class RunInput:
         catchup_answered: Counted individual answers given in catch-up.
         skipped: Questions the teacher skipped this student on.
         keyed: Keyed item counts by type (``mc``, ``numeric``, ``rank``).
+        official_answered: Official participation earned (Explore adjusted
+            score, including teacher bumps and vote or win bonuses).
+        official_offered: Official participation denominator.
     """
 
     ref: str
@@ -239,6 +251,8 @@ class RunInput:
     catchup_answered: int = 0
     skipped: int = 0
     keyed: Mapping[str, int] = field(default_factory=dict)
+    official_answered: float = 0.0
+    official_offered: int = 0
 
 
 @dataclass(frozen=True)
@@ -253,6 +267,10 @@ class WeekInput:
         runs: Kept runs that ended in the week, oldest first.
         catchup_in_window: Catch-up answers the student completed inside the
             week on any counted run, including runs from earlier weeks.
+            This is answers given in catch-up, not a separate "opened"
+            flag.
+        attendance_caveat: True when this week needs the Oct 21 attendance
+            caveat (see ``MCK542_ATTENDANCE_CAVEAT``).
         generated_at: Stamp copied into the report, so the same inputs give
             the same report.
     """
@@ -263,6 +281,7 @@ class WeekInput:
     window: WeekWindow
     runs: Sequence[RunInput]
     catchup_in_window: int = 0
+    attendance_caveat: bool = False
     generated_at: str = ""
 
 
@@ -272,8 +291,9 @@ def pool_cells(
     """Pool one student's rollup cells across runs, one cell per signal.
 
     Counts add up. Offered adds up (``None`` when no run offered that
-    signal). ``share_of_group`` is the mean of the runs that have one; a run
-    with no share leaves it out. The week is then scored once.
+    signal). ``share_of_group`` is the mean of the runs that have one,
+    weighted by that run's group items offered; a run with no share is
+    left out. The week is then scored once.
 
     Args:
         runs: Runs in the week.
@@ -283,7 +303,7 @@ def pool_cells(
     """
     counts: dict[str, int] = {}
     offered: dict[str, int | None] = {}
-    shares: dict[str, list[float]] = {}
+    shares: dict[str, list[tuple[float, int]]] = {}
     seen: set[str] = set()
     for run in runs:
         for row in run.rollup_rows:
@@ -299,19 +319,29 @@ def pool_cells(
             else:
                 offered.setdefault(signal, None)
             if row.get("share_of_group") is not None and signal in GROUP_SHARE_SIGNALS:
-                shares.setdefault(signal, []).append(float(row["share_of_group"]))
+                weight = int(row["offered"]) if row.get("offered") not in (None, "") else 0
+                if weight <= 0:
+                    weight = 1
+                shares.setdefault(signal, []).append(
+                    (float(row["share_of_group"]), weight)
+                )
     cells: dict[str, dict[str, Any]] = {}
     for signal in SIGNALS:
         if signal not in seen:
             continue
         share_list = shares.get(signal)
+        if share_list:
+            total_w = sum(w for _s, w in share_list)
+            pooled = (
+                sum(share * w for share, w in share_list) / total_w if total_w else None
+            )
+        else:
+            pooled = None
         cells[signal] = {
             "signal": signal,
             "count": counts.get(signal, 0),
             "offered": offered.get(signal),
-            "share_of_group": (
-                round(sum(share_list) / len(share_list), 6) if share_list else None
-            ),
+            "share_of_group": (round(pooled, 6) if pooled is not None else None),
         }
     return cells
 
@@ -326,18 +356,22 @@ def _team_ids(runs: Sequence[RunInput]) -> list[int]:
     return sorted(ids)
 
 
-def _attendance(runs: Sequence[RunInput]) -> dict[str, Any]:
-    """Present, missed, and unavailable run counts."""
+def _attendance(runs: Sequence[RunInput], *, caveat: bool = False) -> dict[str, Any]:
+    """Present, missed, and unavailable run counts, plus an optional caveat."""
     present = sum(1 for run in runs if run.attended is True)
     missed = sum(1 for run in runs if run.attended is False)
     unavailable = sum(1 for run in runs if run.attended is None)
-    return {
+    out: dict[str, Any] = {
         "present": present,
         "missed": missed,
         "held": len(runs),
         "unavailable": unavailable,
         "data_quality": "unavailable" if unavailable else "ok",
+        "caveat": bool(caveat),
     }
+    if caveat:
+        out["note"] = ATTENDANCE_CAVEAT_TEXT
+    return out
 
 
 def _evidence_rows(cells: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -361,7 +395,14 @@ def _evidence_rows(cells: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any
     return rows
 
 
+def _official_number(value: float) -> float | int:
+    """Round an official earned total, keeping a whole number as an int."""
+    rounded = round(float(value), 2)
+    return int(rounded) if rounded == int(rounded) else rounded
+
+
 def build_weekly_report(
+
     data: WeekInput,
     *,
     rubric: dict[str, Any] | None = None,
@@ -395,7 +436,9 @@ def build_weekly_report(
     live_answered = sum(run.live_answered for run in runs)
     catchup_answered = sum(run.catchup_answered for run in runs)
     offered = sum(run.individual_offered for run in runs)
-    attendance = _attendance(runs)
+    official_answered = sum(run.official_answered for run in runs)
+    official_offered = sum(run.official_offered for run in runs)
+    attendance = _attendance(runs, caveat=bool(data.attendance_caveat))
     logged_in_unavailable_run = any(
         run.attended is None
         and any(int(row.get("count") or 0) > 0 for row in run.rollup_rows)
@@ -473,6 +516,10 @@ def build_weekly_report(
             "individual": {
                 "answered": live_answered + catchup_answered,
                 "offered": offered,
+                "official": {
+                    "answered": _official_number(official_answered),
+                    "offered": int(official_offered),
+                },
                 "status": status,
                 "level": level,
                 "label": label,
@@ -495,7 +542,6 @@ def build_weekly_report(
                 "catchup_answered": catchup_answered,
                 "offered": offered,
                 "still_open": max(0, offered - live_answered - catchup_answered),
-                "catchup_opened": catchup_answered > 0,
                 "catchup_completed_in_week": int(data.catchup_in_window),
             },
             "correctness": {
@@ -515,6 +561,10 @@ def build_weekly_report(
                         "offered": run.individual_offered,
                         "live_answered": run.live_answered,
                         "catchup_answered": run.catchup_answered,
+                        "official": {
+                            "answered": _official_number(run.official_answered),
+                            "offered": int(run.official_offered),
+                        },
                     },
                     "skipped_activities": run.skipped,
                 }
