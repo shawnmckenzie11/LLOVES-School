@@ -111,11 +111,34 @@ class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
     def test_unknown_class_gets_404(self) -> None:
         self._assert_plain_404(self.client.get(self.url(cid=987654)), label="unknown class")
 
-    def test_signed_out_is_not_served(self) -> None:
+    def test_signed_out_is_sent_to_sign_in(self) -> None:
         anon = self.app.test_client()
         res = anon.get(self.url())
-        self.assertIn(res.status_code, (302, 401, 403))
+        self.assertEqual(res.status_code, 302)
+        self.assertIn("/auth/google", res.headers.get("Location") or "")
         self.assertNotIn("Aspen", res.get_data(as_text=True))
+        self.assertNotIn("comes with Pro", res.get_data(as_text=True))
+
+    def test_student_portal_is_forbidden(self) -> None:
+        with self.client.session_transaction() as sess:
+            sess["portal"] = "student"
+        res = self.client.get(self.url())
+        self.assertEqual(res.status_code, 403)
+        html = res.get_data(as_text=True)
+        self.assertNotIn("Aspen", html)
+        self.assertNotIn("comes with Pro", html)
+        self.assertNotIn("Suggested level", html)
+
+    def test_non_owner_404_body_equals_a_plain_404(self) -> None:
+        """A non-owner sees the same bytes as any other plain abort(404)."""
+        self.school.register_staff("other@example.com")
+        other = self._login("other@example.com")
+        plain = other.get("/staff/no-such-page")
+        res = other.get(self.url())
+        self.assertEqual(plain.status_code, 404)
+        self.assertEqual(res.status_code, 404)
+        self.assertEqual(res.get_data(), plain.get_data())
+        self.assertNotIn(b"comes with Pro", res.get_data())
 
     def test_basic_owner_gets_a_styled_plan_404(self) -> None:
         """The class owner, with the feature off, sees the shell and a Pro card."""

@@ -4994,11 +4994,17 @@ def register_teacher(app, school, shared):
             from lms.engagement_report_data import weekly_report_for_class
 
         user = current_user()
+        # Same owner check for every caller, before any report or roster read.
+        # Non-owners, unknown classes, and IT who are not the owner get a
+        # plain abort(404). staff_required already sent anonymous users to
+        # sign-in (302) and student-portal sessions to forbidden (403).
         owner = class_owner(school, int(class_id))
         if user is None or owner is None or int(owner["id"]) != int(user["id"]):
             abort(404)
-        cls = school.enrich_class(school.game.get_class(class_id))
         if not has_feature(user, "weekly_engagement_report"):
+            # The owner already sees this class shell on Attendance &
+            # Participation. The card names the feature, not a student.
+            cls = school.enrich_class(school.game.get_class(class_id))
             return _weekly_report_page_response(
                 user=user, class_id=class_id, cls=cls, plan_blocked=True, status=404
             )
@@ -5010,6 +5016,7 @@ def register_teacher(app, school, shared):
         window = week_window(week)
         first = window.start.date()
         current_start = week_window(None).start.date()
+        cls = school.enrich_class(school.game.get_class(class_id))
         return _weekly_report_page_response(
             user=user,
             class_id=class_id,
