@@ -20,7 +20,7 @@ import decimal
 from decimal import Decimal
 from pathlib import Path
 from collections import OrderedDict
-from typing import Any, Callable, Collection, Iterator
+from typing import Any, Callable, Collection, Iterable, Iterator, NamedTuple
 
 from formative_live_board import strip_shown_board_names
 
@@ -1620,6 +1620,87 @@ def enable_sqlite_wal(
     finally:
         conn.execute(f"PRAGMA busy_timeout={int(restore)}")
 
+
+
+class PollStampSegments(NamedTuple):
+    """Student ``/state`` stamp split by who a write can move (MCK-629).
+
+    ``combined`` is the stamp phones send today, byte for byte. The three
+    parts are short tokens over disjoint fields: ``class_part`` moves for
+    every phone in the class (End and celebrate live here), ``group_part``
+    for one team, ``self_part`` for one student. Without a student the
+    group and self parts carry the class-wide values.
+    """
+
+    class_part: str
+    group_part: str
+    self_part: str
+    combined: str
+
+
+class _CardRevisionLines(NamedTuple):
+    """Hash inputs behind ``_rendered_card_revision``, in stamp order."""
+
+    responses: str
+    prompts: str
+    feedback: tuple[tuple[str, str], ...]
+
+
+#: Field order of the combined student poll stamp. Never reorder: phones
+#: hold stamps in this layout and compare them byte for byte.
+_POLL_STAMP_FIELDS = (
+    "seq", "prompt_max", "prompt_active", "active_n", "item_n", "save_n",
+    "item_max", "response_max", "group_vote_max", "event_max",
+    "prompt_rev", "item_rev", "group_vote_rev", "status", "celebrate",
+    "group_response_rev", "race_step_rev", "timer", "google_slides",
+    "card", "mvp", "media", "placement", "slides_json", "presence",
+)
+#: Fields a teammate's write can move (team-scoped when a student is given).
+_POLL_STAMP_GROUP_FIELDS = (
+    "group_vote_max", "group_vote_rev", "group_response_rev", "presence",
+)
+#: Fields only this student's own write moves.
+_POLL_STAMP_SELF_FIELDS = ("response_max",)
+_POLL_STAMP_CLASS_FIELDS = tuple(
+    name
+    for name in _POLL_STAMP_FIELDS
+    if name != "card"
+    and name not in _POLL_STAMP_GROUP_FIELDS
+    and name not in _POLL_STAMP_SELF_FIELDS
+)
+
+
+def _segment_token(fields: Iterable[object]) -> str:
+    """Short digest of one stamp segment's fields."""
+    raw = "\x1f".join(str(field) for field in fields)
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def _card_revision_digest(lines: _CardRevisionLines) -> str:
+    """The ``card`` stamp field, exactly as before the split."""
+    parts = [lines.responses, lines.prompts, *(line for _key, line in lines.feedback)]
+    return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:20]
+
+
+def _combined_poll_stamp(fields: dict[str, Any]) -> str:
+    """The stamp phones send: every field, colon-joined, in the fixed order."""
+    values = {**fields, "card": _card_revision_digest(fields["card"])}
+    return ":".join(str(values[name]) for name in _POLL_STAMP_FIELDS)
+
+
+def _card_revision_parts(lines: _CardRevisionLines) -> tuple[str, str, str]:
+    """``(class, group, self)`` tokens for the card field.
+
+    Prompt text and options are class-wide. Team board notes are the
+    group's. Answers and solo board notes are the student's own.
+    """
+    team = [line for key, line in lines.feedback if str(key).startswith("team:")]
+    own = [line for key, line in lines.feedback if not str(key).startswith("team:")]
+    return (
+        _segment_token([lines.prompts]),
+        _segment_token(team),
+        _segment_token([lines.responses, *own]),
+    )
 
 
 def _stamp_md5(value: object) -> str:
@@ -58369,7 +58450,20 @@ class SchoolDB(LovesDB):
     def _rendered_card_revision(
         self, session_id: int, student_id: int | None
     ) -> str:
-        """Hash what a parked card shows, not the row timestamps.
+        """Hash what a parked card shows (the ``card`` stamp field).
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            student_id: Roster id. ``None`` covers every response in the run.
+        """
+        return _card_revision_digest(
+            self._rendered_card_lines(int(session_id), student_id)
+        )
+
+    def _rendered_card_lines(
+        self, session_id: int, student_id: int | None
+    ) -> _CardRevisionLines:
+        """Hash inputs for what a parked card shows, not the row timestamps.
 
         A replaced answer keeps its row id. A prompt rewrite can leave
         ``updated_at`` alone. Points and board feedback have to move this
@@ -58422,14 +58516,17 @@ class SchoolDB(LovesDB):
                 """,
                 (sid,),
             ).fetchone()
-        parts = [
-            "r:" + str(responses["body"] if responses is not None else ""),
-            "p:" + str(prompt_row["body"] if prompt_row is not None else ""),
-        ]
-        parts.extend(
-            f"f:{row['run_key']}:{row['board_key']}:{row['digest']}" for row in feedback
+        return _CardRevisionLines(
+            responses="r:" + str(responses["body"] if responses is not None else ""),
+            prompts="p:" + str(prompt_row["body"] if prompt_row is not None else ""),
+            feedback=tuple(
+                (
+                    str(row["board_key"]),
+                    f"f:{row['run_key']}:{row['board_key']}:{row['digest']}",
+                )
+                for row in feedback
+            ),
         )
-        return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:20]
 
     def _stamp_feedback_digests(
         self, session_id: int, student_id: int | None
@@ -58637,6 +58734,52 @@ class SchoolDB(LovesDB):
                 only their own presence. Omit it for the class-wide
                 token. An id that never joined keeps the class-wide token.
         """
+        return _combined_poll_stamp(
+            self._student_poll_stamp_fields(session_id, class_id, student_id)
+        )
+
+    def live_student_poll_stamp_segments(
+        self,
+        session_id: int,
+        class_id: int,
+        student_id: int | None = None,
+    ) -> PollStampSegments:
+        """The student poll stamp plus its class / group / self parts (MCK-629).
+
+        Same reads as ``live_student_poll_stamp``; ``combined`` is that
+        stamp. Nothing compares the parts yet.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            class_id: Game-show class id.
+            student_id: Roster id, or ``None`` for the class-wide token.
+        """
+        fields = self._student_poll_stamp_fields(session_id, class_id, student_id)
+        card_class, card_group, card_self = _card_revision_parts(fields["card"])
+        values = {**fields, "card": _card_revision_digest(fields["card"])}
+        return PollStampSegments(
+            class_part=_segment_token(
+                [*(values[name] for name in _POLL_STAMP_CLASS_FIELDS), card_class]
+            ),
+            group_part=_segment_token(
+                [*(values[name] for name in _POLL_STAMP_GROUP_FIELDS), card_group]
+            ),
+            self_part=_segment_token(
+                [*(values[name] for name in _POLL_STAMP_SELF_FIELDS), card_self]
+            ),
+            combined=_combined_poll_stamp(fields),
+        )
+
+    def _student_poll_stamp_fields(
+        self,
+        session_id: int,
+        class_id: int,
+        student_id: int | None,
+    ) -> dict[str, Any]:
+        """Every field of the student poll stamp, keyed by ``_POLL_STAMP_FIELDS``.
+
+        ``card`` is the raw ``_CardRevisionLines``; the caller hashes it.
+        """
         teacher = self.live_session_teacher_state_payload(session_id)
         seq = int(teacher.get("state_seq") or 0)
         celebrate = 1 if teacher.get("celebrate") else 0
@@ -58803,19 +58946,37 @@ class SchoolDB(LovesDB):
                 presence_rev = self._presence_stamp_token(int(session_id))
         # Ink lives in board_ops. It must not change this stamp, or every
         # stroke forces a full ``/state`` rebuild.
-        return (
-            f"{seq}:{prompt_max}:{prompt_active}:{active_n}:{item_n}:{save_n}:"
-            f"{item_max}:{response_max}:{group_vote_max}:{event_max}:"
-            f"{prompt_rev}:{item_rev}:{group_vote_rev}:{status}:{celebrate}:"
-            f"{group_response_rev}:{race_step_rev}:"
-            f"{self._session_timer_stamp_token(int(class_id))}:"
-            f"{self._google_slides_stamp_token(int(session_id))}:"
-            f"{self._rendered_card_revision(int(session_id), student_id)}:"
-            f"{self._mvp_voter_count(int(session_id))}:"
-            f"{self._active_media_stamp_token(int(session_id))}:"
-            f"{self._teacher_placement_stamp_token(int(session_id))}:"
-            f"{self._slides_json_stamp_token(int(session_id))}:{presence_rev}"
-        )
+        # Same call order as the old single f-string.
+        timer = self._session_timer_stamp_token(int(class_id))
+        google_slides = self._google_slides_stamp_token(int(session_id))
+        card = self._rendered_card_lines(int(session_id), student_id)
+        return {
+            "seq": seq,
+            "prompt_max": prompt_max,
+            "prompt_active": prompt_active,
+            "active_n": active_n,
+            "item_n": item_n,
+            "save_n": save_n,
+            "item_max": item_max,
+            "response_max": response_max,
+            "group_vote_max": group_vote_max,
+            "event_max": event_max,
+            "prompt_rev": prompt_rev,
+            "item_rev": item_rev,
+            "group_vote_rev": group_vote_rev,
+            "status": status,
+            "celebrate": celebrate,
+            "group_response_rev": group_response_rev,
+            "race_step_rev": race_step_rev,
+            "timer": timer,
+            "google_slides": google_slides,
+            "card": card,
+            "mvp": self._mvp_voter_count(int(session_id)),
+            "media": self._active_media_stamp_token(int(session_id)),
+            "placement": self._teacher_placement_stamp_token(int(session_id)),
+            "slides_json": self._slides_json_stamp_token(int(session_id)),
+            "presence": presence_rev,
+        }
 
     def _session_timer_stamp_token(self, class_id: int) -> str:
         """Stable SessionTimer token for the student ``/state`` stamp.
