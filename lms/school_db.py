@@ -85,7 +85,11 @@ from serve_capacity import (  # noqa: E402
 try:
     from student_live_build_cache import (
         begin_student_live_build,
+        clear_live_session_row_memo,
+        current_session_memo_gen,
         end_student_live_build,
+        get_memoized_attendee_list,
+        get_memoized_live_session_row,
         get_student_shared_slices,
         invalidate_student_shared_cache,
         invalidate_teacher_state,
@@ -94,11 +98,17 @@ try:
         note_student_shared_cache_write,
         put_student_shared_slices,
         shared_cache_dirty_for_active_build,
+        store_memoized_attendee_list,
+        store_memoized_live_session_row,
     )
 except ImportError:
     from lms.student_live_build_cache import (
         begin_student_live_build,
+        clear_live_session_row_memo,
+        current_session_memo_gen,
         end_student_live_build,
+        get_memoized_attendee_list,
+        get_memoized_live_session_row,
         get_student_shared_slices,
         invalidate_student_shared_cache,
         invalidate_teacher_state,
@@ -107,6 +117,8 @@ except ImportError:
         note_student_shared_cache_write,
         put_student_shared_slices,
         shared_cache_dirty_for_active_build,
+        store_memoized_attendee_list,
+        store_memoized_live_session_row,
     )
 
 try:
@@ -11725,6 +11737,7 @@ class LovesDB:
                 (json.dumps(saved), int(session_id)),
             )
             self.conn.commit()
+        self.invalidate_student_live_shared_slices(session_id=int(session_id))
         fresh = self.google_slides_deck(int(session_id))
         if fresh is None:
             raise ValueError("No slide deck is attached.")
@@ -22582,6 +22595,19 @@ class SchoolDB(LovesDB):
         Args:
             session_id: ``live_class_sessions.id``.
         """
+        sid = int(session_id)
+        cached = get_memoized_live_session_row(sid)
+        if cached is not None:
+            with self._lock:
+                still = self.conn.execute(
+                    "SELECT 1 FROM live_class_sessions WHERE id = ?",
+                    (sid,),
+                ).fetchone()
+            if still is None:
+                clear_live_session_row_memo(sid)
+                return None
+            return cached
+        load_gen = current_session_memo_gen()
         with self._lock:
             row = self.conn.execute(
                 "SELECT * FROM live_class_sessions WHERE id = ?",
@@ -22632,7 +22658,9 @@ class SchoolDB(LovesDB):
             parsed_canvas if isinstance(parsed_canvas, dict) else None
         )
         item.pop("canvas_sync_json", None)
-        return item
+        store_memoized_live_session_row(sid, item, gen=load_gen)
+        cached = get_memoized_live_session_row(sid)
+        return cached if cached is not None else item
 
     def get_active_live_session_for_class(self, class_id: int) -> dict[str, Any] | None:
         """Return the active live session for a class, if any.
@@ -22697,6 +22725,12 @@ class SchoolDB(LovesDB):
                     dict(row) for row in cached if not row.get("left_at")
                 ]
             return [dict(row) for row in cached]
+        memo = get_memoized_attendee_list(
+            int(session_id), present_only=bool(present_only)
+        )
+        if memo is not None:
+            return memo
+        load_gen = current_session_memo_gen()
         sql = """
             SELECT * FROM live_session_attendees
             WHERE live_session_id = ?
@@ -22744,6 +22778,14 @@ class SchoolDB(LovesDB):
                             self._merge_presence_overlay(row, fresh_map.get(aid))
                         )
                     people = merged
+        # Memo the full overlaid roster (including left attendees) so later
+        # present_only calls in this request can filter in memory.
+        store_memoized_attendee_list(
+            int(session_id),
+            people,
+            present_only=bool(present_only and presence is None),
+            gen=load_gen,
+        )
         if present_only and presence is not None:
             people = [row for row in people if not row.get("left_at")]
         return [dict(row) for row in people]
@@ -59376,15 +59418,20 @@ class SchoolDB(LovesDB):
         token = begin_poll_budget()
         try:
             begin_student_live_build(int(live_session_id), int(class_id))
-            return self._fill_student_live_payload(
-                live_session_id,
-                class_id,
-                student_id,
-                participant_uuid=participant_uuid,
-                codename=codename,
-                unmatched=unmatched,
-                client_prefetch_stamp=client_prefetch_stamp,
-            )
+            attendees = self.list_live_session_attendees(int(live_session_id))
+            self._set_live_state_attendee_frame(int(live_session_id), attendees)
+            try:
+                return self._fill_student_live_payload(
+                    live_session_id,
+                    class_id,
+                    student_id,
+                    participant_uuid=participant_uuid,
+                    codename=codename,
+                    unmatched=unmatched,
+                    client_prefetch_stamp=client_prefetch_stamp,
+                )
+            finally:
+                self._clear_live_state_attendee_frame()
         finally:
             end_student_live_build()
             end_poll_budget(token)

@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""MCK-620: cheaper teacher live tab and memoized student /state reads."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+LMS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = LMS_DIR.parent
+sys.path.insert(0, str(LMS_DIR))
+sys.path.insert(0, str(REPO_ROOT))
+
+os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
+
+from app import create_app  # noqa: E402
+from live_class_packs import (  # noqa: E402
+    clear_live_class_registry_cache,
+    live_class_registry,
+)
+from student_live_build_cache import clear_live_session_row_memo  # noqa: E402
+
+
+class Mck620LiveCpuTests(unittest.TestCase):
+    """Registry cache, session-row memo, attendee reuse, and live-tab skips."""
+
+    def setUp(self) -> None:
+        """Open one live MCF3M class with a published group rank item."""
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.app = create_app(
+            db_path=root / "lloves.sqlite",
+            data_dir=root,
+            testing=True,
+            live_database_url="",
+        )
+        self.school = self.app.config["SCHOOL_DB"]
+        self.school.activate_from_semester_json()
+        self.staff = self.app.test_client()
+        self.teacher = self.school.register_staff("teacher@gmail.com")
+        offering = self.school.assign_course(
+            teacher_user_id=int(self.teacher["id"]), ontario_code="MCF3M"
+        )
+        self.staff.get("/auth/google?portal=staff")
+        self.staff.get("/auth/google/callback?email=teacher@gmail.com&name=T")
+        self.staff.post(
+            "/verify-email",
+            data={
+                "code": self.school.get_user_by_email("teacher@gmail.com")[
+                    "verification_code"
+                ]
+            },
+        )
+        created = self.staff.post(
+            "/api/staff/classes",
+            json={
+                "offering_id": int(offering["id"]),
+                "days": "M/W/F",
+                "time": "2:00pm",
+                "codenames": ["Maple", "Cedar", "Pine", "Aspen"],
+            },
+        )
+        self.class_id = int(created.get_json()["class"]["id"])
+        live = self.school.start_live_class_session(
+            self.class_id, int(self.teacher["id"])
+        )
+        self.session_id = int(live["id"])
+        self.staff.post(
+            f"/api/live-sessions/{self.session_id}/teacher-state",
+            json={
+                "live_module": "M1",
+                "live_slot": "C2",
+                "stage": "round",
+                "page_id": "round_1",
+                "class_set": True,
+            },
+        )
+        self.school.game.begin_game(self.class_id)
+        names = ["Maple", "Cedar", "Pine", "Aspen"]
+        self.phones: dict[str, Any] = {}
+        for name in names:
+            client = self.app.test_client()
+            rv = client.post(
+                "/auth/student-code",
+                data={"code": str(live["session_code"]), "name": name},
+            )
+            self.assertEqual(rv.status_code, 302)
+            client.post("/student/mood", data={"mood": "good"})
+            self.phones[name] = client
+        clear_live_session_row_memo()
+
+    def tearDown(self) -> None:
+        """Close sqlite and drop the temp dir."""
+        clear_live_session_row_memo()
+        self.school.close()
+        self.tmp.cleanup()
+
+    def _sql_counts(self, fn) -> Counter:
+        """Count sqlite statements while ``fn`` runs on the school connection."""
+        counts: Counter = Counter()
+
+        def tracer(sql: str) -> None:
+            counts[" ".join(sql.split())] += 1
+
+        conn = self.school.conn
+        conn.set_trace_callback(tracer)
+        try:
+            fn()
+        finally:
+            conn.set_trace_callback(None)
+        return counts
+
+    def test_live_class_registry_is_cached(self) -> None:
+        """A second registry read for the same course does not glob metadata."""
+        clear_live_class_registry_cache()
+        first = live_class_registry("MCF3M")
+        calls = {"n": 0}
+        orig = Path.glob
+
+        def wrapped(self, pattern):  # noqa: ANN001
+            if "C*.json" in str(pattern) or str(pattern) == "M*/C*.json":
+                calls["n"] += 1
+            return orig(self, pattern)
+
+        Path.glob = wrapped  # type: ignore[method-assign]
+        try:
+            second = live_class_registry("MCF3M")
+        finally:
+            Path.glob = orig  # type: ignore[method-assign]
+        self.assertEqual(first["modules"], second["modules"])
+        self.assertEqual(first["slots_by_module"], second["slots_by_module"])
+        self.assertEqual(calls["n"], 0)
+        clear_live_class_registry_cache()
+        Path.glob = wrapped  # type: ignore[method-assign]
+        try:
+            live_class_registry("MCF3M")
+        finally:
+            Path.glob = orig  # type: ignore[method-assign]
+        self.assertGreater(calls["n"], 0)
+
+    def test_get_live_session_reuses_one_parse_per_request(self) -> None:
+        """One /state build queries live_class_sessions once, not per slice."""
+        student = self.phones["Maple"]
+
+        def once() -> None:
+            student.get("/api/student/state")
+
+        counts = self._sql_counts(once)
+        session_selects = sum(
+            n
+            for sql, n in counts.items()
+            if "FROM live_class_sessions WHERE id" in sql and "SELECT *" in sql
+        )
+        self.assertEqual(session_selects, 1)
+
+    def test_attendees_are_listed_once_per_state_build(self) -> None:
+        """assemble_student_live_payload loads the attendee list once."""
+        student = self.phones["Maple"]
+
+        def once() -> None:
+            student.get("/api/student/state")
+
+        counts = self._sql_counts(once)
+        attendee_selects = sum(
+            n
+            for sql, n in counts.items()
+            if "FROM live_session_attendees WHERE live_session_id" in sql
+            and "student_id" not in sql
+        )
+        self.assertEqual(attendee_selects, 1)
+
+    def test_session_write_invalidates_row_memo(self) -> None:
+        """A teacher-state write is visible to the next get_live_session."""
+        first = self.school.get_live_session(self.session_id)
+        assert first is not None
+        self.staff.post(
+            f"/api/live-sessions/{self.session_id}/teacher-state",
+            json={"stage": "play", "page_id": "play_1"},
+        )
+        second = self.school.get_live_session(self.session_id)
+        assert second is not None
+        self.assertEqual((second.get("teacher_state") or {}).get("stage"), "play")
+
+    def test_live_tab_skips_audit_and_expectations(self) -> None:
+        """Live-tab reloads do not write audit rows or load expectations."""
+        calls = {"expectations": 0}
+        orig = self.school.list_expectations
+
+        def wrapped(code: str):
+            calls["expectations"] += 1
+            return orig(code)
+
+        self.school.list_expectations = wrapped  # type: ignore[method-assign]
+        before = self.school.conn.execute(
+            "SELECT COUNT(*) AS n FROM access_audit_log"
+        ).fetchone()["n"]
+        live = self.staff.get(f"/staff/class/{self.class_id}")
+        self.assertEqual(live.status_code, 200)
+        after_live = self.school.conn.execute(
+            "SELECT COUNT(*) AS n FROM access_audit_log"
+        ).fetchone()["n"]
+        self.assertEqual(after_live, before)
+        self.assertEqual(calls["expectations"], 0)
+        ap = self.staff.get(f"/staff/class/{self.class_id}?tab=ap")
+        self.assertEqual(ap.status_code, 200)
+        after_ap = self.school.conn.execute(
+            "SELECT COUNT(*) AS n FROM access_audit_log"
+        ).fetchone()["n"]
+        self.assertGreater(after_ap, after_live)
+        expect = self.staff.get(f"/staff/class/{self.class_id}?tab=expectations")
+        self.assertEqual(expect.status_code, 200)
+        self.assertGreater(calls["expectations"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

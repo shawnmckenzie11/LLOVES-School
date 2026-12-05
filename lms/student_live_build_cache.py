@@ -27,6 +27,30 @@ _MISS_GAME = 0
 _MISS_LOCK = threading.Lock()
 _OPEN_GAME_KEY: object = object()
 
+# Bumped on any session/attendee write so a memo on another thread misses.
+_MEMO_GEN = 0
+_MEMO_GEN_LOCK = threading.Lock()
+
+
+def current_session_memo_gen() -> int:
+    """Return the current session/attendee memo generation."""
+    with _MEMO_GEN_LOCK:
+        return _MEMO_GEN
+
+
+def _memo_gen() -> int:
+    """Return the current session/attendee memo generation."""
+    return current_session_memo_gen()
+
+
+def _bump_memo_gen() -> int:
+    """Invalidate every thread's session and attendee memos."""
+    global _MEMO_GEN
+    with _MEMO_GEN_LOCK:
+        _MEMO_GEN += 1
+        return _MEMO_GEN
+
+
 SHARED_CACHE_MAX = 8
 SHARED_CACHE_TTL_S = 1.0
 
@@ -70,6 +94,199 @@ def _stack() -> list[dict[str, Any]]:
     return stack
 
 
+def _ensure_thread_session_rows() -> dict[int, dict[str, Any]]:
+    """Return the thread-local parsed session-row memo, creating it if needed."""
+    memo = getattr(_local, "live_session_rows", None)
+    if memo is None:
+        memo = {}
+        _local.live_session_rows = memo
+    return memo
+
+
+def _session_row_memo() -> dict[int, Any] | None:
+    """Return the request or in-build session memo, or ``None`` to skip.
+
+    Thread-local reuse is only armed while a student snapshot is assembling
+    outside a Flask request. Otherwise a later SchoolDB in this thread
+    (tests, or a worker reuse) could see another database's row.
+    """
+    try:
+        from flask import g, has_request_context
+
+        if has_request_context():
+            memo = getattr(g, "_mck620_live_session_rows", None)
+            if memo is None:
+                memo = {}
+                g._mck620_live_session_rows = memo
+            return memo
+    except Exception:  # noqa: BLE001 - not in a Flask request
+        pass
+    if _active_frame() is None:
+        return None
+    return _ensure_thread_session_rows()
+
+
+def get_memoized_live_session_row(session_id: int) -> dict[str, Any] | None:
+    """Return a deep copy of a memoized session row, or ``None`` on miss."""
+    memo = _session_row_memo()
+    if memo is None:
+        return None
+    hit = memo.get(int(session_id))
+    if hit is None:
+        return None
+    gen, row = hit
+    if gen != _memo_gen():
+        memo.pop(int(session_id), None)
+        return None
+    return copy.deepcopy(row)
+
+
+def store_memoized_live_session_row(
+    session_id: int, row: dict[str, Any], *, gen: int | None = None
+) -> bool:
+    """Keep one parsed session row if no write has landed since ``gen``.
+
+    Returns:
+        True when the row was stored.
+    """
+    current = _memo_gen()
+    if gen is not None and gen != current:
+        return False
+    memo = _session_row_memo()
+    if memo is None:
+        return False
+    memo[int(session_id)] = (current, copy.deepcopy(row))
+    return True
+
+
+def clear_live_session_row_memo(session_id: int | None = None) -> None:
+    """Drop memoized session rows after a write, or all rows when unscoped."""
+    _bump_memo_gen()
+    memos = [_ensure_thread_session_rows()]
+    try:
+        from flask import g, has_request_context
+
+        if has_request_context():
+            memo = getattr(g, "_mck620_live_session_rows", None)
+            if memo is not None:
+                memos.append(memo)
+    except Exception:  # noqa: BLE001 - flask may be unavailable
+        pass
+    for memo in memos:
+        if session_id is None:
+            memo.clear()
+        else:
+            memo.pop(int(session_id), None)
+
+
+
+def _ensure_thread_attendee_lists() -> dict[tuple[int, bool], list[dict[str, Any]]]:
+    """Return the thread-local attendee memo, creating it if needed."""
+    memo = getattr(_local, "attendee_lists", None)
+    if memo is None:
+        memo = {}
+        _local.attendee_lists = memo
+    return memo
+
+
+def _attendee_list_memo() -> dict[tuple[int, bool], Any] | None:
+    """Return the request or in-build attendee memo, or ``None`` to skip."""
+    try:
+        from flask import g, has_request_context
+
+        if has_request_context():
+            memo = getattr(g, "_mck620_attendee_lists", None)
+            if memo is None:
+                memo = {}
+                g._mck620_attendee_lists = memo
+            return memo
+    except Exception:  # noqa: BLE001 - not in a Flask request
+        pass
+    if _active_frame() is None:
+        return None
+    return _ensure_thread_attendee_lists()
+
+
+def get_memoized_attendee_list(
+    session_id: int, *, present_only: bool = False
+) -> list[dict[str, Any]] | None:
+    """Return a copy of a memoized attendee list, or ``None`` on miss."""
+    memo = _attendee_list_memo()
+    if memo is None:
+        return None
+    sid = int(session_id)
+    current = _memo_gen()
+
+    def _rows(hit: object) -> list[dict[str, Any]] | None:
+        if hit is None:
+            return None
+        gen, stored = hit
+        if gen != current:
+            return None
+        return [dict(row) for row in stored]
+
+    hit = _rows(memo.get((sid, False)))
+    if hit is not None:
+        if present_only:
+            return [row for row in hit if not row.get("left_at")]
+        return hit
+    if not present_only:
+        return None
+    hit = _rows(memo.get((sid, True)))
+    if hit is None:
+        return None
+    return hit
+
+
+def store_memoized_attendee_list(
+    session_id: int,
+    rows: list[dict[str, Any]],
+    *,
+    present_only: bool = False,
+    gen: int | None = None,
+) -> bool:
+    """Keep one attendee list if no write has landed since ``gen``.
+
+    Returns:
+        True when the list was stored.
+    """
+    current = _memo_gen()
+    if gen is not None and gen != current:
+        return False
+    memo = _attendee_list_memo()
+    if memo is None:
+        return False
+    memo[(int(session_id), bool(present_only))] = (
+        current,
+        [dict(row) for row in rows],
+    )
+    return True
+
+
+def clear_live_attendee_list_memo(session_id: int | None = None) -> None:
+    """Drop memoized attendee lists after a join, leave, or session write."""
+    # Session-row clears already bump; bump again is harmless if only
+    # attendees changed (join/leave).
+    _bump_memo_gen()
+    memos = [_ensure_thread_attendee_lists()]
+    try:
+        from flask import g, has_request_context
+
+        if has_request_context():
+            memo = getattr(g, "_mck620_attendee_lists", None)
+            if memo is not None:
+                memos.append(memo)
+    except Exception:  # noqa: BLE001 - flask may be unavailable
+        pass
+    for memo in memos:
+        if session_id is None:
+            memo.clear()
+            continue
+        sid = int(session_id)
+        memo.pop((sid, False), None)
+        memo.pop((sid, True), None)
+
+
 def begin_student_live_build(session_id: int, class_id: int) -> None:
     """Open a memo scope for one ``assemble_student_live_*`` build on this thread.
 
@@ -77,6 +294,11 @@ def begin_student_live_build(session_id: int, class_id: int) -> None:
         session_id: ``live_class_sessions.id`` for this snapshot.
         class_id: Game-show ``classes.id`` for this snapshot.
     """
+    # Thread-local session/attendee memos must not leak into the next
+    # request on this worker thread when there is no Flask ``g``.
+    if not _stack():
+        _ensure_thread_session_rows().clear()
+        _ensure_thread_attendee_lists().clear()
     _stack().append(
         {
             "session_id": int(session_id),
@@ -93,6 +315,9 @@ def end_student_live_build() -> None:
     stack = _stack()
     if stack:
         stack.pop()
+    if not stack:
+        _ensure_thread_session_rows().clear()
+        _ensure_thread_attendee_lists().clear()
 
 
 def _active_frame() -> dict[str, Any] | None:
@@ -116,6 +341,8 @@ def shared_cache_dirty_for_active_build() -> bool:
 
 def invalidate_teacher_state(session_id: int) -> None:
     """Drop the cached teacher blob for this session in the active student build."""
+    clear_live_session_row_memo(int(session_id))
+    clear_live_attendee_list_memo(int(session_id))
     frame = _active_frame()
     if frame is not None and int(frame["session_id"]) == int(session_id):
         frame["teacher"] = None
@@ -367,6 +594,12 @@ def invalidate_student_shared_cache(
     mark_dirty: bool = True,
 ) -> int:
     """Drop LRU rows for a class and/or session after a write invalidates them."""
+    if session_id is not None:
+        clear_live_session_row_memo(int(session_id))
+        clear_live_attendee_list_memo(int(session_id))
+    elif class_id is not None:
+        clear_live_session_row_memo()
+        clear_live_attendee_list_memo()
     if class_id is None and session_id is None:
         return 0
     cid = int(class_id) if class_id is not None else None
@@ -395,6 +628,12 @@ def note_student_shared_cache_write(
     session_id: int | None = None,
 ) -> int:
     """Invalidate LRU rows and bypass cache for the in-flight student build."""
+    if session_id is not None:
+        clear_live_session_row_memo(int(session_id))
+        clear_live_attendee_list_memo(int(session_id))
+    else:
+        clear_live_session_row_memo()
+        clear_live_attendee_list_memo()
     return invalidate_student_shared_cache(
         class_id=class_id, session_id=session_id, mark_dirty=True
     )
