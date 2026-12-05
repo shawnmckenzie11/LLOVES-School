@@ -1012,6 +1012,30 @@ def start_phone_threads(
                     scope=str(sid),
                 )
         st["payload"] = body
+        _note_change_visible(st, body)
+
+    def _note_change_visible(st: dict[str, Any], body: dict[str, Any]) -> None:
+        """Record teacher-tap to phone time once per phone per published item."""
+        starts = state.get("publish_started") or {}
+        if not starts:
+            return
+        item_k = max(starts)
+        started = starts[item_k]
+        seen = st.setdefault("seen_items", set())
+        if item_k in seen:
+            return
+        item_id = int(fx["items"][item_k]["live_item_id"])
+        for pool in ("active_questions", "live_items"):
+            for row in body.get(pool) or []:
+                if isinstance(row, dict) and int(row.get("id") or 0) == item_id:
+                    seen.add(item_k)
+                    rec.add(
+                        "change_visible",
+                        200,
+                        (time.monotonic() - started) * 1000,
+                        scope=str(sid),
+                    )
+                    return
 
     def phone_stream(st: dict[str, Any]) -> None:
         """Hold SSE and arm a debounced ``/state`` on each light postcard."""
@@ -1233,6 +1257,7 @@ def start_phone_threads(
                     },
                 )
                 k = current + 1
+                state.setdefault("publish_started", {})[k] = time.monotonic()
                 call(
                     sess,
                     "publish",
