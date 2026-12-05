@@ -30,7 +30,7 @@
         <p class="save-work-toast" id="save-work-toast" hidden role="status"></p>
       </div>
       <div class="me-stats" id="me-stats">
-        <p class="me-stat"><span class="me-stat-label">Engagement</span><span class="me-stat-value"><strong id="me-engagement">0/0</strong><span id="me-engagement-flash" class="me-engagement-flash" hidden></span></span></p>
+        <p class="me-stat"><span class="me-stat-label">Engagement</span><span class="me-stat-value"><strong id="me-engagement">0/0</strong><span id="me-engagement-waiting" class="me-engagement-waiting" hidden></span><span id="me-engagement-flash" class="me-engagement-flash" hidden></span></span></p>
         <p class="me-stat"><span class="me-stat-label">Group engagement</span><strong id="me-group-engagement">0/0</strong></p>
       </div>
       <div class="me-answered-stack" id="me-answered-stack" hidden>
@@ -45,11 +45,11 @@
       <span class="live-reconnect-copy">Reconnecting…</span>
       <button type="button" class="live-reconnect-retry hidden" id="student-reconnect-retry" hidden>Retry</button>
     </p>
+  </header>
+  <main class="student-live-response" id="live-response" aria-live="polite">
     <div id="answered-stack-panel-wrap" class="answered-stack-panel-wrap" hidden>
       <div id="answered-stack-panel" class="answered-stack-panel" hidden aria-labelledby="answered-stack-pill"></div>
     </div>
-  </header>
-  <main class="student-live-response" id="live-response" aria-live="polite">
     {% if teacher_features.media %}
     <p class="media-chip" id="media-chip" hidden></p>
     <p class="media-stem" id="media-stem" hidden></p>

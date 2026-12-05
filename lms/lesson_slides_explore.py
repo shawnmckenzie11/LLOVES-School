@@ -195,16 +195,23 @@ def _question_row(
         from lms.vote_build import is_vote_mc
 
     is_vote = record_only or is_vote_mc(payload)
+    try:
+        from formative_item import is_formative
+    except ImportError:
+        from lms.formative_item import is_formative
+    formative = is_formative(payload)
     weight = 0 if is_vote else item_participation_weight(
         str(prompt_kind or ""), item_json=item_json
     )
-    editable = (not record_only) and bucket in EDITABLE_BUCKETS and not is_vote
+    # Formative points go through Approve & send only — no second Explore path.
+    editable = (not record_only) and bucket in EDITABLE_BUCKETS and not is_vote and not formative
     return {
         "question_key": str(question_key),
         "bucket": bucket,
         "stem": str(payload.get("text") or payload.get("prompt") or "").strip()[:300],
         "weight": int(weight),
         "editable": editable,
+        "formative": bool(formative),
         "has_correct": bucket in CORRECT_BUCKETS,
         "record_only": bool(record_only),
         "offered_at": str(offered_at or ""),
@@ -370,6 +377,66 @@ def _changes(school: Any, class_id: int, run_key: str) -> dict[tuple[int, str], 
     }
 
 
+
+def _formative_cell_states(
+    school: Any, class_id: int, run_key: str, questions: list[dict[str, Any]]
+) -> dict[tuple[int, str], dict[str, Any]]:
+    """Approved or pending Formative rows for one run, keyed by student and question.
+
+    Pending answers have earned 0 and are not participated. Approved rows
+    carry the teacher's final points. Catch-up credit is unchanged here
+    (MCK-608: post-class board credit stays on the course column).
+    """
+    keys = [str(q["question_key"]) for q in questions if q.get("formative")]
+    if not keys:
+        return {}
+    placeholders = ",".join("?" * len(keys))
+    with school._lock:
+        rows = school.conn.execute(
+            f"""
+            SELECT f.student_id, f.question_key, f.status, f.final_points,
+                   f.points_possible_snapshot
+            FROM formative_feedback f
+            JOIN live_class_sessions s ON s.id = f.live_session_id
+            WHERE f.class_id = ? AND s.run_key = ? AND f.question_key IN ({placeholders})
+            """,
+            (int(class_id), str(run_key), *keys),
+        ).fetchall()
+        credit = school.conn.execute(
+            f"""
+            SELECT student_id, question_key, worth, delta, completed
+            FROM board_poll_credit
+            WHERE run_key = ? AND question_key IN ({placeholders})
+            """,
+            (str(run_key), *keys),
+        ).fetchall()
+    from formative_item import STUDENT_STATUSES
+
+    out: dict[tuple[int, str], dict[str, Any]] = {}
+    for row in credit:
+        if not int(row["completed"] or 0):
+            continue
+        key = (int(row["student_id"]), str(row["question_key"]))
+        worth = int(row["worth"] or 0)
+        out[key] = {
+            "submitted": True,
+            "approved": False,
+            "earned": 0,
+            "possible": worth or 1,
+        }
+    for row in rows:
+        key = (int(row["student_id"]), str(row["question_key"]))
+        approved = str(row["status"] or "") in STUDENT_STATUSES
+        possible = int(row["points_possible_snapshot"] or (out.get(key) or {}).get("possible") or 1)
+        out[key] = {
+            "submitted": True,
+            "approved": approved,
+            "earned": int(row["final_points"] or 0) if approved else 0,
+            "possible": possible,
+        }
+    return out
+
+
 def read_run_cells(
     school: Any,
     class_id: int,
@@ -398,6 +465,7 @@ def read_run_cells(
     qs = questions if questions is not None else run_questions(school, class_id, run_key)
     answers = _answers_by_cell(school, class_id, run_key)
     changes = _changes(school, class_id, run_key)
+    formative_cells = _formative_cell_states(school, class_id, run_key, qs)
     if student_ids is None:
         ids = sorted({sid for sid, _ in answers} | {sid for sid, _ in changes})
     else:
@@ -412,6 +480,17 @@ def read_run_cells(
                 "participated": stored is not None,
                 "correct": auto_correct(q["bucket"], q["_payload"], answer if stored else None),
             }
+            if q.get("formative"):
+                fx = formative_cells.get((sid, qkey), {})
+                approved = bool(fx.get("approved"))
+                submitted = stored is not None or bool(fx.get("submitted"))
+                raw = {
+                    "participated": approved,
+                    "correct": None,
+                    "pending": submitted and not approved,
+                    "earned": int(fx.get("earned") or 0) if approved else 0,
+                    "possible": int(fx.get("possible") or q.get("weight") or 1),
+                }
             adjusted = dict(raw)
             change = changes.get((sid, qkey))
             if change is not None:
@@ -750,19 +829,22 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
             board = ""
             if pointer.get("copy_run_key") and (pointer.get("copy_board_key") or pointer.get("board_key")):
                 board = f"{pointer['copy_run_key']}|{pointer.get('copy_board_key') or pointer.get('board_key')}"
-            out_cells.append(
-                {
-                    "question_key": q["question_key"],
-                    "participated": bool(adj["participated"]),
-                    "correct": adj["correct"],
-                    "auto_participated": bool(cell["raw"]["participated"]),
-                    "auto_correct": cell["raw"]["correct"],
-                    "changed": cell["changed"],
-                    "source": cell["source"],
-                    "answer": answer_text(q["bucket"], q["_payload"], cell["answer"]),
-                    "board_key": board,
-                }
-            )
+            out_cell = {
+                "question_key": q["question_key"],
+                "participated": bool(adj["participated"]),
+                "correct": adj["correct"],
+                "auto_participated": bool(cell["raw"]["participated"]),
+                "auto_correct": cell["raw"]["correct"],
+                "changed": cell["changed"],
+                "source": cell["source"],
+                "answer": answer_text(q["bucket"], q["_payload"], cell["answer"]),
+                "board_key": board,
+            }
+            if q.get("formative"):
+                out_cell["pending"] = bool(adj.get("pending"))
+                out_cell["earned"] = int(adj.get("earned") or 0)
+                out_cell["possible"] = int(adj.get("possible") or q.get("weight") or 1)
+            out_cells.append(out_cell)
         cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
         chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
         if chip_totals is not None:
@@ -806,6 +888,7 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                 "bucket": q["bucket"],
                 "stem": q["stem"],
                 "editable": q["editable"],
+                "formative": bool(q.get("formative")),
                 "has_correct": q["has_correct"],
                 "counted": q["weight"] > 0,
                 "weight": q["weight"],
@@ -877,6 +960,8 @@ def set_cell_change(
     from school_db import _now
 
     q = _check_cell(school, class_id, run_key, question_key, student_id)
+    if q.get("formative"):
+        raise ExploreError("Set Formative points with Approve & send.")
     if not q["editable"]:
         raise ExploreError("This question type can't be changed here.")
     part = _flag(participated)
@@ -1009,7 +1094,7 @@ def _bulk_missed_unlocked(
 ) -> list[tuple[int, str]]:
     """Missed weight>0 cells of the selected grid students. Caller holds the transaction."""
     _run_open_for_changes(school, class_id, run_key)
-    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0]
+    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0 and not q.get("formative")]
     students = [s for s in run_students(school, class_id, run_key) if s["student_id"] in wanted]
     cells = read_run_cells(
         school, class_id, run_key, student_ids=[s["student_id"] for s in students], questions=qs
@@ -1023,7 +1108,7 @@ def _bulk_missed_unlocked(
 
 def missed_summary(school: Any, class_id: int, run_key: str) -> dict[str, int]:
     """How many students and cells the bulk button would change, for its confirm."""
-    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0]
+    qs = [q for q in run_questions(school, class_id, run_key) if q["weight"] > 0 and not q.get("formative")]
     students = run_students(school, class_id, run_key)
     cells = read_run_cells(
         school, class_id, run_key, student_ids=[s["student_id"] for s in students], questions=qs

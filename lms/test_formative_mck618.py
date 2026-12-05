@@ -54,20 +54,21 @@ class PointsAndScrubTests(unittest.TestCase):
     """Pure helpers: points, clamping, scrubbing, the kill switch."""
 
     def test_points_are_whole_numbers_one_to_five(self) -> None:
-        """1..5 pass. 0, 6, decimals and junk raise."""
-        for good, want in ((1, 1), ("5", 5), (3.0, 3)):
+        """1..5 pass. 0, 6, decimals, 1e1 and junk raise. Spaces around a digit are OK."""
+        for good, want in ((1, 1), ("5", 5), (3.0, 3), (" 2 ", 2)):
             self.assertEqual(parse_points(good), want)
-        for bad in (0, 6, 2.5, "2.5", "x", "", None, True, -1):
+        for bad in (0, 6, 2.5, "2.5", "x", "", None, True, -1, "1e1"):
             with self.assertRaises(ValueError):
                 parse_points(bad)
 
-    def test_award_clamps_to_zero_and_the_max(self) -> None:
-        """Earned stays inside 0..possible on every path."""
-        self.assertEqual(clamp_award(9, 3), 3)
-        self.assertEqual(clamp_award(-2, 3), 0)
-        self.assertEqual(clamp_award("2", 3), 2)
-        with self.assertRaises(ValueError):
-            clamp_award(1.5, 3)
+    def test_award_rejects_out_of_range_and_junk(self) -> None:
+        """Earned must be a whole number in 0..possible; nothing is clamped."""
+        self.assertEqual(clamp_award(0, 3), 0)
+        self.assertEqual(clamp_award(3, 3), 3)
+        self.assertEqual(clamp_award(" 2 ", 3), 2)
+        for bad in (9, -1, -2, 1.5, "1e1", "x", "", None, True):
+            with self.assertRaises(ValueError):
+                clamp_award(bad, 3)
 
     def test_scrub_strips_names_emails_and_phones(self) -> None:
         """The bot never sees a roster name, email, or phone number."""
@@ -159,7 +160,7 @@ class _LiveBase(unittest.TestCase):
 
     # helpers ---------------------------------------------------------------
 
-    def _post_add(self, text: str, points, *, formative: bool = True):
+    def _post_add(self, text: str, points, *, formative: bool = True, save_to_bank: bool = False):
         """POST Add New for a Show Your Work board, Formative or not."""
         body = {
             "type": "poll",
@@ -167,7 +168,7 @@ class _LiveBase(unittest.TestCase):
             "page_number": 1,
             "stage": "round",
             "answer_with": "board",
-            "save_to_bank": False,
+            "save_to_bank": save_to_bank,
             "live_points": points,
         }
         if formative:
@@ -237,9 +238,11 @@ class FormativeLiveTests(_LiveBase):
 
     def test_add_validates_points_and_stores_the_flag(self) -> None:
         """0, 6, 2.5 and junk are 400. A good value is stored, individual only."""
-        for bad in (0, 6, 2.5, "x"):
+        for bad in (0, 6, 2.5, "x", "1e1"):
             got = self._post_add(f"Bad {bad}", bad)
             self.assertEqual(got.status_code, 400, bad)
+        spaced = self._post_add("Spaced two", " 2 ")
+        self.assertLess(spaced.status_code, 400, spaced.get_json())
         item = self._add("Good", 4)
         body = item["item"]
         self.assertTrue(body["formative_item"])
@@ -248,7 +251,7 @@ class FormativeLiveTests(_LiveBase):
         self.assertEqual(body["publish_modes"], ["individual"])
 
     def test_points_count_only_after_approval(self) -> None:
-        """A stroke is 0/N. Approve sets earned, clamped, up or down. Possible stays."""
+        """A stroke is 0/N. Approve sets earned in range; out of range is 400. Possible stays."""
         item = self._add("Show it", 3)
         pid = int(item["prompt_id"])
         self.assertEqual(self._engagement(self.ids[0]), "0/3")
@@ -261,8 +264,12 @@ class FormativeLiveTests(_LiveBase):
         ok = self._approve(item, self.ids[0], "Nice slope.", 2)
         self.assertEqual(ok.status_code, 200, ok.get_json())
         self.assertEqual(self._engagement(self.ids[0]), "2/3")
-        self._approve(item, self.ids[0], "Nice slope.", 9)
-        self.assertEqual(self._engagement(self.ids[0]), "3/3")
+        too_high = self._approve(item, self.ids[0], "Nice slope.", 9)
+        self.assertEqual(too_high.status_code, 400)
+        self.assertEqual(self._engagement(self.ids[0]), "2/3")
+        sci = self._approve(item, self.ids[0], "Nice slope.", "1e1")
+        self.assertEqual(sci.status_code, 400)
+        self.assertEqual(self._engagement(self.ids[0]), "2/3")
         self._approve(item, self.ids[0], "Check step 2.", 1)
         self.assertEqual(self._engagement(self.ids[0]), "1/3")
         self.assertEqual(self._engagement(self.ids[1]), "0/3")
@@ -517,23 +524,50 @@ class FormativeLiveTests(_LiveBase):
         """Editing the max of an answered Formative is refused; unanswered is fine."""
         import bank_edit
 
+        def bank_id(payload: dict, stem: str) -> int:
+            placement = payload.get("placement") if isinstance(payload.get("placement"), dict) else {}
+            item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+            qid = int(
+                placement.get("source_question_id")
+                or payload.get("source_question_id")
+                or item.get("source_question_id")
+                or 0
+            )
+            if qid:
+                return qid
+            row = self._item(stem)
+            body = row.get("item") if isinstance(row.get("item"), dict) else {}
+            return int(body.get("source_question_id") or row.get("source_question_id") or 0)
+
+        posted = self._post_add("Freeze after answers", 3, save_to_bank=True)
+        self.assertLess(posted.status_code, 400, posted.get_json())
+        qid = bank_id(posted.get_json() or {}, "Freeze after answers")
+        self.assertGreater(qid, 0)
         stored = {"type": "poll", "answer_with": "board", "formative_item": True, "live_points": 3}
-        saved = bank_edit.question_has_answers
-        try:
-            bank_edit.question_has_answers = lambda _school, _qid: True
-            with self.assertRaises(ValueError):
-                bank_edit._apply_formative_edit(self.school, 1, stored, dict(stored), {"live_points": 4})
-            same = dict(stored)
-            bank_edit._apply_formative_edit(self.school, 1, stored, same, {"live_points": 3})
-            self.assertEqual(same["live_points"], 3)
-            bank_edit.question_has_answers = lambda _school, _qid: False
-            moved = dict(stored)
-            bank_edit._apply_formative_edit(self.school, 1, stored, moved, {"live_points": 5})
-            self.assertEqual(moved["live_points"], 5)
-            with self.assertRaises(ValueError):
-                bank_edit._apply_formative_edit(self.school, 1, stored, dict(stored), {"live_points": 0})
-        finally:
-            bank_edit.question_has_answers = saved
+        self.school.ensure_live_session_items(self.session_id)
+        item = self._item("Freeze after answers")
+        self.school.publish_live_session_item(
+            self.session_id, int(item["id"]), publish_mode="individual"
+        )
+        item = self._item("Freeze after answers")
+        pid = int(item["prompt_id"])
+        self.school.append_question_board_ops(self.session_id, pid, self.ids[0], _stroke("z"))
+        self.school.submit_question_board(self.session_id, pid, self.ids[0], "")
+        with self.assertRaises(ValueError):
+            bank_edit._apply_formative_edit(self.school, qid, stored, dict(stored), {"live_points": 4})
+        same = dict(stored)
+        bank_edit._apply_formative_edit(self.school, qid, stored, same, {"live_points": 3})
+        self.assertEqual(same["live_points"], 3)
+
+        unanswered = self._post_add("Freeze unanswered", 3, save_to_bank=True)
+        self.assertLess(unanswered.status_code, 400, unanswered.get_json())
+        uqid = bank_id(unanswered.get_json() or {}, "Freeze unanswered")
+        self.assertGreater(uqid, 0)
+        moved = dict(stored)
+        bank_edit._apply_formative_edit(self.school, uqid, stored, moved, {"live_points": 5})
+        self.assertEqual(moved["live_points"], 5)
+        with self.assertRaises(ValueError):
+            bank_edit._apply_formative_edit(self.school, uqid, stored, dict(stored), {"live_points": 0})
 
     def test_show_your_work_is_unchanged(self) -> None:
         """A plain Show Your Work board still earns its points on the first stroke."""
@@ -542,6 +576,220 @@ class FormativeLiveTests(_LiveBase):
         pid = int(item["prompt_id"])
         self.school.append_question_board_ops(self.session_id, pid, self.ids[0], _stroke("p"))
         self.assertEqual(self._engagement(self.ids[0]), "2/2")
+
+    def test_explore_pending_zero_then_two_of_three_after_approval(self) -> None:
+        """Explore shows 0/3 while pending and 2/3 after approval (chip rule).
+
+        A pending cell is not participated=1. A grid edit is refused, so
+        Approve stays the only points path. Catch-up / course-column credit
+        is unchanged (MCK-608).
+        """
+        import lesson_slides_explore as explore
+
+        item = self._add("Explore board", 3)
+        pid = int(item["prompt_id"])
+        self.school.append_question_board_ops(self.session_id, pid, self.ids[0], _stroke("e"))
+        self.school.submit_question_board(self.session_id, pid, self.ids[0], "")
+        self._end()
+        key = self.school.get_live_session(self.session_id)["run_key"]
+        qkey = self._qkey(item)
+        payload = explore.explore_payload(self.school, self.class_id, key)
+        row = next(s for s in payload["students"] if s["student_id"] == self.ids[0])
+        self.assertEqual(int(row["participation"]["of"]), 3)
+        self.assertEqual(float(row["participation"]["n"]), 0.0)
+        cell = next(c for c in row["cells"] if c["question_key"] == qkey)
+        self.assertTrue(cell["pending"])
+        self.assertFalse(cell["participated"])
+        self.assertEqual(int(cell["earned"]), 0)
+        self.assertEqual(int(cell["possible"]), 3)
+        question = next(q for q in payload["questions"] if q["question_key"] == qkey)
+        self.assertTrue(question["formative"])
+        self.assertFalse(question["editable"])
+        with self.assertRaises(explore.ExploreError) as raised:
+            explore.set_cell_change(
+                self.school,
+                self.class_id,
+                key,
+                qkey,
+                self.ids[0],
+                participated=True,
+                correct=None,
+                changed_by=int(self.teacher["id"]),
+            )
+        self.assertIn("Approve", str(raised.exception))
+        got = self._approve(item, self.ids[0], "Check step 2.", 2)
+        self.assertEqual(got.status_code, 200, got.get_json())
+        payload = explore.explore_payload(self.school, self.class_id, key)
+        row = next(s for s in payload["students"] if s["student_id"] == self.ids[0])
+        self.assertEqual(int(row["participation"]["of"]), 3)
+        self.assertEqual(float(row["participation"]["n"]), 2.0)
+        cell = next(c for c in row["cells"] if c["question_key"] == qkey)
+        self.assertFalse(cell["pending"])
+        self.assertTrue(cell["participated"])
+        self.assertEqual(int(cell["earned"]), 2)
+        self.assertEqual(int(cell["possible"]), 3)
+
+
+    def test_publish_stays_individual_when_group_mode_is_requested(self) -> None:
+        """POST publish with group_submit must not become group_shared."""
+        item = self._add("No groups", 2)
+        got = self.client.post(
+            f"/api/live-sessions/{self.session_id}/items/{int(item['id'])}/publish",
+            json={"publish_mode": "group_submit"},
+        )
+        self.assertLess(got.status_code, 400, got.get_data(as_text=True))
+        row = self.school.get_live_session_item(self.session_id, int(item["id"]))
+        self.assertEqual(row.get("publish_mode"), "individual")
+        self.assertEqual(row.get("response_mode"), "individual")
+
+    def test_end_prunes_stale_drafts_and_keeps_approved(self) -> None:
+        """End drops untouched 31-day drafts and leaves approved rows."""
+        import formative_item
+        from datetime import datetime, timedelta
+
+        item = self._add("Prune at end", 2)
+        qkey = self._qkey(item)
+        pid = int(item["prompt_id"])
+        self.school.append_question_board_ops(self.session_id, pid, self.ids[0], _stroke("p"))
+        self.school.append_question_board_ops(self.session_id, pid, self.ids[1], _stroke("q"))
+        formative_item.store_draft(
+            self.school,
+            class_id=self.class_id,
+            session_id=self.session_id,
+            question_key=qkey,
+            student_id=self.ids[0],
+            possible=2,
+            draft=formative_item.Draft(text="old", points=2),
+        )
+        self._approve(item, self.ids[1], "Keep this.", 2)
+        stale = (datetime.now() - timedelta(days=31)).replace(microsecond=0).isoformat()
+        with self.school._lock:
+            self.school.conn.execute(
+                "UPDATE formative_feedback SET updated_at = ? WHERE student_id = ? AND status = 'draft'",
+                (stale, self.ids[0]),
+            )
+            self.school.conn.commit()
+        self._end()
+        with self.school._lock:
+            rows = list(self.school.conn.execute(
+                "SELECT student_id, status FROM formative_feedback WHERE question_key = ?",
+                (qkey,),
+            ))
+        statuses = {int(r["student_id"]): str(r["status"]) for r in rows}
+        self.assertNotIn(self.ids[0], statuses)
+        self.assertIn(statuses.get(self.ids[1]), {"approved", "edited"})
+
+    def test_deleting_the_class_purges_formative_feedback(self) -> None:
+        """The staff-delete class sweep removes formative_feedback rows."""
+        import formative_item
+
+        item = self._add("Class purge", 2)
+        formative_item.store_draft(
+            self.school,
+            class_id=self.class_id,
+            session_id=self.session_id,
+            question_key=self._qkey(item),
+            student_id=self.ids[0],
+            possible=2,
+            draft=formative_item.Draft(text="x", points=1),
+        )
+        present = set(self.school._sqlite_table_names())
+        with self.school._lock:
+            self.school._delete_class_owned_rows([self.class_id], present)
+            self.school.conn.commit()
+        with self.school._lock:
+            left = self.school.conn.execute(
+                "SELECT COUNT(*) AS n FROM formative_feedback WHERE class_id = ?",
+                (self.class_id,),
+            ).fetchone()["n"]
+        self.assertEqual(int(left), 0)
+
+    def test_wipe_removed_question_drops_formative_rows(self) -> None:
+        """Removing a deck question also deletes its formative_feedback rows."""
+        from board_poll_score import wipe_removed_question
+        import formative_item
+
+        item = self._add("Wipe me", 2)
+        qkey = self._qkey(item)
+        formative_item.store_draft(
+            self.school,
+            class_id=self.class_id,
+            session_id=self.session_id,
+            question_key=qkey,
+            student_id=self.ids[0],
+            possible=2,
+            draft=formative_item.Draft(text="x", points=1),
+        )
+        token = str(item.get("item_id") or item.get("placement_key") or "")
+        wipe_removed_question(self.school, self.class_id, token)
+        with self.school._lock:
+            left = self.school.conn.execute(
+                "SELECT COUNT(*) AS n FROM formative_feedback WHERE question_key = ?",
+                (qkey,),
+            ).fetchone()["n"]
+        self.assertEqual(int(left), 0)
+
+    def test_bad_bot_score_skips_one_answer(self) -> None:
+        """A drafter that returns junk points does not abort the rest of the batch."""
+        import formative_item
+
+        class BadThenGood:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def draft(self, request):
+                self.n += 1
+                if self.n == 1:
+                    return formative_item.Draft(text="bad", points="1e1")
+                return formative_item.Draft(text="ok", points=request.points_possible)
+
+        bot = BadThenGood()
+        saved = formative_item.DRAFTER
+        formative_item.DRAFTER = bot
+        try:
+            first = formative_item.build_draft(
+                handle="Student 1", question="q", answer_text="", names=[], possible=3
+            )
+            second = formative_item.build_draft(
+                handle="Student 2", question="q", answer_text="", names=[], possible=3
+            )
+        finally:
+            formative_item.DRAFTER = saved
+        self.assertIsNone(first)
+        self.assertEqual(second, formative_item.Draft(text="ok", points=3))
+
+    def test_second_review_poll_does_not_start_another_draft_job(self) -> None:
+        """Two start_drafts calls for the same question share one in-flight job."""
+        import formative_item
+        import time
+
+        started = []
+
+        class Slow:
+            def draft(self, request):
+                started.append(request.handle)
+                time.sleep(0.25)
+                return formative_item.Draft(text="", points=request.points_possible)
+
+        saved = formative_item.DRAFTER
+        formative_item.DRAFTER = Slow()
+        answers = [(self.ids[0], "run-a")]
+        kwargs = dict(
+            class_id=self.class_id,
+            session_id=self.session_id,
+            question_key="item:inflight",
+            stem="q",
+            possible=2,
+            answers=answers,
+        )
+        try:
+            formative_item.start_drafts(self.school, **kwargs)
+            formative_item.start_drafts(self.school, **kwargs)
+            time.sleep(0.6)
+        finally:
+            formative_item.DRAFTER = saved
+        self.assertEqual(len(started), 1)
+
 
 class FormativeSeat30Tests(_LiveBase):
     """30 seats: Formative submits and approvals next to an open MC."""

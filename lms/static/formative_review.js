@@ -2,7 +2,10 @@
  * MCK-618: Formative review inside the MCK-31 board grid and side panel.
  *
  * The panel shows the board large, an editable bot draft, a 0..max points
- * row prefilled with the bot's score, and one "Approve & send" button.
+ * row prefilled with the bot's score, and one "Approve & send" button
+ * that becomes a disabled "Sent ✓" after approval (or "Update" if the
+ * teacher edits the note or points and resends). The status line reads
+ * "Approved · 2/3" in green.
  * Approving jumps to the next unreviewed board. Enter (Ctrl+Enter in the
  * note) approves, J and K move between boards, Esc closes. There is no
  * approve-all. Drafts come from a teacher-only route and never reach a
@@ -36,6 +39,39 @@ export function nextUnreviewed(order, boards, from) {
   const start = Math.max(0, order.indexOf(from) + 1);
   const rotated = [...order.slice(start), ...order.slice(0, start)];
   return rotated.find((key) => key !== from && boards[key] && boards[key].state !== "approved") || "";
+}
+
+/** Suggested-feedback hint. Copy goes to Wonder. */
+export const SUGGESTED_FEEDBACK_HINT = "Suggested feedback. Edit before you send.";
+
+/**
+ * Approve button label after a board is reviewed.
+ * @param {{state?: string, final_text?: string, final_points?: number}|undefined} view
+ * @param {{text?: string, points?: number, dirty?: boolean}} draft
+ * @returns {{label: string, disabled: boolean}}
+ */
+export function formativeApproveButton(view, draft = {}) {
+  if (!view) return { label: "Approve & send", disabled: true };
+  const approved = view.state === "approved";
+  const dirty =
+    Boolean(draft.dirty) ||
+    (approved &&
+      (String(draft.text ?? "") !== String(view.final_text || "") ||
+        Number(draft.points) !== Number(view.final_points)));
+  if (approved && !dirty) return { label: "Sent ✓", disabled: true };
+  if (approved && dirty) return { label: "Update", disabled: false };
+  return { label: "Approve & send", disabled: false };
+}
+
+/**
+ * Green status line after approval.
+ * @param {{state?: string, final_points?: number}|undefined} view
+ * @param {number} possible
+ * @returns {string}
+ */
+export function formativeStatusLine(view, possible) {
+  if (view?.state !== "approved") return "";
+  return `Approved · ${Number(view.final_points) || 0}/${Number(possible) || 0}`;
 }
 
 /**
@@ -122,6 +158,7 @@ export function wireFormativeReview(root, api) {
       mark.hidden = !badge.label;
     }
     chip.textContent = `Needs review (${pending})`;
+    chip.classList.toggle("is-zero", pending === 0);
   }
 
   /**
@@ -130,9 +167,10 @@ export function wireFormativeReview(root, api) {
    */
   function paintPanel(force) {
     const view = boards[openKey];
-    approveBtn.disabled = !view;
     if (!view) {
       status.textContent = openKey ? "Waiting for this student's answer." : "";
+      status.classList.remove("is-approved");
+      syncApproveButton();
       return;
     }
     if (dirty && !force) return;
@@ -140,9 +178,18 @@ export function wireFormativeReview(root, api) {
     field.value = approved ? String(view.final_text || "") : String(view.draft_text || "");
     const suggested = approved ? view.final_points : view.draft_points;
     picked = Math.max(0, Math.min(possible, Number(suggested ?? possible)));
-    source.textContent = approved ? "(sent)" : view.state === "draft" ? "(bot draft, edit before sending)" : "";
-    status.textContent = approved ? `Sent · ${Number(view.final_points) || 0}/${possible}` : "";
+    source.textContent = approved ? "" : view.state === "draft" ? SUGGESTED_FEEDBACK_HINT : "";
+    status.textContent = formativeStatusLine(view, possible);
+    status.classList.toggle("is-approved", approved);
     paintPoints();
+    syncApproveButton();
+  }
+
+  function syncApproveButton() {
+    const view = boards[openKey];
+    const btn = formativeApproveButton(view, { text: field.value, points: picked, dirty });
+    approveBtn.textContent = btn.label;
+    approveBtn.disabled = btn.disabled;
   }
 
   async function refresh() {
@@ -190,7 +237,7 @@ export function wireFormativeReview(root, api) {
     } catch (err) {
       status.textContent = err instanceof Error ? err.message : "That didn't send.";
     } finally {
-      approveBtn.disabled = !boards[openKey];
+      syncApproveButton();
     }
   }
 
@@ -200,9 +247,11 @@ export function wireFormativeReview(root, api) {
     picked = Number(button.dataset.fxPoints) || 0;
     dirty = true;
     paintPoints();
+    syncApproveButton();
   });
   field.addEventListener("input", () => {
     dirty = true;
+    syncApproveButton();
   });
   approveBtn.addEventListener("click", () => void approve());
   chip.addEventListener("click", () => {

@@ -1345,6 +1345,13 @@ def wipe_removed_question(school: Any, class_id: int, item_id: str) -> None:
                 )
                 school.conn.execute(
                     f"""
+                    DELETE FROM formative_feedback
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
                     DELETE FROM group_engagement
                     WHERE class_id = ? AND question_key IN ({marks})
                     """,

@@ -84,6 +84,7 @@ import { armStudentStateAbort, STUDENT_RETRY_FLOOR_MS } from "/static/student_st
 import {
   approvedFormativeCount,
   formativeRowTag,
+  waitingFeedbackNote,
   answeredStackAriaLabel,
   partitionAnsweredStack,
   readAnsweredStackExpanded,
@@ -921,6 +922,20 @@ function studentCelebrateOnly(payload) {
   return Boolean(payload?.celebrate);
 }
 
+
+/**
+ * Small note beside the score when Formative answers are waiting for feedback.
+ * Copy goes to Wonder. Does not change the earned/possible numbers.
+ * @param {any} payload
+ */
+function paintWaitingFeedbackNote(payload) {
+  const note = document.getElementById("me-engagement-waiting");
+  if (!(note instanceof HTMLElement)) return;
+  const text = studentCelebrateOnly(payload) ? "" : waitingFeedbackNote(payload?.live_items);
+  note.textContent = text;
+  note.hidden = !text;
+}
+
 function paintMe(payload) {
   if (!meEl) return;
   const me = payload.me || {};
@@ -931,6 +946,7 @@ function paintMe(payload) {
     }
     noteEngagementEpoch(payload);
   }
+  paintWaitingFeedbackNote(payload);
   if (studentCelebrateOnly(payload)) {
     meEl.hidden = true;
     if (answeredStackHost) answeredStackHost.hidden = true;
@@ -3900,8 +3916,7 @@ function questionBoardSlot(item, content) {
       ? String(content.image_url)
       : "";
   const note = String(item?.board_feedback || "");
-  const formative = item?.formative ? `<p class="formative-score-line">${formativeRowTag(item)}</p>` : "";
-  return `${formative}<div class="qboard-slot" data-qboard-prompt="${promptId}" data-qboard-mode="${mode}" data-qboard-team="${team}" data-qboard-image="${escapeText(image)}" data-qboard-initial-feedback="${escapeText(note)}"></div>`;
+  return `<div class="qboard-slot" data-qboard-prompt="${promptId}" data-qboard-mode="${mode}" data-qboard-team="${team}" data-qboard-image="${escapeText(image)}" data-qboard-initial-feedback="${escapeText(note)}"></div>`;
 }
 
 function lifecycleAnswerControls(item, action, initial = null) {

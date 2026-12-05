@@ -63,8 +63,6 @@ CREATE TABLE IF NOT EXISTS formative_feedback (
     updated_at TEXT NOT NULL,
     UNIQUE (class_id, live_session_id, question_key, student_id)
 );
-CREATE INDEX IF NOT EXISTS idx_formative_feedback_question
-    ON formative_feedback (class_id, live_session_id, question_key);
 """
 
 
@@ -75,6 +73,8 @@ def ensure_schema(conn: Any) -> None:
         conn: Open school sqlite connection.
     """
     conn.executescript(_SCHEMA)
+    # Prefix of the unique index; drop if an earlier unreleased schema created it.
+    conn.execute("DROP INDEX IF EXISTS idx_formative_feedback_question")
 
 
 def _loads(raw: Any) -> dict[str, Any]:
@@ -130,24 +130,32 @@ def parse_points(raw: Any) -> int:
 
 
 def clamp_award(raw: Any, possible: int) -> int:
-    """Earned points for one answer, clamped to ``0..possible``.
+    """Earned points for one answer. Must be a whole number in ``0..possible``.
+
+    Out-of-range values and junk are rejected, not clamped. Whitespace
+    around a whole number is allowed (``" 2 "`` is 2). ``1e1`` is not.
 
     Args:
         raw: Points from the teacher or the bot.
         possible: The question's frozen points.
 
     Raises:
-        ValueError: Not a whole number.
+        ValueError: Not a whole number in range.
     """
-    if isinstance(raw, bool):
-        raise ValueError("Points must be a whole number.")
-    try:
-        number = float(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Points must be a whole number.") from exc
-    if not number.is_integer():
-        raise ValueError("Points must be a whole number.")
-    return max(0, min(int(possible), int(number)))
+    if isinstance(raw, bool) or raw in (None, ""):
+        raise ValueError("Points must be a whole number from 0 to the maximum.")
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            raise ValueError("Points must be a whole number from 0 to the maximum.")
+        raw = int(raw)
+    text = str(raw).strip()
+    if not re.fullmatch(r"-?[0-9]+", text):
+        raise ValueError("Points must be a whole number from 0 to the maximum.")
+    value = int(text)
+    cap = max(0, int(possible))
+    if value < 0 or value > cap:
+        raise ValueError("Points must be a whole number from 0 to the maximum.")
+    return value
 
 
 # Bot draft ---------------------------------------------------------------
@@ -265,9 +273,12 @@ def build_draft(
     )
     try:
         got = DRAFTER.draft(request)
-    except Exception:  # noqa: BLE001 - a broken bot must not break review
+        return Draft(
+            text=str(got.text or "")[:FEEDBACK_CAP],
+            points=clamp_award(got.points, possible),
+        )
+    except Exception:  # noqa: BLE001 - a broken bot must not break the batch
         return None
-    return Draft(text=str(got.text or "")[:FEEDBACK_CAP], points=clamp_award(got.points, possible))
 
 
 # Rows ---------------------------------------------------------------------
@@ -681,12 +692,46 @@ def _draft_missing(
         )
 
 
+_DRAFT_POOL = None
+_DRAFT_INFLIGHT: set[tuple[int, int, str]] = set()
+_DRAFT_LOCK = None
+
+
+def _draft_pool():
+    """A two-worker pool shared by every Formative review poll."""
+    global _DRAFT_POOL, _DRAFT_LOCK
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    if _DRAFT_LOCK is None:
+        _DRAFT_LOCK = threading.Lock()
+    if _DRAFT_POOL is None:
+        _DRAFT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="formative-draft")
+    return _DRAFT_POOL
+
+
 def start_drafts(school: Any, **kwargs: Any) -> None:
-    """Draft in a daemon thread so a slow or failing bot never blocks a request."""
+    """Draft off the request path. One in-flight job per question.
+
+    Repeated review polls for the same ``(class, session, question)`` do
+    not start another job. At most two draft jobs run at once.
+    """
     import threading
 
     if not kwargs.get("answers"):
         return
+    global _DRAFT_LOCK
+    if _DRAFT_LOCK is None:
+        _DRAFT_LOCK = threading.Lock()
+    key = (
+        int(kwargs["class_id"]),
+        int(kwargs["session_id"]),
+        str(kwargs["question_key"]),
+    )
+    with _DRAFT_LOCK:
+        if key in _DRAFT_INFLIGHT:
+            return
+        _DRAFT_INFLIGHT.add(key)
 
     def run() -> None:
         try:
@@ -695,8 +740,11 @@ def start_drafts(school: Any, **kwargs: Any) -> None:
             import logging
 
             logging.getLogger(__name__).exception("formative drafts failed")
+        finally:
+            with _DRAFT_LOCK:
+                _DRAFT_INFLIGHT.discard(key)
 
-    threading.Thread(target=run, name="formative-drafts", daemon=True).start()
+    _draft_pool().submit(run)
 
 
 def _live_context(school: Any, session_id: int, prompt_id: int) -> dict[str, Any]:

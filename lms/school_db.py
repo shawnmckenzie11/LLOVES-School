@@ -9283,6 +9283,7 @@ class LovesDB:
             "engagement_rollup",
             "portfolio_mark_suggestions",
             "live_class_feedback",
+            "formative_feedback",
             "live_fix_flags",
             "live_fix_reports",
             "student_moods",
@@ -25721,7 +25722,15 @@ class SchoolDB(LovesDB):
         if item["status"] == "closed" and not board_question:
             raise ValueError("Closed items cannot be republished.")
         mode = self._canonicalize_publish_mode(publish_mode)
-        if board_question and mode in {
+        try:
+            from formative_item import is_formative
+        except ImportError:
+            from lms.formative_item import is_formative
+        # MCK-618: Formative is individual only. A group_submit publish
+        # must not be rewritten to group_shared.
+        if is_formative(question_body):
+            mode = "individual"
+        elif board_question and mode in {
             "group",
             "group_submit",
             "group_consensus",
@@ -53499,11 +53508,20 @@ class SchoolDB(LovesDB):
         self._award_pending_rank_races(session_id)
         if clear_moods:
             self.clear_attendee_moods_and_characters(session_id)
-        return self.invalidate_live_session_code(
+        ended = self.invalidate_live_session_code(
             session_id,
             record_participation=bool(record_participation),
             replace_saved=bool(replace_saved),
         )
+        try:
+            from formative_item import prune_stale_drafts
+
+            prune_stale_drafts(self)
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).exception("formative draft prune failed")
+        return ended
 
     def end_active_live_sessions_for_class(
         self,

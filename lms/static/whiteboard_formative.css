@@ -1061,6 +1061,7 @@ body.student-home:has(#canvas-pane:not([hidden])) {
 .wb-fx textarea {
   width: 100%;
   min-height: 6rem;
+  font-family: inherit;
   font-size: 1rem;
 }
 
@@ -1105,6 +1106,11 @@ body.student-home:has(#canvas-pane:not([hidden])) {
   font-size: 0.9rem;
 }
 
+.wb-fx-status.is-approved {
+  color: #4ade80;
+  font-weight: 650;
+}
+
 .wb-fx-needs {
   min-height: 44px;
   padding: 0 0.8rem;
@@ -1115,9 +1121,19 @@ body.student-home:has(#canvas-pane:not([hidden])) {
   font-weight: 650;
 }
 
+.wb-fx-needs.is-zero {
+  border-color: rgba(148, 163, 184, 0.55);
+  color: #cbd5e1;
+}
+
 .wb-fx-needs[aria-pressed="true"] {
   background: #f59e0b;
   color: #1f1300;
+}
+
+.wb-fx-needs.is-zero[aria-pressed="true"] {
+  background: #475569;
+  color: #f8fafc;
 }
 
 .wb-live-tile {

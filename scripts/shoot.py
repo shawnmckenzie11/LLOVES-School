@@ -8058,6 +8058,16 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         raise SystemExit("Maple student missing from demo class")
     maple_id = int(maple["id"])
     school.join_live_class_session(session_id, maple_id, codename="Maple")
+    peer = school.game.find_student_by_codename(class_id, "Birch")
+    if peer is None:
+        with school._lock:
+            peer_id = school.game._insert_student_row(
+                class_id, last_display="", first_name="Birch", codename="Birch"
+            )
+            school.game.conn.commit()
+    else:
+        peer_id = int(peer["id"])
+    school.join_live_class_session(session_id, peer_id, codename="Birch")
     stem = "Solve 2x + 3 = 11. Show each step."
     placement = school.add_staff_question_to_class_playlist(
         class_id,
@@ -8090,6 +8100,16 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         ],
     )
     school.submit_question_board(session_id, prompt_id, maple_id, "")
+    school.append_question_board_ops(
+        session_id,
+        prompt_id,
+        peer_id,
+        [
+            {"type": "stroke_add", "id": "mck618-c", "points": [[0.2, 0.2], [0.4, 0.35], [0.6, 0.2]]},
+            {"type": "stroke_end", "id": "mck618-c"},
+        ],
+    )
+    school.submit_question_board(session_id, prompt_id, peer_id, "")
     school.close_live_session_item(session_id, int(item["id"]))
     next_q = school.add_staff_question_to_class_playlist(
         class_id,
@@ -8119,6 +8139,15 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         possible=3,
         draft=formative_item.Draft(text="Good start. Check the step where you divide by 2.", points=2),
     )
+    formative_item.store_draft(
+        school,
+        class_id=ctx["class_id"],
+        session_id=session_id,
+        question_key=ctx["question_key"],
+        student_id=peer_id,
+        possible=3,
+        draft=formative_item.Draft(text="Add the inverse operation next.", points=3),
+    )
     visit = str(
         next(row["visit_token"] for row in school.list_live_session_attendees(session_id) if row.get("codename") == "Maple")
     )
@@ -8133,9 +8162,9 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         page.locator("#answered-stack-pill").wait_for(state="visible", timeout=30000)
         _mask_demo_identity(page)
         page.locator("#answered-stack-pill").click()
-        row = page.locator(".answered-stack-row").first
-        row.wait_for(state="visible", timeout=15000)
         expect = "Waiting for feedback" if tag == "before" else "2/3"
+        row = page.locator(".answered-stack-row").filter(has_text=expect).first
+        row.wait_for(state="visible", timeout=15000)
         if expect not in row.inner_text():
             raise SystemExit(f"stack row missing {expect!r} ({tag})")
         collapsed = out_dir / f"mck618-student-{tag}-collapsed-390.png"
@@ -8152,6 +8181,28 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
                 raise SystemExit("approved feedback missing from expanded row")
         if tag == "before" and "divide by 2" in page.content():
             raise SystemExit("draft reached the student page")
+        if "Which step comes first?" not in page.locator("body").inner_text():
+            raise SystemExit(f"active question not visible under the stack ({tag})")
+        overlap = page.evaluate(
+            """() => {
+              const panel = document.querySelector("#answered-stack-panel");
+              const live = document.querySelector("#live-question-stack-body .student-live-card");
+              if (!panel || !live) return "missing";
+              const p = panel.getBoundingClientRect();
+              const l = live.getBoundingClientRect();
+              return l.top + 1 >= p.bottom ? "ok" : `overlap panel=${p.bottom} live=${l.top}`;
+            }"""
+        )
+        if overlap != "ok":
+            raise SystemExit(f"expanded stack covers the live question ({tag}): {overlap}")
+        expanded_text = page.locator(".answered-stack-row.is-expanded").inner_text()
+        if "POLL" in expanded_text:
+            raise SystemExit(f"expanded card still says POLL ({tag})")
+        if "Formative" not in expanded_text:
+            raise SystemExit(f"expanded card missing Formative label ({tag})")
+        tools = page.locator(".answered-stack-row.is-expanded .live-canvas-toolbar:visible")
+        if tools.count() > 0:
+            raise SystemExit(f"closed board still shows a toolbar ({tag})")
         expanded = out_dir / f"mck618-student-{tag}-expanded-390.png"
         page.screenshot(path=str(expanded), full_page=True)
         written.append(expanded)
@@ -8187,9 +8238,8 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         card = staff.locator(".live-question-card").filter(has_text="Solve 2x + 3 = 11")
         card.first.wait_for(state="visible", timeout=60000)
         card.first.click(timeout=10000)
-        tile = card.locator('.wb-live .wb-live-tile[data-board-key^="solo:"]').first
+        tile = card.locator(f'.wb-live .wb-live-tile[data-board-key="solo:{maple_id}"]')
         tile.wait_for(state="attached", timeout=60000)
-        staff.locator(".wb-live-tile.is-draft").first.wait_for(state="attached", timeout=30000)
         tile.evaluate("(el) => el.click()")
         approve = card.locator(".wb-fx-approve").first
         approve.wait_for(state="visible", timeout=30000)
@@ -8200,11 +8250,27 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         written.append(review)
         approve.click()
         staff.locator(".wb-live-tile.is-approved").first.wait_for(state="attached", timeout=20000)
-        staff.wait_for_timeout(800)
+        staff.locator(".wb-live-tile.is-draft").first.wait_for(state="attached", timeout=20000)
+        # Re-open the approved tile so the shot shows Sent ✓ and the pending tile together.
+        staff.locator(".wb-live-tile.is-approved").first.evaluate("(el) => el.click()")
+        staff.locator(".wb-fx-approve").first.wait_for(state="visible", timeout=15000)
+        staff.wait_for_function(
+            """() => {
+              const btn = document.querySelector(".wb-fx-approve");
+              const status = document.querySelector("[data-fx='status']");
+              return Boolean(btn && btn.textContent.includes("Sent") && status && status.textContent.includes("Approved"));
+            }""",
+            timeout=15000,
+        )
+        staff.wait_for_timeout(600)
         _mck281_blank_identity(staff)
         approved = out_dir / "mck618-teacher-after-approve-1280.png"
         staff.screenshot(path=str(approved))
         written.append(approved)
+        if staff.locator(".wb-live-tile.is-approved").count() < 1:
+            raise SystemExit("approved tile missing after Approve & send")
+        if staff.locator(".wb-live-tile.is-draft").count() < 1:
+            raise SystemExit("pending tile missing after Approve & send")
         staff_ctx.close()
 
         student_shots(browser, "after")

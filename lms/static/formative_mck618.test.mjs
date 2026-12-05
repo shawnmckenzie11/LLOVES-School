@@ -2,8 +2,19 @@
  * MCK-618 Formative: teacher tile badges, next-unreviewed order, and the
  * student row tag before and after approval.
  */
-import { formativeTileBadge, nextUnreviewed } from "./formative_review.js";
-import { approvedFormativeCount, formativeRowTag } from "./student_answered_stack.js";
+import {
+  formativeApproveButton,
+  formativeStatusLine,
+  formativeTileBadge,
+  nextUnreviewed,
+  SUGGESTED_FEEDBACK_HINT,
+} from "./formative_review.js";
+import {
+  approvedFormativeCount,
+  formativeRowTag,
+  waitingFeedbackNote,
+} from "./student_answered_stack.js";
+import { liveQuestionTypeLabel } from "./live_question_card.js";
 
 function fail(message) {
   console.error(message);
@@ -32,9 +43,9 @@ eq(nextUnreviewed(order, { a: { state: "approved" } }, "a"), "", "nothing left")
 
 eq(formativeRowTag({}), "", "plain question has no tag");
 const waiting = formativeRowTag({ formative: { state: "waiting", possible: 3 } });
-if (!waiting.includes("Waiting for feedback") || !waiting.includes("–/3")) fail(`waiting tag: ${waiting}`);
+if (!waiting.includes("Formative") || !waiting.includes("Waiting for feedback") || !waiting.includes("–/3")) fail(`waiting tag: ${waiting}`);
 const approved = formativeRowTag({ formative: { state: "approved", possible: 3, earned: 2 } });
-if (!approved.includes("2/3") || approved.includes("Waiting")) fail(`approved tag: ${approved}`);
+if (!approved.includes("Formative") || !approved.includes("2/3") || approved.includes("Waiting")) fail(`approved tag: ${approved}`);
 const junk = formativeRowTag({ formative: { state: "approved", possible: "<b>", earned: "<i>" } });
 if (junk.includes("<b>") || junk.includes("<i>")) fail(`numbers only: ${junk}`);
 eq(
@@ -42,5 +53,15 @@ eq(
   1,
   "approved count"
 );
+
+eq(formativeStatusLine({ state: "approved", final_points: 2 }, 3), "Approved · 2/3", "status line");
+eq(formativeApproveButton({ state: "approved", final_text: "ok", final_points: 2 }, { text: "ok", points: 2 }), { label: "Sent ✓", disabled: true }, "sent");
+eq(formativeApproveButton({ state: "approved", final_text: "ok", final_points: 2 }, { text: "edited", points: 2 }), { label: "Update", disabled: false }, "update after edit");
+eq(formativeApproveButton({ state: "draft" }, {}), { label: "Approve & send", disabled: false }, "draft button");
+if (!SUGGESTED_FEEDBACK_HINT.includes("Edit before you send")) fail(`hint: ${SUGGESTED_FEEDBACK_HINT}`);
+eq(waitingFeedbackNote([{ formative: { state: "waiting" } }, { formative: { state: "approved" } }]), "1 waiting for feedback", "waiting note");
+eq(waitingFeedbackNote([{ formative: { state: "approved" } }]), "", "no waiting note");
+eq(liveQuestionTypeLabel({ formative_item: true, type: "poll" }, "poll"), "Formative", "type label");
+eq(liveQuestionTypeLabel({ type: "poll" }, "poll"), "POLL", "plain poll label");
 
 console.log("formative_mck618 ok");

@@ -103,12 +103,13 @@ export function formativeRowTag(item) {
   const view = item?.formative;
   if (!view || typeof view !== "object") return "";
   const possible = Math.max(0, Number(view.possible) || 0);
+  const type = '<span class="answered-stack-type">Formative</span>';
   if (view.state === "approved") {
     const earned = Math.max(0, Number(view.earned) || 0);
-    return `<span class="formative-score-chip is-approved">${earned}/${possible}</span>`;
+    return `${type}<span class="formative-score-chip is-approved">${earned}/${possible}</span>`;
   }
   if (view.state === "waiting") {
-    return `<span class="formative-wait-tag">Waiting for feedback</span><span class="formative-score-chip">–/${possible}</span>`;
+    return `${type}<span class="formative-wait-tag">Waiting for feedback</span><span class="formative-score-chip">–/${possible}</span>`;
   }
   return "";
 }
@@ -120,4 +121,18 @@ export function formativeRowTag(item) {
  */
 export function approvedFormativeCount(items) {
   return (items || []).filter((item) => item?.formative?.state === "approved").length;
+}
+
+
+/**
+ * Note beside the student score: count of Formative answers still waiting.
+ * Copy goes to Wonder. Empty when none are pending.
+ *
+ * @param {any[]} items Student live items.
+ * @returns {string}
+ */
+export function waitingFeedbackNote(items) {
+  const n = (items || []).filter((item) => item?.formative?.state === "waiting").length;
+  if (!n) return "";
+  return n === 1 ? "1 waiting for feedback" : `${n} waiting for feedback`;
 }
