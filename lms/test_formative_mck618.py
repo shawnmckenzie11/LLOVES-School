@@ -33,6 +33,7 @@ from formative_item import (  # noqa: E402
     scrub_text,
     store_draft,
 )
+from student_live_build_cache import get_memoized_live_session_row  # noqa: E402
 
 SECRET = "BOTDRAFT-7f3a"
 
@@ -524,6 +525,44 @@ class FormativeLiveTests(_LiveBase):
         for row in news:
             self.assertEqual(row.get("type"), "engagement_self", row.get("type"))
             self.assertEqual(int(row.get("student_id")), self.ids[0])
+
+    def test_approve_is_visible_after_session_row_memo(self) -> None:
+        """MCK-620: Approve clears the primed session memo and is visible on /state.
+
+        Approve does not rewrite the session row, so a request-scoped memo
+        would otherwise stay armed. The hook must drop it.
+        """
+        item = self._add("Memo approve", 3)
+        pid = int(item["prompt_id"])
+        self.school.append_question_board_ops(
+            self.session_id, pid, self.ids[0], _stroke("m")
+        )
+        with self.app.test_request_context(f"/staff/class/{self.class_id}"):
+            from flask import g
+
+            primed = self.school.get_live_session(self.session_id)
+            assert primed is not None
+            self.assertEqual(primed.get("status"), "active")
+            self.assertIsNotNone(get_memoized_live_session_row(self.session_id))
+            gen, stored = g._mck620_live_session_rows[int(self.session_id)]
+            stored["status"] = "poisoned"
+            ok = self._approve(item, self.ids[0], "Clear work.", 2)
+            self.assertEqual(ok.status_code, 200, ok.get_json())
+            again_in_request = self.school.get_live_session(self.session_id)
+            assert again_in_request is not None
+            self.assertEqual(again_in_request.get("status"), "active")
+            self.assertNotEqual(again_in_request.get("status"), "poisoned")
+            state = self.school.student_live_items_payload(
+                self.session_id, self.ids[0]
+            )
+            card = next(
+                q for q in state["active_questions"] if int(q["prompt"]["id"]) == pid
+            )
+            self.assertEqual(card["formative"]["state"], "approved")
+            self.assertEqual(int(card["formative"]["earned"]), 2)
+            again = self.school.get_live_session(self.session_id)
+            assert again is not None
+            self.assertEqual(again.get("status"), "active")
 
     def test_quit_drops_formative_rows(self) -> None:
         """Quit saves nothing: drafts and approvals for the session go."""

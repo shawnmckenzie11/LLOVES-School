@@ -8,7 +8,10 @@ packs today are MCF3M Module 1 · C1/C2/C3 (Minds-On, TC, CONS).
 
 from __future__ import annotations
 
+import copy
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,13 +32,31 @@ MINDS_ON_NAME = re.compile(
 )
 
 
+_REPO_ROOT: Path | None = None
+_REGISTRY_LOCK = threading.Lock()
+_REGISTRY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REGISTRY_TTL_S = 30.0
+
+
 def _repo_root() -> Path:
     """Return the repository root that holds ``content-builder/``."""
+    global _REPO_ROOT
+    if _REPO_ROOT is not None:
+        return _REPO_ROOT
     here = Path(__file__).resolve()
+    found = here.parents[1]
     for parent in here.parents:
         if (parent / "content-builder" / "catalogue").is_dir():
-            return parent
-    return here.parents[1]
+            found = parent
+            break
+    _REPO_ROOT = found
+    return found
+
+
+def clear_live_class_registry_cache() -> None:
+    """Drop the in-process pack registry cache (tests and pack edits)."""
+    with _REGISTRY_LOCK:
+        _REGISTRY_CACHE.clear()
 
 
 def briefs_root() -> Path:
@@ -96,6 +117,19 @@ def live_class_registry(course: Any = None) -> dict[str, Any]:
         ``{course, modules, slots_by_module, packs}``.
     """
     code = normalize_course_code(course)
+    now = time.monotonic()
+    with _REGISTRY_LOCK:
+        hit = _REGISTRY_CACHE.get(code)
+        if hit is not None and now - hit[0] < _REGISTRY_TTL_S:
+            return copy.deepcopy(hit[1])
+    scanned = _scan_live_class_registry(code)
+    with _REGISTRY_LOCK:
+        _REGISTRY_CACHE[code] = (time.monotonic(), scanned)
+    return copy.deepcopy(scanned)
+
+
+def _scan_live_class_registry(code: str) -> dict[str, Any]:
+    """Walk metadata files once for ``live_class_registry``."""
     root = metadata_root() / code
     found: dict[tuple[str, str], dict[str, Any]] = {}
     if root.is_dir():
