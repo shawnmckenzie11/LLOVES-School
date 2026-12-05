@@ -1442,8 +1442,11 @@ export function mountTeacherGrid(root, options = {}) {
       team.hidden = !heading.members;
     }
     if (status instanceof HTMLElement) {
-      status.textContent = heading.status;
-      status.hidden = !heading.status;
+      const override = status.dataset.fxHeader || "";
+      const line = override || heading.status;
+      status.textContent = line;
+      status.hidden = !line;
+      status.classList.toggle("is-approved", Boolean(override));
     }
     const answer = part("answer");
     const more = part("answer-more");

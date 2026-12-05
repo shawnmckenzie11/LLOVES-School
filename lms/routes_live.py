@@ -1143,6 +1143,7 @@ def register_live(app, school, shared):
                         "win_bonus",
                         "voteBonus",
                         "winBonus",
+                        "formative_item",
                     )
                     if key in body
                 },
@@ -6208,6 +6209,63 @@ def register_live(app, school, shared):
         return jsonify(reply)
 
     @bp.route(
+        "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/formative-review",
+        methods=["GET"],
+    )
+    @login_required
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_formative_review(session_id: int, prompt_id: int):
+        """MCK-618: teacher review state (drafts included) for one Formative question."""
+        from question_board import QuestionBoardError
+
+        try:
+            from formative_item import live_review
+        except ImportError:
+            from lms.formative_item import live_review
+
+        _row, denied = _teacher_formative_session(session_id)
+        if denied is not None:
+            return denied
+        try:
+            reply = live_review(school, session_id, prompt_id)
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        response = jsonify(reply)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @bp.route(
+        "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/boards/<path:board_key>/formative-approve",
+        methods=["POST"],
+    )
+    @login_required
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_formative_approve(session_id: int, prompt_id: int, board_key: str):
+        """MCK-618: approve feedback and points for one student. Only that student is told."""
+        from question_board import QuestionBoardError
+
+        try:
+            from formative_item import live_approve
+        except ImportError:
+            from lms.formative_item import live_approve
+
+        _row, denied = _teacher_formative_session(session_id)
+        if denied is not None:
+            return denied
+        body = request.get_json(silent=True) or {}
+        try:
+            reply = live_approve(
+                school, session_id, prompt_id, board_key, body.get("text"), body.get("points")
+            )
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify(reply)
+
+    @bp.route(
         "/api/live-sessions/<int:session_id>/questions/<int:prompt_id>/board-snapshots/<snapshot_id>.png"
     )
     def serve_board_snapshot(session_id: int, prompt_id: int, snapshot_id: str):
@@ -7115,6 +7173,49 @@ def register_live(app, school, shared):
         except QuestionBoardError as exc:
             return _question_board_error(exc)
         response = jsonify(payload)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @bp.route(
+        "/api/classes/<int:class_id>/lesson-slides/formative-review",
+        methods=["GET", "POST"],
+    )
+    @login_required
+    @feature_required_any("whiteboard", "whiteboard_submit")
+    def api_lesson_formative_review(class_id: int):
+        """MCK-618: review or approve stored Formative answers after class."""
+        from question_board import QuestionBoardError
+
+        try:
+            from formative_item import lesson_approve, lesson_review
+        except ImportError:
+            from lms.formative_item import lesson_approve, lesson_review
+
+        denied = _require_class_staff(class_id)
+        if denied:
+            return denied
+        body = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
+        args = body if request.method == "POST" else request.args
+        run_key = str(args.get("run_key") or "")
+        question_key = str(args.get("question_key") or "")
+        try:
+            if request.method == "POST":
+                reply = lesson_approve(
+                    school,
+                    class_id,
+                    run_key,
+                    question_key,
+                    str(body.get("board_key") or ""),
+                    body.get("text"),
+                    body.get("points"),
+                )
+            else:
+                reply = lesson_review(school, class_id, run_key, question_key)
+        except QuestionBoardError as exc:
+            return _question_board_error(exc)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        response = jsonify(reply)
         response.headers["Cache-Control"] = "no-store"
         return response
 

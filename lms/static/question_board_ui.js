@@ -22,6 +22,7 @@ import {
   safeStudentBoardImageUrl,
 } from "./board_background.js";
 import { mountTeacherGrid } from "./formative_live_board.js";
+import { wireFormativeReview } from "./formative_review.js";
 import { STUDENT_BOARD_FEEDBACK_LEAD } from "./live_question_card.js";
 import { studentShownMembers } from "./whiteboard_formative.js";
 
@@ -1570,6 +1571,20 @@ function paintTeacherDash(slot, sessionId) {
       `/api/live-sessions/${sessionId}/questions/${promptId}/boards/${encodeURIComponent(key)}/note`
   );
   const scores = wireBoardScore(root, sessionId, promptId);
+  const base = `/api/live-sessions/${sessionId}/questions/${promptId}`;
+  const review =
+    slot.getAttribute("data-qboard-formative") === "1"
+      ? wireFormativeReview(root, {
+          reviewUrl: () => `${base}/formative-review`,
+          approve: (key, text, points) =>
+            fetch(`${base}/boards/${encodeURIComponent(key)}/formative-approve`, {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json", Accept: "application/json" },
+              body: JSON.stringify({ text, points }),
+            }),
+        })
+      : null;
   const mounted = mountTeacherGrid(root, {
     sessionId,
     /**
@@ -1578,6 +1593,7 @@ function paintTeacherDash(slot, sessionId) {
     onOpen(tile) {
       notes.open(tile);
       scores.open(tile);
+      review?.open(tile);
     },
     /**
      * @param {any} tile
@@ -1620,6 +1636,7 @@ function paintTeacherDash(slot, sessionId) {
     sessionId: String(sessionId),
     stop() {
       mounted?.stop?.();
+      review?.stop();
     },
   });
 }
@@ -1642,6 +1659,29 @@ export function mountSubmissionDashboard(slot, options) {
     root,
     (key) => `/api/classes/${classId}/lesson-slides/boards/${encodeURIComponent(key)}`
   );
+  const reviewParams = new URLSearchParams({ run_key: runKey, question_key: questionKey });
+  const reviewUrl = `/api/classes/${classId}/lesson-slides/formative-review`;
+  /** @type {{open: (tile: any) => void, stop: () => void} | null} */
+  let review = null;
+  /** @type {any} */
+  let opened = null;
+  void fetch(`${reviewUrl}?${reviewParams.toString()}`, {
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  }).then((response) => {
+    if (!response.ok) return;
+    review = wireFormativeReview(root, {
+      reviewUrl: () => `${reviewUrl}?${reviewParams.toString()}`,
+      approve: (key, text, points) =>
+        fetch(reviewUrl, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ run_key: runKey, question_key: questionKey, board_key: key, text, points }),
+        }),
+    });
+    if (opened) review.open(opened);
+  }).catch(() => {});
   const mounted = mountTeacherGrid(root, {
     sessionId: classId,
     readOnly: true,
@@ -1650,6 +1690,8 @@ export function mountSubmissionDashboard(slot, options) {
      */
     onOpen(tile) {
       notes.open(tile);
+      opened = tile;
+      review?.open(tile);
     },
     /**
      * @returns {string}
@@ -1670,6 +1712,7 @@ export function mountSubmissionDashboard(slot, options) {
   return {
     stop() {
       mounted?.stop?.();
+      review?.stop();
     },
   };
 }

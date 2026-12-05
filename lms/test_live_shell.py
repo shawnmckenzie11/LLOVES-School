@@ -437,6 +437,7 @@ class LiveShellTests(unittest.TestCase):
             ('data-add-type="numeric"', "<b>Numeric</b>"),
             ('data-add-type="poll"', "<b>Poll</b>"),
             ('data-add-type="show_your_work"', "<b>Show Your Work</b>"),
+            ('data-add-type="formative"', "<b>Formative</b>"),
             ('data-add-type="rank"', "<b>Ranking</b>"),
         ]
         last = -1
@@ -445,7 +446,7 @@ class LiveShellTests(unittest.TestCase):
             self.assertGreater(at, last)
             self.assertIn(label, menu[at : at + 400])
             last = at
-        self.assertEqual(menu.count("data-add-type="), 5)
+        self.assertEqual(menu.count("data-add-type="), 6)
         self.assertNotIn('value="essay"', menu)
         self.assertNotIn("Multiple choice", menu)
         self.assertNotIn('name="live-add-q-type"', html)
