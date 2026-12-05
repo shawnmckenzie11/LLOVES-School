@@ -145,7 +145,7 @@ class ClassListUiSourceTests(unittest.TestCase):
 
     def test_columns_replace_game_with_participation_and_score(self) -> None:
         self.assertIn("ap-att-col-part", self.html)
-        self.assertIn(">Crs<", self.html)
+        self.assertIn(">Course<", self.html)
         self.assertIn("ap-att-col-score", self.html)
         self.assertNotIn("ap-att-col-game", self.html)
         self.assertIn("/class-list-grid", self.js)
@@ -169,7 +169,9 @@ class ClassListUiSourceTests(unittest.TestCase):
     def test_questions_are_newest_first_and_chip_counts_hidden(self) -> None:
         self.assertIn("classListQuestionOrder", self.js)
         self.assertIn("+${count} earlier", self.js)
+        self.assertIn("Show ${count} earlier questions", self.js)
         self.assertIn("CLASS_LIST_Q_COL_PX = 56", self.js)
+        self.assertIn(">Course<", self.js)
 
     def test_failed_grid_fetch_does_not_retry_every_tick(self) -> None:
         self.assertIn("classListGrid.sig = sig", self.js)

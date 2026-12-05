@@ -40,6 +40,7 @@ const helpers = [
   "classListQuestionOrder",
   "classListEarlierCount",
   "classListEarlierChipLabel",
+  "classListEarlierChipAria",
   "classListGridSignature",
   "syncClassListGrid",
 ]
@@ -57,6 +58,11 @@ eq(
   vm.runInNewContext(`${functionSource("classListEarlierChipLabel")}\nclassListEarlierChipLabel(6)`, {}),
   "+6 earlier",
   "chip label"
+);
+eq(
+  vm.runInNewContext(`${functionSource("classListEarlierChipAria")}\nclassListEarlierChipAria(6)`, {}),
+  "Show 6 earlier questions",
+  "chip aria-label"
 );
 eq(
   vm.runInNewContext(`${functionSource("classListEarlierCount")}\nclassListEarlierCount(9, 3, 3)`, {}),

@@ -11567,6 +11567,15 @@ function classListEarlierChipLabel(n) {
 }
 
 /**
+ * @param {number} n
+ * @returns {string} "Show 6 earlier questions", or empty when nothing is hidden.
+ */
+function classListEarlierChipAria(n) {
+  const count = Math.max(0, Number(n) || 0);
+  return count > 0 ? `Show ${count} earlier questions` : "";
+}
+
+/**
  * How many 56px question columns fit beside the name, chip, and totals.
  * @returns {number}
  */
@@ -11639,7 +11648,7 @@ function classListQuestionCellsHtml(grid, hideKey) {
 }
 
 /**
- * Header row of the Class List: newest question first, then Crs, Part., Score.
+ * Header row of the Class List: newest question first, then Course, Part., Score.
  */
 function paintClassListColumns() {
   const cols = $("ap-att-cols");
@@ -11652,7 +11661,7 @@ function paintClassListColumns() {
   const questionCols = order
     .map((question) => `<span class="ap-att-col-q">Q${Number(question.number)}</span>`)
     .join("");
-  cols.innerHTML = `<span class="ap-att-who ap-att-col-who"><span class="ap-att-col-mark"></span><span class="ap-att-col-name"></span></span>${questionCols}<span class="ap-att-totals ap-att-col-totals"><span class="ap-att-col-course" title="Course points since day 1">Crs</span><span class="ap-att-col-part" title="Participation this class">Part.</span><span class="ap-att-col-score" title="Score this class">Score</span></span>`;
+  cols.innerHTML = `<span class="ap-att-who ap-att-col-who"><span class="ap-att-col-mark"></span><span class="ap-att-col-name"></span></span>${questionCols}<span class="ap-att-totals ap-att-col-totals"><span class="ap-att-col-course" title="Course points since day 1">Course</span><span class="ap-att-col-part" title="Participation this class">Part.</span><span class="ap-att-col-score" title="Score this class">Score</span></span>`;
   bindClassListEarlierChip();
   syncClassListEarlierChip();
 }
@@ -11702,19 +11711,18 @@ function syncClassListEarlierChip() {
   if (chip instanceof HTMLElement) {
     chip.hidden = !label;
     chip.textContent = label;
-    chip.setAttribute("aria-label", label || "Earlier questions");
+    chip.setAttribute("aria-label", classListEarlierChipAria(hidden) || "Earlier questions");
     if (rightPx) chip.style.right = rightPx;
     chip.style.top = topPx;
   }
   if (veil instanceof HTMLElement) {
+    // Header only: body marks under the chip are covered by the sticky
+    // totals gutter, so row dividers can continue through that column.
     veil.hidden = !label;
     if (rightPx) veil.style.right = rightPx;
     veil.style.top = topPx;
-    const list = $("ap-att-list");
-    const wr = wrap.getBoundingClientRect();
-    const top = cols instanceof HTMLElement ? cols.getBoundingClientRect().top : wr.top;
-    const bottom = (list instanceof HTMLElement ? list : cols).getBoundingClientRect().bottom;
-    veil.style.height = `${Math.max(0, Math.round(bottom - top))}px`;
+    const headerH = cols instanceof HTMLElement ? cols.getBoundingClientRect().height : 0;
+    veil.style.height = `${Math.max(0, Math.round(headerH))}px`;
   }
 }
 

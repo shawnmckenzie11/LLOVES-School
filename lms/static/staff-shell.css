@@ -3399,11 +3399,11 @@ body.staff-shell.course-live #class-list-pane.class-list-drawer {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  /* MCK-610: 3×56px question columns, '+N earlier' chip, and Crs/Part./Score. */
+  /* MCK-610: 3×56px question columns, '+N earlier' chip, and Course/Part./Score. */
   width: 540px;
   max-width: min(540px, calc(100vw - 1.25rem));
   margin: 0;
-  padding: 0.45rem 0.55rem 0.65rem;
+  padding: 0.45rem 0.4rem 0.65rem;
   background: var(--live-pane-bg, #fff);
   border: 1px solid var(--live-border, #d5dde6);
   border-radius: 0 10px 10px 0;
@@ -5472,13 +5472,13 @@ body.staff-shell .track-live-root .ap-att-mood {
   font-size: 1.15rem;
   justify-self: end;
 }
-/* MCK-610: newest-first 56px question columns, sticky name and Crs/Part./Score,
+/* MCK-610: newest-first 56px question columns, sticky name and Course/Part./Score,
    '+N earlier' chip in the last header slot. */
 body.staff-shell #class-list-pane {
   --ap-q-col: 56px;
   --ap-chip-w: 72px;
   --ap-left-w: 88px;
-  --ap-crs-w: 36px;
+  --ap-crs-w: 48px;
   --ap-part-w: 52px;
   --ap-score-w: 48px;
   --ap-right-gap: 8px;
@@ -5547,7 +5547,7 @@ body.staff-shell #class-list-pane .ap-att-col-who {
   min-width: 0;
   min-height: var(--ap-row-h);
   padding-right: 0.2rem;
-  background: #fff;
+  background: var(--live-pane-bg, #fff);
 }
 body.staff-shell #class-list-pane .ap-att-col-who {
   background: #f8fafc;
@@ -5563,12 +5563,17 @@ body.staff-shell #class-list-pane .ap-att-col-totals {
   justify-items: end;
   align-items: center;
   min-height: var(--ap-row-h);
-  background: #fff;
-  box-shadow: -8px 0 8px #fff;
+  background: var(--live-pane-bg, #fff);
+  box-shadow: -8px 0 8px var(--live-pane-bg, #fff);
 }
 body.staff-shell #class-list-pane .ap-att-col-totals {
   background: #f8fafc;
   box-shadow: -8px 0 8px #f8fafc;
+}
+body.staff-shell #class-list-pane .ap-att-scroll.has-earlier-chip .ap-att-row .ap-att-totals {
+  /* Hide marks under the chip slot without a white body veil, so row
+     dividers continue through to Course / Part. / Score. */
+  box-shadow: calc(-1 * var(--ap-chip-w)) 0 0 0 var(--live-pane-bg, #fff);
 }
 body.staff-shell #class-list-pane .ap-att-course,
 body.staff-shell #class-list-pane .ap-att-part,
@@ -5579,6 +5584,7 @@ body.staff-shell #class-list-pane .ap-att-col-score {
   width: 100%;
   text-align: right;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 body.staff-shell #class-list-pane .ap-att-q,
 body.staff-shell #class-list-pane .ap-att-col-q {
@@ -5606,9 +5612,8 @@ body.staff-shell #class-list-pane .ap-att-team {
 body.staff-shell #class-list-pane .ap-att-earlier-veil {
   position: absolute;
   top: 0;
-  bottom: 0;
   width: var(--ap-chip-w);
-  background: #fff;
+  background: #f8fafc;
   z-index: 4;
   pointer-events: none;
 }
@@ -5619,16 +5624,19 @@ body.staff-shell #class-list-pane .ap-att-earlier {
   height: var(--ap-row-h);
   z-index: 5;
   margin: 0;
-  padding: 0 0.2rem;
+  padding: 0 0.25rem;
   border: 0;
   border-radius: 999px;
   background: #e8eef5;
   color: #334155;
+  font-family: inherit;
   font-size: 0.7rem;
   font-weight: 700;
-  letter-spacing: 0;
-  line-height: 1.15;
+  letter-spacing: 0.02em;
+  line-height: 1;
   text-transform: none;
+  white-space: nowrap;
+  overflow: hidden;
   cursor: pointer;
 }
 body.staff-shell #class-list-pane #ap-panel-att {
@@ -5689,13 +5697,13 @@ body.staff-shell #class-list-pane .ap-att-row {
   border: 0;
   border-radius: 0;
   border-bottom: 1px solid #e2e8f0;
-  background: transparent;
+  background: var(--live-pane-bg, #fff);
   align-items: center;
   font-size: var(--ap-row-font);
 }
 body.staff-shell #class-list-pane .ap-att-row.is-present,
 body.staff-shell #class-list-pane .ap-att-row.is-guest {
-  background: transparent;
+  background: var(--live-pane-bg, #fff);
 }
 body.staff-shell #class-list-pane .ap-att-name {
   font-size: var(--ap-row-font);

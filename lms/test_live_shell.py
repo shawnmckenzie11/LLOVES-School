@@ -2040,7 +2040,7 @@ class LiveShellTests(unittest.TestCase):
         js = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
         css = (LMS_DIR / "static" / "staff-shell.css").read_text(encoding="utf-8")
         self.assertIn('id="ap-att-cols"', html)
-        self.assertIn(">Crs<", html)
+        self.assertIn(">Course<", html)
         self.assertIn("Course points since day 1", html)
         self.assertIn(">Part.<", html)
         self.assertIn("Participation this class", html)
