@@ -122,6 +122,7 @@ from local_test_login import (  # noqa: E402
 )
 from onboarding_tour import tour_run_type  # noqa: E402
 from school_db import (  # noqa: E402
+    stamp_parts_text,
     STAFF_2FA_MODE_LABELS,
     DeckCopyLiveConflict,
     DeleteTestLiveClassConflict,
@@ -162,6 +163,7 @@ from serve_capacity import (  # noqa: E402
 from live_news_wire import (  # noqa: E402
     active_media_event,
     emit_answer_landed,
+    emit_group_tap_news,
     emit_session_news,
     events_for_teacher_patch,
     flag_work_event,

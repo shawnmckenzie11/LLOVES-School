@@ -311,7 +311,32 @@ class FanoutGuardTests(unittest.TestCase):
         direct = self.school.live_student_poll_stamp(
             self.session_id, self.class_id, self.ids[index]
         )
+        self.__dict__.setdefault("_snap_parts", {})[index] = body.get("stamp_parts")
         return body.get("state_seq"), body.get("stamp"), direct
+
+    def _assert_applied(self, index: int, snap: tuple[Any, Any, str], card: dict[str, Any], label: str) -> None:
+        """MCK-627: a phone that painted ``card`` swaps one part and polls unchanged.
+
+        Without the swap (a missed postcard) the same poll rebuilds.
+        """
+        seq, stamp, _direct = snap
+        parts = self._snap_parts[index]
+        pair = card.get("stamp_class")
+        self.assertIsNotNone(pair, label)
+        c, g, s = str(parts).split(".")
+        self.assertEqual(c, pair["prev"], label)
+        swapped = f"{pair['next']}.{g}.{s}"
+        rv = self.phones[index].get(
+            "/api/student/state",
+            query_string={"seq": seq, "stamp": stamp, "parts": swapped},
+        )
+        self._ok_status(rv, 200)
+        self.assertTrue((rv.get_json() or {}).get("unchanged"), label)
+        missed = self.phones[index].get(
+            "/api/student/state",
+            query_string={"seq": seq, "stamp": stamp, "parts": parts},
+        )
+        self.assertFalse((missed.get_json() or {}).get("unchanged"), label)
 
     def _assert_same(self, index: int, snap: tuple[Any, Any, str], label: str) -> None:
         """This phone's poll and direct stamp did not move."""
@@ -1277,8 +1302,10 @@ class FanoutGuardTests(unittest.TestCase):
         watcher = NewsAudience("student", student_id=self.ids[3])
         self.assertTrue(event_visible(cards[-1], watcher))
         self.assertFalse(event_visible(cards[-1], NewsAudience("staff")))
+        # MCK-627: show/hide is a class stamp field now (a missed hide used
+        # to poll "unchanged" forever). The postcard carries the part.
         for index, snap in before.items():
-            self._assert_same(index, snap, "question/board toggle")
+            self._assert_applied(index, snap, cards[-1], "question/board toggle")
 
         cursor = tip()
         added = self._add("mc", False)

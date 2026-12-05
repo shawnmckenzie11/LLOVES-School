@@ -40,6 +40,13 @@ try:
 except ImportError:
     from lms.sentry_wire import epoch_ms
 
+try:
+    import live_push_state as push_state
+    from live_push_state import GROUP_STATE_MAX_BYTES, clean_group_view, clean_stamp_pair
+except ImportError:
+    from lms import live_push_state as push_state
+    from lms.live_push_state import GROUP_STATE_MAX_BYTES, clean_group_view, clean_stamp_pair
+
 logger = logging.getLogger(__name__)
 
 # 30 students + the teacher. MCK-43. A real class stays on the push line.
@@ -82,6 +89,31 @@ NEWS_TYPES = frozenset(
         "results_view",
         "google_slide",
         "engagement_self",
+        "group_state",
+        "busy",
+        "ping",
+    }
+)
+
+#: Kinds a student stream may receive. Anything new is denied until it is
+#: listed here and given a visibility rule (MCK-627 E1).
+STUDENT_KINDS = frozenset(
+    {
+        "hello",
+        "state_seq",
+        "stage",
+        "slide",
+        "active_media",
+        "flags",
+        "prompt",
+        "response_landed",
+        "board_ink",
+        "board_show",
+        "surface_show",
+        "results_view",
+        "google_slide",
+        "engagement_self",
+        "group_state",
         "busy",
         "ping",
     }
@@ -89,7 +121,10 @@ NEWS_TYPES = frozenset(
 
 # Keys allowed on the wire. Anything else (stem, roster, Artifact HTML) drops.
 _FIELDS: dict[str, frozenset[str]] = {
-    "hello": frozenset({"type", "state_seq", "session_id"}),
+    # ``resume``: this stream picked up after the tab's Last-Event-ID.
+    # ``resync``: postcards after that id were already pruned (MCK-627).
+    # ``floor``: on a fresh stream, the newest id the ring no longer holds.
+    "hello": frozenset({"type", "state_seq", "session_id", "resume", "resync", "floor"}),
     "state_seq": frozenset({"type", "state_seq"}),
     "stage": frozenset({"type", "stage", "state_seq"}),
     "slide": frozenset({"type", "slide_index", "deck_version", "state_seq"}),
@@ -98,8 +133,15 @@ _FIELDS: dict[str, frozenset[str]] = {
     ),
     "flags": frozenset({"type", "flag_mask", "state_seq"}),
     "prompt": frozenset({"type", "prompt_id", "state_seq", "card"}),
+    # ``covered``: the same tap also sent ``group_state`` to the team's
+    # confirmed members, who skip this one (MCK-627).
     "response_landed": frozenset(
-        {"type", "scope", "count", "state_seq", "student_id", "team_id"}
+        {"type", "scope", "count", "state_seq", "student_id", "team_id", "item_id", "covered"}
+    ),
+    # MCK-627: one team's shared card, ids only. Projected per teammate
+    # when the frame is sent. Never staff, never another team.
+    "group_state": frozenset(
+        {"type", "item_id", "team_id", "state_seq", "view", "stamp_group"}
     ),
     "flag_work": frozenset(
         {"type", "student_id", "team_id", "kind", "state_seq"}
@@ -110,7 +152,7 @@ _FIELDS: dict[str, frozenset[str]] = {
     # Empty key means the projection stopped.
     "board_show": frozenset({"type", "board_key", "board"}),
     # Question or whiteboard show/hide. No stem, no roster, no state_seq.
-    "surface_show": frozenset({"type", "surface", "mode", "item_id"}),
+    "surface_show": frozenset({"type", "surface", "mode", "item_id", "stamp_class"}),
     # Bar order and Show answer. One class-wide postcard. The answer
     # string is present only while reveal is on.
     "results_view": frozenset(
@@ -123,6 +165,7 @@ _FIELDS: dict[str, frozenset[str]] = {
             "minimized",
             "closed",
             "event_ms",
+            "stamp_class",
         }
     ),
     # Current slide only. No roster. image_url is empty until the page is shared.
@@ -433,8 +476,11 @@ def _deliver_batch(seat: _NewsSeat, batch: list[dict[str, Any]]) -> bool:
         _maybe_sync_group_teams(
             seat.school, seat.session_id, seat.audience, event
         )
-        if event_visible(event, seat.audience):
-            seat.queue.put(format_sse(event, event_id=event_id))
+        frame = news_frame(
+            event, seat.audience, seat.school, seat.session_id, event_id
+        )
+        if frame is not None:
+            seat.queue.put(frame)
     return seat.cursor != before
 
 
@@ -550,6 +596,14 @@ def _connect(path: Path) -> sqlite3.Connection:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS live_news_ring_floor (
+                    session_id INTEGER PRIMARY KEY,
+                    pruned_max INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS board_ink_coalesce (
                     session_id INTEGER NOT NULL,
                     board_key TEXT NOT NULL,
@@ -628,6 +682,8 @@ def _postcard_limit(event: dict[str, Any]) -> int:
         return PROMPT_CARD_MAX_BYTES
     if event.get("type") == "board_show" and isinstance(event.get("board"), dict):
         return BOARD_SHOW_MAX_BYTES
+    if event.get("type") == "group_state":
+        return GROUP_STATE_MAX_BYTES
     return 500
 
 
@@ -986,6 +1042,30 @@ def _clean_event(raw: dict[str, Any]) -> dict[str, Any] | None:
             event.pop("card", None)
         else:
             event["card"] = card
+    if kind == "group_state":
+        item_id = _as_int(event.get("item_id"), 0)
+        team_id = _as_int(event.get("team_id"), 0)
+        view = clean_group_view(event.get("view"))
+        if item_id <= 0 or team_id <= 0 or view is None or view["team_id"] != team_id:
+            return None
+        event["item_id"] = item_id
+        event["team_id"] = team_id
+        event["state_seq"] = max(0, _as_int(event.get("state_seq"), 0))
+        event["view"] = view
+    if kind == "response_landed":
+        if _as_int(event.get("covered"), 0) and _as_int(event.get("item_id"), 0) > 0:
+            event["covered"] = 1
+            event["item_id"] = _as_int(event.get("item_id"), 0)
+        else:
+            event.pop("covered", None)
+            event.pop("item_id", None)
+    for chain_key in ("stamp_group", "stamp_class"):
+        if chain_key in event:
+            pair = clean_stamp_pair(event.get(chain_key))
+            if pair is None:
+                event.pop(chain_key)
+            else:
+                event[chain_key] = pair
     return event
 
 
@@ -1075,19 +1155,28 @@ class LiveNewsLog:
                 )
                 event_id = int(cursor.lastrowid or 0)
                 stored.append({"id": event_id, **event})
-            self._conn.execute(
+            cutoff_row = self._conn.execute(
                 """
-                DELETE FROM live_news_events
+                SELECT id FROM live_news_events
                 WHERE session_id = ?
-                  AND id < COALESCE((
-                    SELECT id FROM live_news_events
-                    WHERE session_id = ?
-                    ORDER BY id DESC
-                    LIMIT 1 OFFSET ?
-                  ), 0)
+                ORDER BY id DESC
+                LIMIT 1 OFFSET ?
                 """,
-                (sid, sid, RING_PER_SESSION - 1),
-            )
+                (sid, RING_PER_SESSION - 1),
+            ).fetchone()
+            if cutoff_row is not None:
+                cutoff = int(cutoff_row["id"])
+                pruned = self._conn.execute(
+                    "SELECT MAX(id) AS m FROM live_news_events WHERE session_id = ? AND id < ?",
+                    (sid, cutoff),
+                ).fetchone()
+                if pruned is not None and pruned["m"] is not None:
+                    # MCK-627: a tab resuming below this id missed postcards.
+                    self._note_ring_floor(sid, int(pruned["m"]))
+                    self._conn.execute(
+                        "DELETE FROM live_news_events WHERE session_id = ? AND id < ?",
+                        (sid, cutoff),
+                    )
             self._conn.commit()
         if stored:
             # Same-process tails are waiting on this event. Other workers
@@ -1095,7 +1184,89 @@ class LiveNewsLog:
             _fan_wake.set()
         return stored
 
-    def purge_session(self, session_id: int) -> int:
+    def _note_ring_floor(self, session_id: int, pruned_max: int) -> None:
+        """Remember the newest pruned id for one session (caller holds the lock)."""
+        self._conn.execute(
+            """
+            INSERT INTO live_news_ring_floor (session_id, pruned_max) VALUES (?, ?)
+            ON CONFLICT(session_id) DO UPDATE
+            SET pruned_max = MAX(pruned_max, excluded.pruned_max)
+            """,
+            (int(session_id), int(pruned_max)),
+        )
+
+    def ring_floor(self, session_id: int) -> int:
+        """Newest postcard id this session has lost to pruning or a purge.
+
+        A tab whose ``Last-Event-ID`` is below this cannot be caught up
+        from the tape and must reload ``/state`` once (``hello.resync``).
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT pruned_max FROM live_news_ring_floor WHERE session_id = ?",
+                (int(session_id),),
+            ).fetchone()
+            self._conn.commit()
+        return int(row["pruned_max"]) if row is not None else 0
+
+    def purge_kind(self, session_ids: list[int], kind: str) -> int:
+        """Delete one postcard kind for these sessions (MCK-627 retention).
+
+        ``group_state`` holds a team's picks. End Class and a roster delete
+        drop it; nobody can need it after that.
+
+        Args:
+            session_ids: ``live_class_sessions.id`` values.
+            kind: Postcard ``type``.
+
+        Returns:
+            Rows deleted.
+        """
+        deleted = 0
+        ids = [int(sid) for sid in session_ids]
+        with self._lock:
+            for start in range(0, len(ids), 200):
+                chunk = ids[start : start + 200]
+                marks = ",".join("?" for _ in chunk)
+                # A tab resuming below a purged id resyncs once.
+                for row in self._conn.execute(
+                    f"""
+                    SELECT session_id, MAX(id) AS top FROM live_news_events
+                    WHERE event_type = ? AND session_id IN ({marks})
+                    GROUP BY session_id
+                    """,
+                    (str(kind), *chunk),
+                ).fetchall():
+                    self._note_ring_floor(int(row["session_id"]), int(row["top"]))
+                cursor = self._conn.execute(
+                    f"DELETE FROM live_news_events WHERE event_type = ? AND session_id IN ({marks})",
+                    (str(kind), *chunk),
+                )
+                deleted += int(cursor.rowcount or 0)
+            self._conn.commit()
+        return deleted
+
+    def tip(self, session_id: int) -> int:
+        """Newest postcard id for one session (0 when none).
+
+        ``/state`` reads this before it builds, so a phone can skip a
+        replayed postcard its snapshot already holds (MCK-627).
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(id) AS top FROM live_news_events WHERE session_id = ?",
+                (int(session_id),),
+            ).fetchone()
+            self._conn.commit()
+        return int(row["top"] or 0) if row is not None else 0
+
+    def purge_session(self, session_id: int, *, forget_floor: bool = False) -> int:
         """Delete postcards and ink windows for one session id.
 
         ``id`` is AUTOINCREMENT, so a tab holding an old ``Last-Event-ID``
@@ -1104,11 +1275,20 @@ class LiveNewsLog:
 
         Args:
             session_id: ``live_class_sessions.id``.
+            forget_floor: Also drop the ring-floor row. An account delete
+                passes True: the session is gone, so no tab can resume it.
 
         Returns:
             Postcard rows deleted.
         """
         with self._lock:
+            top = self._conn.execute(
+                "SELECT MAX(id) AS m FROM live_news_events WHERE session_id = ?",
+                (int(session_id),),
+            ).fetchone()
+            if top is not None and top["m"] is not None:
+                # An old tab resuming into a purged ring reloads once.
+                self._note_ring_floor(int(session_id), int(top["m"]))
             cursor = self._conn.execute(
                 "DELETE FROM live_news_events WHERE session_id = ?",
                 (int(session_id),),
@@ -1117,6 +1297,11 @@ class LiveNewsLog:
                 "DELETE FROM board_ink_coalesce WHERE session_id = ?",
                 (int(session_id),),
             )
+            if forget_floor:
+                self._conn.execute(
+                    "DELETE FROM live_news_ring_floor WHERE session_id = ?",
+                    (int(session_id),),
+                )
             self._conn.commit()
         return int(cursor.rowcount or 0)
 
@@ -1335,6 +1520,10 @@ def emit_session_news(
     events = news_events_for_session(int(session_id), events)
     if not events:
         return []
+    try:
+        push_state.attach_class_chain(school, int(session_id), events)
+    except Exception:  # noqa: BLE001 - no chain: phones rebuild as before
+        logger.warning("class push chain failed session=%s", session_id)
     try:
         return log_for(school.data_dir).append(int(session_id), events)
     except Exception:
@@ -1802,6 +1991,74 @@ def emit_answer_landed(
     )
 
 
+def emit_group_tap_news(
+    school: Any,
+    session_id: int,
+    *,
+    class_id: int,
+    item_id: int,
+    student_id: int,
+    team_id: int | None,
+    prev_group: str,
+) -> dict[str, Any]:
+    """Push a team tap (MCK-627). Returns extras for the tapper's reply.
+
+    When the item's flow can travel as ``group_state`` the team's card goes
+    out with ``stamp_group``, and the id-only ``response_landed`` is marked
+    ``covered`` so confirmed teammates skip it. Otherwise only the id-only
+    tap goes out and phones refetch as before.
+
+    Args:
+        school: SchoolDB.
+        session_id: ``live_class_sessions.id``.
+        class_id: Game-show class id.
+        item_id: Lifecycle id the tap wrote.
+        student_id: Tapper.
+        team_id: Tapper's team, or ``None`` when unknown.
+        prev_group: Tapper's stamp group part read before the write.
+
+    Returns:
+        ``{"group_rev", "stamp_group"}`` when a ``group_state`` was stored,
+        else ``{}``.
+    """
+    event = None
+    if team_id not in (None, ""):
+        try:
+            event, _after = push_state.build_group_state(
+                school,
+                int(session_id),
+                int(class_id),
+                int(item_id),
+                int(team_id),
+                int(student_id),
+                prev_group,
+            )
+        except Exception:  # noqa: BLE001 - phones refetch instead
+            logger.warning("group_state build failed session=%s", session_id, exc_info=True)
+            event = None
+    landed = response_landed_events(
+        state_seq=teacher_state_seq(school, int(session_id)),
+        student_id=int(student_id),
+        team_id=team_id,
+        scope="group",
+    )
+    if event is None:
+        emit_session_news(school, int(session_id), landed)
+        return {}
+    stored = emit_session_news(school, int(session_id), [event])
+    if not stored:
+        emit_session_news(school, int(session_id), landed)
+        return {}
+    for row in landed:
+        row["covered"] = 1
+        row["item_id"] = int(item_id)
+    emit_session_news(school, int(session_id), landed)
+    extras: dict[str, Any] = {"group_rev": int(stored[0]["id"])}
+    if "stamp_group" in stored[0]:
+        extras["stamp_group"] = stored[0]["stamp_group"]
+    return extras
+
+
 # One lead tap covers a burst this long. The clock is a row in the news
 # tape, so the three gunicorn workers share it.
 INK_TAP_COALESCE_S = 0.25
@@ -2060,7 +2317,30 @@ def _group_response_visible(event: dict[str, Any], audience: NewsAudience) -> bo
     return _as_int(raw, -1) in audience.team_ids
 
 
-def event_visible(event: dict[str, Any], audience: NewsAudience) -> bool:
+MemberCheck = Callable[[int, int, int], bool]
+
+
+def _confirmed_member(
+    event: dict[str, Any], audience: NewsAudience, member_ok: MemberCheck | None
+) -> bool:
+    """This student has the exact (item, team) membership row. Fails closed."""
+    if member_ok is None or audience.role != "student" or audience.student_id is None:
+        return False
+    item_id = _as_int(event.get("item_id"), 0)
+    team_id = _as_int(event.get("team_id"), 0)
+    if item_id <= 0 or team_id <= 0:
+        return False
+    try:
+        return bool(member_ok(item_id, team_id, int(audience.student_id)))
+    except Exception:  # noqa: BLE001 - fail closed
+        return False
+
+
+def event_visible(
+    event: dict[str, Any],
+    audience: NewsAudience,
+    member_ok: MemberCheck | None = None,
+) -> bool:
     """Apply auth scope. Staff sees the board; students miss other people's self taps.
 
     ``board_ink`` reaches only students whose stream was opened on that
@@ -2070,11 +2350,24 @@ def event_visible(event: dict[str, Any], audience: NewsAudience) -> bool:
     A group ``response_landed`` with a ``team_id`` reaches staff and the
     students on that team. Other teams stay on their 20 s safety poll.
 
+    ``group_state`` (MCK-627) carries a team's picks and order. It reaches
+    a student only when ``member_ok`` finds that exact membership row at
+    delivery. No checker, no row, staff, or a guest: not delivered. A
+    ``response_landed`` marked ``covered`` is skipped by those same
+    confirmed members, who already have the card. Kinds a student stream
+    does not know are denied.
+
     Args:
         event: Stored postcard, including its SSE ``id``.
         audience: Caller holding this stream.
+        member_ok: ``(item_id, team_id, student_id) -> bool`` membership
+            re-check, or ``None`` (then ``group_state`` is never delivered).
     """
     kind = str(event.get("type") or "")
+    if kind == "group_state":
+        return _confirmed_member(event, audience, member_ok)
+    if audience.role != "staff" and kind not in STUDENT_KINDS:
+        return False
     if kind == "board_ink":
         key = str(event.get("board_key") or "")
         if audience.role == "staff":
@@ -2107,8 +2400,47 @@ def event_visible(event: dict[str, Any], audience: NewsAudience) -> bool:
             audience.student_id, -2
         )
     if kind == "response_landed" and str(event.get("scope") or "") == "group":
+        if event.get("covered") and _confirmed_member(event, audience, member_ok):
+            return False
         return _group_response_visible(event, audience)
     return True
+
+
+def news_frame(
+    event: dict[str, Any],
+    audience: NewsAudience,
+    school: Any,
+    session_id: int,
+    event_id: int,
+) -> str | None:
+    """The SSE frame this audience gets for one stored postcard, or ``None``.
+
+    ``group_state`` is projected into this teammate's card here, after the
+    membership re-check, so the tape never holds a name.
+
+    Args:
+        event: Stored postcard.
+        audience: Caller holding this stream.
+        school: SchoolDB, or ``None`` in a unit stream (no ``group_state``).
+        session_id: ``live_class_sessions.id``.
+        event_id: SSE id.
+    """
+    member_ok: MemberCheck | None = None
+    if school is not None:
+        member_ok = lambda item, team, student: push_state.member_ok(  # noqa: E731
+            school, item, team, student
+        )
+    if not event_visible(event, audience, member_ok):
+        return None
+    if str(event.get("type") or "") == "group_state":
+        frame = push_state.project_frame(
+            school, int(session_id), event, int(audience.student_id or 0)
+        )
+        if frame is None:
+            return None
+        frame["group_rev"] = int(event_id)
+        return format_sse(frame, event_id=event_id)
+    return format_sse(event, event_id=event_id)
 
 
 def format_sse(
@@ -2290,14 +2622,29 @@ def iter_sse(
         school: SchoolDB. Used to refresh board read keys on ``board_ink``.
     """
     cursor = int(after_id)
-    yield format_sse(
-        {
-            "type": "hello",
-            "state_seq": int(hello_seq),
-            "session_id": str(int(session_id)),
-        },
-        retry_ms=SSE_RETRY_MS,
-    )
+    hello: dict[str, Any] = {
+        "type": "hello",
+        "state_seq": int(hello_seq),
+        "session_id": str(int(session_id)),
+    }
+    if cursor > 0:
+        hello["resume"] = 1
+        try:
+            if cursor < log.ring_floor(int(session_id)):
+                hello["resync"] = 1
+        except sqlite3.Error:
+            hello["resync"] = 1
+    else:
+        # A fresh stream replays the ring. A phone whose /state tip is at
+        # or above this floor missed nothing between that /state and now.
+        try:
+            floor = log.ring_floor(int(session_id))
+        except sqlite3.Error:
+            floor = 0
+            hello["resync"] = 1
+        if floor:
+            hello["floor"] = floor
+    yield format_sse(hello, retry_ms=SSE_RETRY_MS)
     deadline = time.monotonic() + max(0.0, float(hold_s))
     # The ring is 200 and each read returns 50. Four committed reads
     # finish a cold resume without sleeping inside a transaction.
@@ -2316,9 +2663,9 @@ def iter_sse(
                 _sync_board_read_keys(school, int(session_id), audience)
                 refreshed = True
             _maybe_sync_group_teams(school, int(session_id), audience, event)
-            if not event_visible(event, audience):
-                continue
-            yield format_sse(event, event_id=cursor)
+            frame = news_frame(event, audience, school, int(session_id), cursor)
+            if frame is not None:
+                yield frame
         if len(batch) < 50:
             break
     if not stream_shutting_down() and time.monotonic() < deadline:
