@@ -4466,6 +4466,23 @@ def _seed_mck544_week(con: sqlite3.Connection, class_id: int) -> None:
             "UPDATE live_class_sessions SET mgs_session_id = ? WHERE class_id = ? AND run_key = ?",
             (column, class_id, run_key),
         )
+        live_row = con.execute(
+            "SELECT id FROM live_class_sessions WHERE class_id = ? AND run_key = ?",
+            (class_id, run_key),
+        ).fetchone()
+        live_id = int(live_row[0]) if live_row else None
+        if live_id is not None:
+            con.execute(
+                "DELETE FROM engagement_events WHERE class_id = ? AND run_key = ?",
+                (class_id, run_key),
+            )
+            for q in range(1, 5):
+                con.execute(
+                    "INSERT INTO engagement_events (class_id, live_session, run_key, first_name, "
+                    "item_ref, kind, ts, payload) VALUES (?, ?, ?, '', ?, 'item.offered', ?, "
+                    "'{\"mode\":\"individual\"}')",
+                    (class_id, live_id, run_key, f"item:q{q}", f"{day}T18:0{q}:00"),
+                )
         for i, sid in enumerate(roster):
             present = 0 if (i + n) % 5 == 4 else 1
             con.execute(
@@ -4474,7 +4491,15 @@ def _seed_mck544_week(con: sqlite3.Connection, class_id: int) -> None:
             )
             if not present:
                 continue
-            answered = max(0, 4 - ((i * 2 + n) % 5))
+            answered = (3, 2, 4, 3, 1, 3, 4, 2, 3, 3, 3)[i % 11]
+            if live_id is not None:
+                for q in range(1, answered + 1):
+                    con.execute(
+                        "INSERT INTO engagement_events (class_id, live_session, run_key, "
+                        "student_id, first_name, item_ref, kind, ts, payload) "
+                        "VALUES (?, ?, ?, ?, '', ?, 'answer.submit', ?, '{}')",
+                        (class_id, live_id, run_key, sid, f"item:q{q}", f"{day}T18:1{q}:00"),
+                    )
             rows = [("individual_answer", answered, 4, None), ("checkin", 1, None, None)]
             if (i + n) % 3:
                 rows.append(("group_vote", 1 + (i % 2), 2, 0.5))
@@ -4529,8 +4554,9 @@ def shoot_mck544(base: str, state_path: Path, out_dir: Path, path: Path, widths:
     """Weekly report for a Pro teacher, then the Basic-plan 404 and hidden link.
 
     The server keeps the plan in the database, so this flips the demo
-    teacher's plan between the two passes. The week is the Oct 5 week of the
-    demo runs. Loopback only.
+    teacher's plan between the two passes. The URL pins week=2026-10-05, the week the demo runs ended, so the
+    table has official points to photograph. The page default, without
+    ?week=, is the most recent completed Toronto week. Loopback only.
 
     Returns:
         PNG paths.

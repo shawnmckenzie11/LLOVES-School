@@ -4920,16 +4920,66 @@ def register_teacher(app, school, shared):
             abort(400)
         return raw
 
+    def _latest_completed_week_start():
+        """Monday date of the most recent completed Toronto week."""
+        from datetime import timedelta as _timedelta
+
+        try:
+            from engagement_report import week_window
+        except ImportError:  # pragma: no cover - package-style import
+            from lms.engagement_report import week_window
+
+        current = week_window(None)
+        return (current.start - _timedelta(days=7)).date()
+
+    def _weekly_report_page_response(
+        *,
+        user,
+        class_id: int,
+        cls,
+        plan_blocked: bool,
+        reports=(),
+        week_label: str = "",
+        prev_week: str | None = None,
+        next_week: str | None = None,
+        is_current_week: bool = False,
+        caveat_text: str = "",
+        status: int = 200,
+    ):
+        """Render the weekly report (or the owner-only plan 404) in the A&P shell."""
+        page = render_template(
+            "staff/weekly_report.html",
+            user=user,
+            class_id=class_id,
+            cls=cls,
+            nav_courses=_staff_nav_courses(int(user["id"])),
+            ap_view="",
+            show_weekly_report_link=True,
+            weekly_report_current=True,
+            plan_blocked=plan_blocked,
+            reports=list(reports or []),
+            week_label=week_label,
+            prev_week=prev_week,
+            next_week=next_week,
+            is_current_week=is_current_week,
+            caveat_text=caveat_text,
+        )
+        response = make_response(page, status)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @bp.route("/staff/classes/<int:class_id>/weekly-report")
     @staff_required
     def staff_weekly_report_page(class_id: int):
         """MCK-544: one class's weekly engagement report, whole roster, Pro only.
 
         Only the teacher who owns the class may open it. An IT user who is
-        not the owner, an unknown class, and a Basic plan all get the same
-        404, so the page is not discoverable. The report is computed on the
-        server, in one pass for the roster. Nothing from it is logged or
-        stored in the browser.
+        not the owner, and an unknown class, get a plain 404 so the page does
+        not reveal that a class exists. The class owner on a plan without the
+        feature gets a styled 404 in the Attendance & Participation shell,
+        with a link to Settings > Plan. The report is computed on the server,
+        in one pass for the roster. Nothing from it is logged or stored in
+        the browser.
 
         Args:
             class_id: Game-show ``classes.id``.
@@ -4938,40 +4988,38 @@ def register_teacher(app, school, shared):
 
         try:
             from engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
-            from engagement_report_data import (
-                WeeklyReportUnavailable,
-                weekly_report_for_class,
-            )
+            from engagement_report_data import weekly_report_for_class
         except ImportError:  # pragma: no cover - package-style import
             from lms.engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
-            from lms.engagement_report_data import (
-                WeeklyReportUnavailable,
-                weekly_report_for_class,
-            )
+            from lms.engagement_report_data import weekly_report_for_class
 
         user = current_user()
         owner = class_owner(school, int(class_id))
         if user is None or owner is None or int(owner["id"]) != int(user["id"]):
             abort(404)
-        week = _weekly_report_week_arg()
-        try:
-            reports = weekly_report_for_class(school, class_id, week=week)
-        except WeeklyReportUnavailable:
-            abort(404)
-        window = week_window(week)
-        current_start = week_window(None).start.date()
         cls = school.enrich_class(school.game.get_class(class_id))
+        if not has_feature(user, "weekly_engagement_report"):
+            return _weekly_report_page_response(
+                user=user, class_id=class_id, cls=cls, plan_blocked=True, status=404
+            )
+        week = _weekly_report_week_arg()
+        latest = _latest_completed_week_start()
+        if week is None:
+            week = latest.isoformat()
+        reports = weekly_report_for_class(school, class_id, week=week)
+        window = week_window(week)
         first = window.start.date()
-        page = render_template(
-            "staff/weekly_report.html",
+        current_start = week_window(None).start.date()
+        return _weekly_report_page_response(
             user=user,
             class_id=class_id,
             cls=cls,
+            plan_blocked=False,
             reports=reports,
             week_label=window.label,
             prev_week=(first - _timedelta(days=7)).isoformat(),
             next_week=(
-                (first + _timedelta(days=7)).isoformat() if first < current_start else None
+                (first + _timedelta(days=7)).isoformat() if first < latest else None
             ),
             is_current_week=first == current_start,
             caveat_text=(
@@ -4980,9 +5028,6 @@ def register_teacher(app, school, shared):
                 else ""
             ),
         )
-        response = make_response(page)
-        response.headers["Cache-Control"] = "no-store"
-        return response
 
     def _serve_catchup_page(token: str, link: dict[str, Any]):
         """Shared catch-up page: pick a codename, then PIN (MCK-207)."""
