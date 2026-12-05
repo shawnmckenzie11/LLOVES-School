@@ -20,7 +20,7 @@ import decimal
 from decimal import Decimal
 from pathlib import Path
 from collections import OrderedDict
-from typing import Any, Callable, Collection, Iterator
+from typing import Any, Callable, Collection, Iterable, Iterator, NamedTuple
 
 from formative_live_board import strip_shown_board_names
 
@@ -28,6 +28,11 @@ try:
     from votable import parse_votable as _parse_votable_flag
 except ImportError:
     from lms.votable import parse_votable as _parse_votable_flag
+
+try:
+    from live_group_view import project_group_view, view_student_ids
+except ImportError:
+    from lms.live_group_view import project_group_view, view_student_ids
 from name_match import loose_name_key, name_key, same_name  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -1620,6 +1625,109 @@ def enable_sqlite_wal(
     finally:
         conn.execute(f"PRAGMA busy_timeout={int(restore)}")
 
+
+
+class PollStampSegments(NamedTuple):
+    """Student ``/state`` stamp split by who a write can move (MCK-629).
+
+    ``combined`` is the stamp phones send today, byte for byte. The three
+    parts are short tokens over disjoint fields: ``class_part`` moves for
+    every phone in the class (End and celebrate live here), ``group_part``
+    for one team, ``self_part`` for one student. Without a student the
+    group and self parts carry the class-wide values.
+    """
+
+    class_part: str
+    group_part: str
+    self_part: str
+    combined: str
+
+
+class _CardRevisionLines(NamedTuple):
+    """Hash inputs behind ``_rendered_card_revision``, in stamp order."""
+
+    responses: str
+    prompts: str
+    feedback: tuple[tuple[str, str], ...]
+
+
+#: Field order of the combined student poll stamp. Never reorder: phones
+#: hold stamps in this layout and compare them byte for byte.
+_POLL_STAMP_FIELDS = (
+    "seq", "prompt_max", "prompt_active", "active_n", "item_n", "save_n",
+    "item_max", "response_max", "group_vote_max", "event_max",
+    "prompt_rev", "item_rev", "group_vote_rev", "status", "celebrate",
+    "group_response_rev", "race_step_rev", "timer", "google_slides",
+    "card", "mvp", "media", "placement", "slides_json", "student_view",
+    "presence",
+)
+#: Fields a teammate's write can move (team-scoped when a student is given).
+_POLL_STAMP_GROUP_FIELDS = (
+    "group_vote_max", "group_vote_rev", "group_response_rev", "presence",
+)
+#: Fields only this student's own write moves.
+_POLL_STAMP_SELF_FIELDS = ("response_max",)
+_POLL_STAMP_CLASS_FIELDS = tuple(
+    name
+    for name in _POLL_STAMP_FIELDS
+    if name != "card"
+    and name not in _POLL_STAMP_GROUP_FIELDS
+    and name not in _POLL_STAMP_SELF_FIELDS
+)
+
+
+def _segment_token(fields: Iterable[object]) -> str:
+    """Short digest of one stamp segment's fields."""
+    raw = "\x1f".join(str(field) for field in fields)
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def _card_revision_digest(lines: _CardRevisionLines) -> str:
+    """The ``card`` stamp field, exactly as before the split."""
+    parts = [lines.responses, lines.prompts, *(line for _key, line in lines.feedback)]
+    return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:20]
+
+
+def _student_view_stamp_token(view: Any, question_views: Any = None) -> str:
+    """Question / whiteboard show-hide as a stamp field (MCK-627).
+
+    Hide travels on ``surface_show``; a phone that missed it (no stream)
+    must not get ``unchanged`` on its next poll. A short digest keeps the
+    stamp small.
+    """
+    parts: list[str] = []
+    for prefix, raw in (("", view), ("q:", question_views)):
+        if isinstance(raw, dict):
+            parts.extend(f"{prefix}{key}={raw[key]}" for key in sorted(raw, key=str))
+    if not parts:
+        return ""
+    return hashlib.sha1(",".join(parts).encode()).hexdigest()[:8]
+
+
+def stamp_parts_text(segments: PollStampSegments) -> str:
+    """``class.group.self`` as a phone holds it (MCK-627). Roster students only."""
+    return f"{segments.class_part}.{segments.group_part}.{segments.self_part}"
+
+
+def _combined_poll_stamp(fields: dict[str, Any]) -> str:
+    """The stamp phones send: every field, colon-joined, in the fixed order."""
+    values = {**fields, "card": _card_revision_digest(fields["card"])}
+    return ":".join(str(values[name]) for name in _POLL_STAMP_FIELDS)
+
+
+def _card_revision_parts(lines: _CardRevisionLines) -> tuple[str, str, str]:
+    """``(class, group, self)`` tokens for the card field.
+
+    Prompt text and options are class-wide. Team board notes are the
+    group's. Answers and solo board notes are the student's own.
+    """
+    team = [line for key, line in lines.feedback if str(key).startswith("team:")]
+    own = [line for key, line in lines.feedback if not str(key).startswith("team:")]
+    return (
+        _segment_token([lines.prompts]),
+        _segment_token(team),
+        _segment_token([lines.responses, *own]),
+    )
 
 
 def _stamp_md5(value: object) -> str:
@@ -9872,7 +9980,7 @@ class LovesDB:
         try:
             tape = log_for(data_dir)
             for session_id in session_ids:
-                tape.purge_session(int(session_id))
+                tape.purge_session(int(session_id), forget_floor=True)
                 purged += 1
         except Exception as exc:
             pending = [int(session_id) for session_id in session_ids[purged:]]
@@ -27168,103 +27276,15 @@ class SchoolDB(LovesDB):
             team_id = self._group_submit_read_team(item, student_id)
         except ValueError:
             return None
-        row = self._group_response_row(int(item["id"]), int(team_id)) or {}
-        choice = self._group_draft_choice(row)
-        why = str(row.get("why_text") or "")
-        phase = self._group_card_phase(row)
-        final = row.get("final_answer") if isinstance(row.get("final_answer"), dict) else {}
-        teams = {
-            int(team["id"]): team
-            for team in self._named_teams_for_live_session(int(item["live_session_id"]))
-        }
         class_id = int(session_row["class_id"])
-        last_id = row.get("last_submitter_student_id")
-        last_name = ""
-        if last_id not in (None, ""):
-            # Same display name the class sees ("Sam 2", not "Sam"; MCK-183).
-            last_name = first_name_only(self._roster_codename(class_id, int(last_id)))
-        active = str(item.get("status") or "") == "active"
-        card = {
-            "team_id": int(team_id),
-            "team_name": str((teams.get(int(team_id)) or {}).get("name") or ""),
-            "members": self._team_member_names(
-                int(item["live_session_id"]), class_id, int(team_id)
-            ),
-            "choice": choice,
-            "why": why,
-            "submitted_choice": str(final.get("value") or "").strip(),
-            "submitted_why": str(final.get("why") or "").strip(),
-            "phase": phase,
-            "submitted": int(row.get("submit_count") or 0) > 0,
-            "last_submitter": last_name,
-            "can_submit": active and phase == "ready",
-        }
-        if self._group_mc_picks_flow(item):
-            # MCK-155 option B. Own team only; other teams never appear.
-            picks = self._group_mc_pick_rows(item, int(team_id))
-            step_open = active and self._group_mc_pick_step_open(item, int(team_id), row)
-            mine = next(
-                (
-                    str((vote.get("answer") or {}).get("value") or "")
-                    for vote in picks
-                    if int(vote["student_id"]) == int(student_id)
-                ),
-                "",
-            )
-            card["flow"] = "pick_then_agree"
-            card["pick_step"] = bool(step_open)
-            card["my_pick"] = mine
-            card["locked"] = bool(card["submitted"])
-            card["member_picks"] = self._group_mc_member_picks(
-                item, int(team_id), class_id, viewer_id=int(student_id)
-            )
-            card["match"] = self._group_mc_match(item, int(team_id))
-            card["can_submit"] = bool(
-                active and not card["locked"] and card["match"]["ready"]
-            )
-            # A matched send stores no why. The shared-draft phase still
-            # treats an empty why as drafting, so the locked send sets it.
-            if card["submitted"]:
-                card["phase"] = "submitted"
-                card["can_submit"] = False
-            if step_open:
-                picked = {int(vote["student_id"]) for vote in picks}
-                waiting = [
-                    sid
-                    for sid in self._present_without_skips(item, int(team_id))
-                    if sid not in picked
-                ]
-                card["waiting_count"] = len(waiting)
-                card["waiting_names"] = [
-                    name
-                    for name in (
-                        self._first_name(class_id, sid)
-                        for sid in waiting
-                        if sid != int(student_id)
-                    )
-                    if name
-                ]
+        row = self._group_response_row(int(item["id"]), int(team_id)) or {}
+        view = self.group_team_view(
+            item, int(team_id), viewers=(int(student_id),), row=row, class_id=class_id
+        )
+        card = project_group_view(
+            view, int(student_id), self.group_view_names(class_id, view_student_ids(view))
+        )
         if self._question_answer_kind(item) == "rank":
-            proposed = row.get("proposed_answer") if isinstance(row.get("proposed_answer"), dict) else {}
-            draft_order = (
-                [str(item_id) for item_id in (proposed.get("order") or [])][:6]
-                if proposed.get("kind") == "rank"
-                else []
-            )
-            submitted_order = (
-                [str(item_id) for item_id in (final.get("order") or [])][:6]
-                if final.get("kind") == "rank"
-                else []
-            )
-            card["order"] = draft_order
-            card["submitted_order"] = submitted_order
-            card["rank_mode"] = self._group_rank_mode(item)
-            if card["rank_mode"] == "turns":
-                turn_state = self._rank_turns_for_row(item, row)
-                card["order"] = list(turn_state["order"])
-                card["turns"] = self._rank_turns_public(
-                    item, int(team_id), class_id, turn_state, viewer_id=int(student_id)
-                )
             if self._rank_race_on(item):
                 # MCK-171 Team challenge: own team only. No key, no other
                 # team's order, no place or score before Close.
@@ -27296,23 +27316,193 @@ class SchoolDB(LovesDB):
                         int(item["live_session_id"]), item, int(team_id), int(student_id)
                     ),
                 }
+            # MCK-176: students only ever see option aliases.
+            card = self._alias_for_student(item, card)
+        return card
+
+    def group_view_names(
+        self, class_id: int, student_ids: Iterable[int]
+    ) -> Callable[[int], tuple[str, str, str]]:
+        """Name lookup for :func:`project_group_view` (MCK-627).
+
+        Args:
+            class_id: Game-show class id.
+            student_ids: Roster ids the view names.
+
+        Returns:
+            Roster id -> (codename, first name, first word of the codename).
+        """
+        table: dict[int, tuple[str, str, str]] = {}
+        for sid in sorted({int(x) for x in student_ids}):
+            codename = self._roster_codename(int(class_id), sid)
+            table[sid] = (
+                codename,
+                self._first_name(int(class_id), sid),
+                first_name_only(codename),
+            )
+        return lambda sid: table.get(int(sid), ("", "", ""))
+
+    def group_team_view(
+        self,
+        item: dict[str, Any],
+        team_id: int,
+        *,
+        viewers: Iterable[int],
+        row: dict[str, Any] | None = None,
+        class_id: int | None = None,
+    ) -> dict[str, Any]:
+        """One team's shared card with roster ids instead of names (MCK-627).
+
+        Read-only. ``project_group_view`` turns this into one teammate's
+        card. Race blocks and closed results are not here; they stay on
+        the viewer's ``/state``.
+
+        Args:
+            item: Group-submit lifecycle row.
+            team_id: Team.
+            viewers: Roster ids whose "can I place now" is needed.
+            row: Team row, when the caller already read it.
+            class_id: Game-show class id, when the caller already has it.
+        """
+        session_id = int(item["live_session_id"])
+        if class_id is None:
+            session_row = self.get_live_session(session_id) or {}
+            class_id = int(session_row.get("class_id") or 0)
+        if row is None:
+            row = self._group_response_row(int(item["id"]), int(team_id)) or {}
+        choice = self._group_draft_choice(row)
+        phase = self._group_card_phase(row)
+        final = row.get("final_answer") if isinstance(row.get("final_answer"), dict) else {}
+        teams = {
+            int(team["id"]): team for team in self._named_teams_for_live_session(session_id)
+        }
+        last_id = row.get("last_submitter_student_id")
+        active = str(item.get("status") or "") == "active"
+        view: dict[str, Any] = {
+            "team_id": int(team_id),
+            "team_name": str((teams.get(int(team_id)) or {}).get("name") or ""),
+            "members": self._active_team_member_ids(session_id, int(team_id)),
+            "choice": choice,
+            "why": str(row.get("why_text") or ""),
+            "submitted_choice": str(final.get("value") or "").strip(),
+            "submitted_why": str(final.get("why") or "").strip(),
+            "phase": phase,
+            "submitted": int(row.get("submit_count") or 0) > 0,
+            "last_submitter": int(last_id) if last_id not in (None, "") else None,
+            "can_submit": active and phase == "ready",
+        }
+        if self._group_mc_picks_flow(item):
+            # MCK-155 option B. Own team only; other teams never appear.
+            picks = self._group_mc_pick_rows(item, int(team_id))
+            step_open = active and self._group_mc_pick_step_open(item, int(team_id), row)
+            view["flow"] = "pick_then_agree"
+            view["pick_step"] = bool(step_open)
+            view["locked"] = bool(view["submitted"])
+            view["picks"] = [
+                [int(vote["student_id"]), str((vote.get("answer") or {}).get("value") or "")]
+                for vote in picks
+            ]
+            view["match"] = self._group_mc_match(item, int(team_id))
+            view["can_submit"] = bool(active and not view["locked"] and view["match"]["ready"])
+            # A matched send stores no why. The shared-draft phase still
+            # treats an empty why as drafting, so the locked send sets it.
+            if view["submitted"]:
+                view["phase"] = "submitted"
+                view["can_submit"] = False
+            if step_open:
+                picked = {int(vote["student_id"]) for vote in picks}
+                view["waiting"] = [
+                    sid
+                    for sid in self._present_without_skips(item, int(team_id))
+                    if sid not in picked
+                ]
+        if self._question_answer_kind(item) == "rank":
+            proposed = row.get("proposed_answer") if isinstance(row.get("proposed_answer"), dict) else {}
+            view["order"] = (
+                [str(item_id) for item_id in (proposed.get("order") or [])][:6]
+                if proposed.get("kind") == "rank"
+                else []
+            )
+            view["submitted_order"] = (
+                [str(item_id) for item_id in (final.get("order") or [])][:6]
+                if final.get("kind") == "rank"
+                else []
+            )
+            view["rank_mode"] = self._group_rank_mode(item)
+            if view["rank_mode"] == "turns":
+                turn_state = self._rank_turns_for_row(item, row)
+                view["order"] = list(turn_state["order"])
+                view["turns"] = self._rank_turns_view(
+                    item, int(team_id), turn_state, row, viewers
+                )
             # MCK-185: class-wide "put every item in the right order" line
             # (team names only; never which spots or what order).
-            card["check"] = self._public_rank_check(item, row)
-            full = self._rank_full_order_teams(int(item["live_session_id"]), item)
+            view["check"] = self._public_rank_check(item, row)
+            full = self._rank_full_order_teams(session_id, item)
             if full:
-                card["full_order"] = {
+                view["full_order"] = {
                     "you": any(t["team_id"] == int(team_id) for t in full),
-                    "slot": self._rank_race_slot(int(item["live_session_id"]), int(team_id)),
+                    "slot": self._rank_race_slot(session_id, int(team_id)),
                     "teams": [
                         {"name": t["name"], "slot": t["slot"]}
                         for t in full
                         if t["team_id"] != int(team_id)
                     ],
                 }
-            # MCK-176: students only ever see option aliases.
-            card = self._alias_for_student(item, card)
-        return card
+        return view
+
+    def _rank_turns_view(
+        self,
+        item: dict[str, Any],
+        team_id: int,
+        state: dict[str, Any],
+        row: dict[str, Any],
+        viewers: Iterable[int],
+    ) -> dict[str, Any]:
+        """Take-turns block with roster ids (``_rank_turns_public`` without a viewer).
+
+        Args:
+            item: Lifecycle row.
+            team_id: Team.
+            state: Normalized take-turns draft.
+            row: Team row.
+            viewers: Roster ids whose ``can_place`` is needed.
+        """
+        options = self._rank_option_rows(item)
+        labels = {opt["id"]: opt["label"] for opt in options}
+        skipped_ids = self._skipped_ids_for_live_item(item)
+        present = self._present_without_skips(item, int(team_id))
+        events = state.get("events") or []
+        is_active = str(item.get("status") or "") == "active"
+        race_on = self._rank_race_on(item)
+        race_locked = race_on and self._rank_race_locked(row)
+        plain_sent = not race_on and int(row.get("submit_count") or 0) > 0
+        last_kind: dict[int, str] = {}
+        for event in events:
+            last_kind[int(event[0])] = str(event[1])
+        last = events[-1] if events else None
+        return {
+            "spots": [
+                {"option_id": str(event[2]), "label": labels.get(str(event[2]), str(event[2])), "by": int(event[0])}
+                for event in events
+                if event[1] == "place"
+            ],
+            "total": len(options),
+            "done": bool(state.get("complete")),
+            "rev": int(state.get("rev") or 0),
+            "next": turn_next_ids(state, present),
+            "recent": turn_recent_skips(state),
+            "can_place": sorted(
+                int(sid)
+                for sid in set(int(v) for v in viewers)
+                if is_active
+                and int(sid) not in skipped_ids
+                and turn_can_place(state, int(sid), present)
+            ),
+            "last": [int(last[0]), str(last[1])] if last else None,
+            "last_kind": sorted([sid, kind] for sid, kind in last_kind.items()),
+            "undo_ok": bool(is_active and not race_locked and not plain_sent),
+        }
 
     def _save_group_rank_draft(
         self,
@@ -39979,6 +40169,44 @@ class SchoolDB(LovesDB):
             return int(team_id) if team_id else None
         except (TypeError, ValueError):
             return None
+
+    def live_group_member_exists(
+        self, live_item_id: int, team_id: int, student_id: int
+    ) -> bool:
+        """MCK-627: whether this exact membership row exists (PK lookup).
+
+        Args:
+            live_item_id: ``live_session_items.id``.
+            team_id: Team on that item.
+            student_id: Roster id.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT 1 FROM live_group_members
+                WHERE live_item_id = ? AND team_id = ? AND student_id = ?
+                """,
+                (int(live_item_id), int(team_id), int(student_id)),
+            ).fetchone()
+        return row is not None
+
+    def live_group_member_ids(self, live_item_id: int, team_id: int) -> list[int]:
+        """MCK-627: roster ids with a membership row on one item's team.
+
+        Args:
+            live_item_id: ``live_session_items.id``.
+            team_id: Team on that item.
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT student_id FROM live_group_members
+                WHERE live_item_id = ? AND team_id = ?
+                ORDER BY student_id
+                """,
+                (int(live_item_id), int(team_id)),
+            ).fetchall()
+        return [int(row["student_id"]) for row in rows]
 
     def student_open_group_team_ids(
         self, session_id: int, student_id: int
@@ -53641,6 +53869,8 @@ class SchoolDB(LovesDB):
         class_id = int(ended["class_id"]) if ended and ended.get("class_id") is not None else None
         if class_id is not None:
             self._prune_stale_formative_drafts(class_id)
+            # MCK-627 E8: IT force-end and restarts drop team picks too.
+            self.purge_group_state_news(class_id)
         return ended
 
     def end_active_live_sessions_for_class(
@@ -55615,7 +55845,38 @@ class SchoolDB(LovesDB):
         finally:
             self._release_class_finish(int(class_id))
         self._prune_stale_formative_drafts(int(class_id))
+        self.purge_group_state_news(int(class_id))
         return result
+
+    def purge_group_state_news(self, class_id: int) -> int:
+        """Drop every ``group_state`` postcard for this class (MCK-627 E8).
+
+        They carry a team's picks and order by roster id. End, Quit and a
+        roster delete call this. Wire faults are logged, never raised.
+
+        Args:
+            class_id: Game-show class id.
+
+        Returns:
+            Rows deleted.
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id FROM live_class_sessions WHERE class_id = ?",
+                (int(class_id),),
+            ).fetchall()
+        session_ids = [int(row["id"]) for row in rows]
+        if not session_ids:
+            return 0
+        try:
+            from live_news_wire import log_for
+        except ImportError:
+            from lms.live_news_wire import log_for
+        try:
+            return log_for(self.data_dir).purge_kind(session_ids, "group_state")
+        except Exception:  # noqa: BLE001 - End must not fail on the tape
+            logger.warning("group_state purge failed class=%s", class_id)
+            return 0
 
     def _finish_live_class_claimed(
         self,
@@ -58369,7 +58630,20 @@ class SchoolDB(LovesDB):
     def _rendered_card_revision(
         self, session_id: int, student_id: int | None
     ) -> str:
-        """Hash what a parked card shows, not the row timestamps.
+        """Hash what a parked card shows (the ``card`` stamp field).
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            student_id: Roster id. ``None`` covers every response in the run.
+        """
+        return _card_revision_digest(
+            self._rendered_card_lines(int(session_id), student_id)
+        )
+
+    def _rendered_card_lines(
+        self, session_id: int, student_id: int | None
+    ) -> _CardRevisionLines:
+        """Hash inputs for what a parked card shows, not the row timestamps.
 
         A replaced answer keeps its row id. A prompt rewrite can leave
         ``updated_at`` alone. Points and board feedback have to move this
@@ -58422,14 +58696,17 @@ class SchoolDB(LovesDB):
                 """,
                 (sid,),
             ).fetchone()
-        parts = [
-            "r:" + str(responses["body"] if responses is not None else ""),
-            "p:" + str(prompt_row["body"] if prompt_row is not None else ""),
-        ]
-        parts.extend(
-            f"f:{row['run_key']}:{row['board_key']}:{row['digest']}" for row in feedback
+        return _CardRevisionLines(
+            responses="r:" + str(responses["body"] if responses is not None else ""),
+            prompts="p:" + str(prompt_row["body"] if prompt_row is not None else ""),
+            feedback=tuple(
+                (
+                    str(row["board_key"]),
+                    f"f:{row['run_key']}:{row['board_key']}:{row['digest']}",
+                )
+                for row in feedback
+            ),
         )
-        return hashlib.sha1("\n".join(parts).encode()).hexdigest()[:20]
 
     def _stamp_feedback_digests(
         self, session_id: int, student_id: int | None
@@ -58637,6 +58914,52 @@ class SchoolDB(LovesDB):
                 only their own presence. Omit it for the class-wide
                 token. An id that never joined keeps the class-wide token.
         """
+        return _combined_poll_stamp(
+            self._student_poll_stamp_fields(session_id, class_id, student_id)
+        )
+
+    def live_student_poll_stamp_segments(
+        self,
+        session_id: int,
+        class_id: int,
+        student_id: int | None = None,
+    ) -> PollStampSegments:
+        """The student poll stamp plus its class / group / self parts (MCK-629).
+
+        Same reads as ``live_student_poll_stamp``; ``combined`` is that
+        stamp. Nothing compares the parts yet.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            class_id: Game-show class id.
+            student_id: Roster id, or ``None`` for the class-wide token.
+        """
+        fields = self._student_poll_stamp_fields(session_id, class_id, student_id)
+        card_class, card_group, card_self = _card_revision_parts(fields["card"])
+        values = {**fields, "card": _card_revision_digest(fields["card"])}
+        return PollStampSegments(
+            class_part=_segment_token(
+                [*(values[name] for name in _POLL_STAMP_CLASS_FIELDS), card_class]
+            ),
+            group_part=_segment_token(
+                [*(values[name] for name in _POLL_STAMP_GROUP_FIELDS), card_group]
+            ),
+            self_part=_segment_token(
+                [*(values[name] for name in _POLL_STAMP_SELF_FIELDS), card_self]
+            ),
+            combined=_combined_poll_stamp(fields),
+        )
+
+    def _student_poll_stamp_fields(
+        self,
+        session_id: int,
+        class_id: int,
+        student_id: int | None,
+    ) -> dict[str, Any]:
+        """Every field of the student poll stamp, keyed by ``_POLL_STAMP_FIELDS``.
+
+        ``card`` is the raw ``_CardRevisionLines``; the caller hashes it.
+        """
         teacher = self.live_session_teacher_state_payload(session_id)
         seq = int(teacher.get("state_seq") or 0)
         celebrate = 1 if teacher.get("celebrate") else 0
@@ -58803,19 +59126,40 @@ class SchoolDB(LovesDB):
                 presence_rev = self._presence_stamp_token(int(session_id))
         # Ink lives in board_ops. It must not change this stamp, or every
         # stroke forces a full ``/state`` rebuild.
-        return (
-            f"{seq}:{prompt_max}:{prompt_active}:{active_n}:{item_n}:{save_n}:"
-            f"{item_max}:{response_max}:{group_vote_max}:{event_max}:"
-            f"{prompt_rev}:{item_rev}:{group_vote_rev}:{status}:{celebrate}:"
-            f"{group_response_rev}:{race_step_rev}:"
-            f"{self._session_timer_stamp_token(int(class_id))}:"
-            f"{self._google_slides_stamp_token(int(session_id))}:"
-            f"{self._rendered_card_revision(int(session_id), student_id)}:"
-            f"{self._mvp_voter_count(int(session_id))}:"
-            f"{self._active_media_stamp_token(int(session_id))}:"
-            f"{self._teacher_placement_stamp_token(int(session_id))}:"
-            f"{self._slides_json_stamp_token(int(session_id))}:{presence_rev}"
-        )
+        # Same call order as the old single f-string.
+        timer = self._session_timer_stamp_token(int(class_id))
+        google_slides = self._google_slides_stamp_token(int(session_id))
+        card = self._rendered_card_lines(int(session_id), student_id)
+        return {
+            "seq": seq,
+            "prompt_max": prompt_max,
+            "prompt_active": prompt_active,
+            "active_n": active_n,
+            "item_n": item_n,
+            "save_n": save_n,
+            "item_max": item_max,
+            "response_max": response_max,
+            "group_vote_max": group_vote_max,
+            "event_max": event_max,
+            "prompt_rev": prompt_rev,
+            "item_rev": item_rev,
+            "group_vote_rev": group_vote_rev,
+            "status": status,
+            "celebrate": celebrate,
+            "group_response_rev": group_response_rev,
+            "race_step_rev": race_step_rev,
+            "timer": timer,
+            "google_slides": google_slides,
+            "card": card,
+            "mvp": self._mvp_voter_count(int(session_id)),
+            "media": self._active_media_stamp_token(int(session_id)),
+            "placement": self._teacher_placement_stamp_token(int(session_id)),
+            "slides_json": self._slides_json_stamp_token(int(session_id)),
+            "presence": presence_rev,
+            "student_view": _student_view_stamp_token(
+                teacher.get("student_view"), teacher.get("question_views")
+            ),
+        }
 
     def _session_timer_stamp_token(self, class_id: int) -> str:
         """Stable SessionTimer token for the student ``/state`` stamp.
@@ -59028,8 +59372,16 @@ class SchoolDB(LovesDB):
         student_id: int | None = None,
         tally_touch: Any = None,
         engagement_rev: Any = None,
+        *,
+        parts: Any = None,
     ) -> dict[str, Any] | None:
         """Return a tiny payload when the student's seq and stamp still match.
+
+        MCK-627: a phone that applied pushes sends ``parts`` (its
+        ``class.group.self`` tokens, some swapped in from ``stamp_class`` /
+        ``stamp_group``). For a roster student, matching parts count as a
+        matching stamp. The parts cover every stamp field once, so equal
+        parts mean an equal stamp.
 
         A missing or closed Meet returns a stable ended body and does not
         call ``live_session_teacher_state_payload`` (that raises
@@ -59069,12 +59421,24 @@ class SchoolDB(LovesDB):
         try:
             teacher = self.live_session_teacher_state_payload(session_id)
             current_seq = int(teacher.get("state_seq") or 0)
-            current_stamp = self.live_student_poll_stamp(
-                session_id, class_id, student_id
-            )
+            with_parts = student_id not in (None, "") and bool(parts)
+            if with_parts:
+                segments = self.live_student_poll_stamp_segments(
+                    session_id, class_id, student_id
+                )
+                current_stamp = segments.combined
+            else:
+                current_stamp = self.live_student_poll_stamp(
+                    session_id, class_id, student_id
+                )
         except KeyError:
             return self._student_live_gone_payload(session_id)
-        if requested != current_seq or str(stamp) != current_stamp:
+        if requested != current_seq:
+            return None
+        if with_parts:
+            if str(parts) != stamp_parts_text(segments):
+                return None
+        elif str(stamp) != current_stamp:
             return None
         body: dict[str, Any] = {
             "ok": True,

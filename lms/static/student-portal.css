@@ -234,6 +234,17 @@ body.student-home .student-chrome-top {
   display: none !important;
 }
 
+/* MCK-627 M5: a slow resync keeps the frame; this is the only hint. */
+.student-home .live-updating {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted, #6b7280);
+}
+
+.student-home .live-updating[hidden] {
+  display: none;
+}
+
 .student-home .live-reconnect {
   display: flex;
   align-items: center;

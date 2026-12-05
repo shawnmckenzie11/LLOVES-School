@@ -75,14 +75,12 @@ class LoadSmokeGateTests(unittest.TestCase):
         )
         self.assertEqual(errors, [])
 
-    def test_state_rebuild_budget_is_team_plus_teacher(self) -> None:
-        """One tap may rebuild the team and the teacher, and no one else."""
-        self.assertEqual(self.mod.state_rebuild_budget(3), 4)
-        self.assertEqual(self.mod.state_rebuild_budget(5), 6)
-        self.assertFalse(self.mod.tap_over_budget(4, 3))
-        self.assertFalse(self.mod.tap_over_budget(6, 5))
-        self.assertTrue(self.mod.tap_over_budget(5, 3))
-        self.assertTrue(self.mod.tap_over_budget(31, 5))
+    def test_state_rebuild_budget_is_the_teacher_poll_only(self) -> None:
+        """MCK-627: a tap's push reaches the team, so only the teacher builds."""
+        self.assertEqual(self.mod.state_rebuild_budget(), 1)
+        self.assertFalse(self.mod.tap_over_budget(1))
+        self.assertTrue(self.mod.tap_over_budget(2))
+        self.assertTrue(self.mod.tap_over_budget(31))
 
     def test_gate_blocks_errors_p95_restarts_and_one_class(self) -> None:
         """Each Ops limit is its own failure, including p95 of exactly 250."""

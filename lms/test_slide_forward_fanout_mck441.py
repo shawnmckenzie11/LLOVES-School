@@ -142,6 +142,7 @@ class ForwardCheckFaultTests(unittest.TestCase):
                 # This phone's stored stamp no longer matches, so its next
                 # /state is a full rebuild, as if the Forward moved it.
                 phone["stamp"] = "stale-after-forward"
+                phone["parts"] = None  # MCK-627: a phone sends parts when it has them
 
         errors = self._run(hook)
         self.assertTrue(any("rebuilt" in e for e in errors), errors)

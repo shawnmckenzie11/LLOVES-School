@@ -22,6 +22,14 @@ import { mcResultsGraphHtml, numericResultsGraphHtml } from "/static/mc_results_
 import { compareQuestionPushOrder, questionPushLabel } from "/static/student_question_order.js";
 import { cardOwnsLivePrompt } from "/static/live_prompt_once.js";
 import { liveTiming } from "/static/live_timing.js";
+import {
+  SNAPSHOT_KINDS,
+  createPushCounts,
+  createStampChain,
+  groupStateDecision,
+  postcardHandling,
+  revealWaitsForServerScore,
+} from "/static/live_push_apply.js";
 import { applyLivePrefetch, clearLiveQuestionHttpCache, fetchLivePrefetchCards, registerLiveCacheClearOnUnload } from "/static/live_prefetch.js";
 import {
   registerLiveSubmitRefreshAfterImageGate,
@@ -700,6 +708,21 @@ let studentStaleHideTimer = 0;
 let studentLastFreshFrameAt = 0;
 /** News-driven /state. Pending copy says Catching up… and does not reload. */
 let studentNewsFetch = false;
+// MCK-627: postcards that carry the change. The chain decides when a
+// pushed stamp part may replace this phone's; counts are per kind.
+const stampChain = createStampChain();
+const pushCounts = createPushCounts();
+window.__llovesPushCounts = pushCounts;
+window.__llovesStampChain = stampChain;
+/** @type {Map<number, number>} item id -> newest applied group_rev */
+const groupRevs = new Map();
+/** @type {Set<number>} items with a team tap POST in flight */
+const groupTapsInFlight = new Set();
+/** @type {Map<number, any>} newest group_state held while that POST is out */
+const groupBuffered = new Map();
+/** @type {Set<string>} items closed by a push; late pushes never reopen them */
+const pushClosedItems = new Set();
+let studentResyncLabelTimer = 0;
 /** Quiet retries after a pushed-question ``/state`` was shed. Not the 20s net. */
 let studentNewsTries = 0;
 /** One jittered full snapshot after a push card. A second postcard waits. */
@@ -4842,6 +4865,7 @@ function applyGroupSubmitFloors(payload) {
 async function postGroupFlow(card, path, body) {
   const itemId = Number(card.dataset.liveCardId) || 0;
   if (!itemId) return;
+  groupTapsInFlight.add(itemId);
   // MCK-184: whatever happens below (lost reply, bad JSON, a paint that
   // throws), this phone must not keep the greyed-out buttons. The finally
   // repaints from what we have and asks the server once for the truth.
@@ -4876,6 +4900,18 @@ async function postGroupFlow(card, path, body) {
         }
       }
     }
+    // MCK-627: the reply is the team card at ``group_rev``. When its stamp
+    // part swaps in, the tap needs no /state to heal.
+    const replyRev = Number(data.group_rev) || 0;
+    if (replyRev) {
+      groupRevs.set(itemId, Math.max(groupRevs.get(itemId) || 0, replyRev));
+      if (!data.stamp_group || stampChain.swap("g", data.stamp_group) !== "gap") {
+        skipResync = true;
+        pushCounts.applied("group_tap_reply");
+      } else {
+        pushCounts.fallback("group_tap_reply", "chain_gap");
+      }
+    }
     const lockedNow = Boolean(
       data.locked || data.group_submit?.race?.locked || data.group_submit?.submitted
     );
@@ -4892,11 +4928,16 @@ async function postGroupFlow(card, path, body) {
       groupFlowNotes.set(itemId, draftFailureNote(res ? res.status : 0, data.error));
     }
   } finally {
+    groupTapsInFlight.delete(itemId);
+    const held = groupBuffered.get(itemId);
+    groupBuffered.delete(itemId);
     try {
       if (lastStudentPayload) paintLifecycleQuestionStack(lastStudentPayload);
     } finally {
       reenableTurnButtons(itemId);
       if (!skipResync) queueGroupFlowResync();
+      // A teammate's newer card that landed while this tap was out.
+      if (held) applyGroupStatePush(held);
     }
   }
 }
@@ -5483,7 +5524,53 @@ function paintAnsweredStackChrome(stackItems, sessionAll, payload) {
   }
 }
 
+/**
+ * MCK-627 M3: a repaint (a resync, a pushed card) keeps the field the
+ * student is typing in focused, with the caret where it was.
+ * @param {any} payload
+ */
 function paintLifecycleQuestionStack(payload) {
+  const active = document.activeElement;
+  const card = active instanceof HTMLElement ? active.closest(".student-live-card") : null;
+  const keep =
+    card instanceof HTMLElement && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)
+      ? {
+          id: card.getAttribute("data-live-card-id") || "",
+          index: [...card.querySelectorAll("input, textarea")].indexOf(active),
+          start: safeSelection(active, "selectionStart"),
+          end: safeSelection(active, "selectionEnd"),
+        }
+      : null;
+  paintLifecycleQuestionStackBody(payload);
+  if (!keep || !keep.id || keep.index < 0 || document.activeElement === active) return;
+  const next = document.querySelector(`.student-live-card[data-live-card-id="${CSS.escape(keep.id)}"]`);
+  const field = next ? next.querySelectorAll("input, textarea")[keep.index] : null;
+  if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) || field.disabled) return;
+  field.focus({ preventScroll: true });
+  if (keep.start != null && keep.end != null) {
+    try {
+      field.setSelectionRange(keep.start, keep.end);
+    } catch (_err) {
+      // number inputs do not take a selection
+    }
+  }
+}
+
+/**
+ * Read a selection offset; number inputs throw.
+ * @param {HTMLInputElement | HTMLTextAreaElement} field
+ * @param {"selectionStart" | "selectionEnd"} key
+ * @returns {number | null}
+ */
+function safeSelection(field, key) {
+  try {
+    return field[key];
+  } catch (_err) {
+    return null;
+  }
+}
+
+function paintLifecycleQuestionStackBody(payload) {
   if (!liveQuestionStack) return;
   if (studentCelebrateOnly(payload)) {
     liveQuestionStack.hidden = true;
@@ -8152,6 +8239,13 @@ function ensureStudentNewsWire(sessionId) {
   if (studentNewsWire) studentNewsWire.stop();
   studentNewsWire = connectLiveNewsWire(sid, {
     onNews(event) {
+      // MCK-627: a fresh stream replays the ring. A postcard this screen
+      // already holds (at or below the last /state's tip) is not painted
+      // again. Ids arrive in order, so each one moves the floor up.
+      const replayed =
+        SNAPSHOT_KINDS.has(String(event?.type || "")) && stampChain.isCovered(event?.news_id);
+      stampChain.noteApplied(event?.news_id);
+      if (replayed) return;
       if (event && event.type === "google_slide") {
         if (!slidesImportFeature) return;
         applyStudentGoogleSlide({
@@ -8197,18 +8291,30 @@ function ensureStudentNewsWire(sessionId) {
         if (boardFeature) kickStudentBoardDelta(true);
         return;
       }
+      if (event && event.type === "group_state") {
+        applyGroupStatePush(event);
+        return;
+      }
       if (event && event.type === "results_view") {
-        applyResultsView(event);
+        applyResultsViewPush(event);
         return;
       }
       if (event && event.type === "surface_show") {
+        // Show/hide is a class stamp field. A whole-surface postcard carries
+        // the class part; one question's hide does not, so that phone
+        // rebuilds on its next poll and a missed hide never sticks.
         applySurfaceShow(event);
+        pushCounts.applied("surface_show");
+        swapClassPartOrRefetch(event);
         return;
       }
       // The postcard already has the stem. Full /state is spread so one
       // push does not rebuild every phone in the same instant (MCK-283).
       if (event && event.type === "prompt" && event.card) {
-        applyPushedQuestionCard(event.card);
+        if (!pushClosedItems.has(String(event.card.item_id || ""))) {
+          applyPushedQuestionCard(event.card);
+        }
+        noteNewsRefetch("prompt");
         scheduleNewsState();
         return;
       }
@@ -8222,16 +8328,187 @@ function ensureStudentNewsWire(sessionId) {
         spread === "active_media" ||
         spread === "flags"
       ) {
+        noteNewsRefetch(spread);
         scheduleNewsState();
         return;
       }
+      pushCounts.fallback(spread, postcardHandling(spread));
+      stampChain.markRefetch();
       studentNewsFetch = true;
       void tick();
     },
+    onHello(event) {
+      if (Number(event?.resync) === 1) {
+        // Postcards after this tab's last id were pruned: one full reload.
+        stampChain.breakContinuity();
+        lastPollStamp = "";
+        noteNewsRefetch("hello", true);
+        scheduleNewsState();
+        return;
+      }
+      if (Number(event?.resume) !== 1) stampChain.freshStream(event?.floor);
+    },
     onBusy() {
+      stampChain.breakContinuity();
       setStudentReconnectBanner(true);
     },
   });
+}
+
+/**
+ * Count a postcard that cannot paint by itself; the caller schedules
+ * one jittered /state.
+ * @param {string} kind Postcard type, for the per-kind fallback count.
+ * @param {boolean} [resync] Show "Updating…" if it takes over ~2 s.
+ */
+function noteNewsRefetch(kind, resync = false) {
+  pushCounts.fallback(kind, resync ? "refetch:ring_gap_resync" : postcardHandling(kind));
+  stampChain.markRefetch();
+  if (resync) armStudentResyncLabel();
+}
+
+/**
+ * MCK-627 M5: a resync keeps the last frame and inputs live. Past ~2 s a
+ * muted "Updating…" sits by the class header until a /state lands.
+ */
+function armStudentResyncLabel() {
+  if (studentResyncLabelTimer) return;
+  studentResyncLabelTimer = window.setTimeout(() => {
+    studentResyncLabelTimer = 0;
+    const el = document.getElementById("student-updating");
+    if (el instanceof HTMLElement) el.hidden = false;
+  }, 2000);
+}
+
+function hideStudentResyncLabel() {
+  if (studentResyncLabelTimer) window.clearTimeout(studentResyncLabelTimer);
+  studentResyncLabelTimer = 0;
+  const el = document.getElementById("student-updating");
+  if (el instanceof HTMLElement) el.hidden = true;
+}
+
+/**
+ * Forget push-closed items the server shows open again (a re-publish).
+ * @param {any} data Full /state payload.
+ */
+function noteFullStateItems(data) {
+  const rows = Array.isArray(data?.active_questions) ? data.active_questions : [];
+  for (const row of rows) {
+    if (String(row?.status || "") === "active") pushClosedItems.delete(String(row?.id || ""));
+  }
+}
+
+/**
+ * Lifecycle row for one item id on this phone, or null.
+ * @param {number} itemId
+ * @returns {any}
+ */
+function studentLifecycleRow(itemId) {
+  if (!lastStudentPayload) return null;
+  for (const pool of [lastStudentPayload.active_questions, lastStudentPayload.live_items, lastStudentPayload.closed_results]) {
+    if (!Array.isArray(pool)) continue;
+    const row = pool.find((r) => Number(r?.id) === Number(itemId));
+    if (row) return row;
+  }
+  return null;
+}
+
+/**
+ * Paint one team's card from ``group_state`` (MCK-627). The card was
+ * built and projected by the server for this student; the phone only
+ * places it, never computes it.
+ * @param {any} event
+ */
+function applyGroupStatePush(event) {
+  const itemId = Number(event?.item_id) || 0;
+  const decision = groupStateDecision(event, {
+    row: studentLifecycleRow(itemId),
+    closed: pushClosedItems.has(String(itemId)),
+    lastRev: groupRevs.get(itemId) || 0,
+    inflight: groupTapsInFlight.has(itemId),
+  });
+  if (decision === "buffer") {
+    const held = groupBuffered.get(itemId);
+    if (!held || Number(held.group_rev) < Number(event.group_rev)) groupBuffered.set(itemId, event);
+    return;
+  }
+  if (decision.startsWith("ignore:")) {
+    pushCounts.fallback("group_state", decision);
+    return;
+  }
+  if (decision.startsWith("refetch:")) {
+    pushCounts.fallback("group_state", decision);
+    stampChain.markRefetch();
+    scheduleNewsState();
+    return;
+  }
+  paintGroupCard(itemId, event.card, Number(event.group_rev) || 0);
+  pushCounts.applied("group_state");
+  if (event.stamp_group && stampChain.swap("g", event.stamp_group) === "gap") {
+    // This phone missed a team postcard: one refetch.
+    pushCounts.fallback("group_state", "chain_gap");
+    stampChain.markRefetch();
+    scheduleNewsState();
+  }
+}
+
+/**
+ * Place a server-built ``group_submit`` card on the row and repaint.
+ * @param {number} itemId
+ * @param {any} card
+ * @param {number} rev
+ */
+function paintGroupCard(itemId, card, rev) {
+  if (!lastStudentPayload) return;
+  for (const pool of [lastStudentPayload.active_questions, lastStudentPayload.live_items]) {
+    if (!Array.isArray(pool)) continue;
+    const row = pool.find((r) => Number(r?.id) === itemId);
+    if (row) {
+      row.group_submit = mergeGroupSubmitState(row.group_submit, card);
+      rememberGroupSubmitFloor(itemId, row.group_submit);
+    }
+  }
+  if (rev) groupRevs.set(itemId, Math.max(groupRevs.get(itemId) || 0, rev));
+  paintLifecycleQuestionStack(lastStudentPayload);
+}
+
+/**
+ * Close, Show answer, order, or Minimize from the push (MCK-627).
+ * A reveal that moves this phone's own score waits for one jittered
+ * /state, so class tallies never show before the server's own score.
+ * @param {any} event
+ */
+function applyResultsViewPush(event) {
+  const itemId = String(event?.item_id || "");
+  const row = studentLifecycleRow(Number(itemId));
+  if (revealWaitsForServerScore(row, event)) {
+    if (Number(event.closed) === 1) {
+      // Close still locks this instant (MCK-615); the reveal waits.
+      pushClosedItems.add(itemId);
+      applyResultsView({ ...event, reveal: 0, answer: "" });
+    }
+    pushCounts.fallback("results_view", "reveal_own_score_from_server");
+    stampChain.markRefetch();
+    scheduleNewsState();
+    return;
+  }
+  if (Number(event?.closed) === 1) pushClosedItems.add(itemId);
+  applyResultsView(event);
+  pushCounts.applied("results_view");
+  swapClassPartOrRefetch(event);
+}
+
+/**
+ * Swap the class stamp part a painted postcard carries. If this phone
+ * does not hold the part it replaces (a missed postcard), one jittered
+ * /state instead.
+ * @param {any} event ``results_view`` or ``surface_show``.
+ */
+function swapClassPartOrRefetch(event) {
+  if (!event?.stamp_class || stampChain.swap("c", event.stamp_class) !== "gap") return;
+  pushCounts.fallback(String(event.type || ""), "chain_gap");
+  stampChain.markRefetch();
+  scheduleNewsState();
 }
 
 /**
@@ -8391,7 +8668,10 @@ async function tick() {
   try {
     const params = new URLSearchParams();
     if (lastStateSeq >= 0) params.set("seq", String(lastStateSeq));
-    if (lastPollStamp) params.set("stamp", lastPollStamp);
+    const stampFields = stampChain.pollFields(lastPollStamp, Date.now());
+    if (stampFields.stamp) params.set("stamp", stampFields.stamp);
+    if (stampFields.parts) params.set("parts", stampFields.parts);
+    if (stampFields.valve) pushCounts.fallback("valve", "valve_180s");
     if (lastPrefetchCh) params.set("prefetch_ch", lastPrefetchCh);
     if (lastTallyTouch) params.set("tally_touch", lastTallyTouch);
     if (lastSlideRev != null) params.set("slide_rev", String(lastSlideRev));
@@ -8452,10 +8732,12 @@ async function tick() {
       setStudentReconnectBanner(false);
       return;
     }
+    hideStudentResyncLabel();
     if (data.unchanged) {
       studentQuiet.quiet();
       studentNewsTries = 0;
       if (data.stamp) lastPollStamp = String(data.stamp);
+      stampChain.noteState(data.stamp_parts, newsStreamOpen(studentNewsWire), Date.now(), false, data.news_tip);
       if (data.engagement_rev != null) adoptPolledEngagementRev(data);
       if (data.prefetch_ch) void maybeRefreshLivePrefetch(String(data.prefetch_ch));
       if (data.state_seq != null) lastStateSeq = Number(data.state_seq);
@@ -8500,6 +8782,8 @@ async function tick() {
       return;
     }
     if (data.stamp) lastPollStamp = String(data.stamp);
+    stampChain.noteState(data.stamp_parts, newsStreamOpen(studentNewsWire), Date.now(), true, data.news_tip);
+    noteFullStateItems(data);
     if (data.engagement_rev != null) adoptPolledEngagementRev(data);
     if (data.tally_touch != null) lastTallyTouch = String(data.tally_touch);
     seedTallyTouchOptIn(data);
