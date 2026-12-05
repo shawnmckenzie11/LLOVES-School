@@ -475,7 +475,7 @@ def build_weekly_report(
         label = format_engagement_level(level, cfg)
         explanation = (
             f"{evidence} logged signal(s) this week, pooled across "
-            f"{len(runs)} class(es)."
+            f"{len(runs)} lesson(s)."
         )
     else:
         label = _STATUS_LABELS[status]
@@ -485,7 +485,7 @@ def build_weekly_report(
                 f"evidence floor ({floor}), so no level is suggested."
             ),
             STATUS_NOT_ENGAGED: "No live attendance and no catch-up work this week.",
-            STATUS_NOT_OFFERED: "No questions were offered while you were present.",
+            STATUS_NOT_OFFERED: "No questions were offered while the student was present.",
         }[status]
 
     keyed = {"mc": 0, "numeric": 0, "rank": 0}
