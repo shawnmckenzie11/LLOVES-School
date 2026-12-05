@@ -16276,6 +16276,8 @@ class SchoolDB(LovesDB):
                     (int(row["id"]),),
                 )
             self.conn.commit()
+        if pending_rows:
+            self._note_class_build_write(class_id=int(class_id))
         if postgres_ink:
             boards = getattr(self, "boards", None)
             if boards is not None:
@@ -17709,6 +17711,8 @@ class SchoolDB(LovesDB):
                     (prompt_id,),
                 )
             self.conn.commit()
+        if drop_ids:
+            self._note_class_build_write(session_id=int(session_id))
         self.clear_active_live_prompt(session_id)
 
     def _require_deck_copy_sibling(
@@ -18892,6 +18896,7 @@ class SchoolDB(LovesDB):
                     (now, int(item["id"])),
                 )
                 self.conn.commit()
+        self._note_class_build_write(class_id=int(class_id))
         self._sync_playlist_change(int(class_id), str(module or ""), str(slot or ""))
 
     def _apply_moved_playlist_item_to_session(
@@ -24491,6 +24496,7 @@ class SchoolDB(LovesDB):
                 "DELETE FROM live_session_items WHERE id = ?",
                 (int(loser["id"]),),
             )
+            self._note_class_build_write(session_id=int(saved["live_session_id"]))
             loser_key = str(loser["placement_key"] or "")
             loser_item = str(loser["item_id"] or "")
             mapped_key = existing_by_key.get(loser_key)
@@ -25753,7 +25759,8 @@ class SchoolDB(LovesDB):
         """Drop the publish-race marker once the item is active."""
         with self._rank_order_txn():
             row = self.conn.execute(
-                "SELECT item_json FROM live_session_items WHERE id = ? AND status = 'active'",
+                "SELECT live_session_id, item_json FROM live_session_items"
+                " WHERE id = ? AND status = 'active'",
                 (int(live_item_id),),
             ).fetchone()
             raw = str(row["item_json"] or "") if row is not None else ""
@@ -25770,6 +25777,8 @@ class SchoolDB(LovesDB):
                 "UPDATE live_session_items SET item_json = ? WHERE id = ?",
                 (json.dumps(question), int(live_item_id)),
             )
+        # No updated_at moves here, so the class build needs the hook.
+        self._note_class_build_write(session_id=int(row["live_session_id"]))
 
     def _keep_stored_rank_order_unlocked(
         self, session_id: int, placement_key: str, question: dict[str, Any]
@@ -27017,6 +27026,19 @@ class SchoolDB(LovesDB):
         now = _now()
         live_item_id = int(item["id"])
         with self._lock:
+            # MCK-628: a teammate already on the row writes nothing, so a
+            # steady poll keeps the class build cached.
+            on_row = self.conn.execute(
+                """
+                SELECT 1 FROM live_group_members AS m
+                JOIN live_group_responses AS r
+                  ON r.live_item_id = m.live_item_id AND r.team_id = m.team_id
+                WHERE m.live_item_id = ? AND m.team_id = ? AND m.student_id = ?
+                """,
+                (live_item_id, int(team_id), int(student_id)),
+            ).fetchone()
+            if on_row is not None:
+                return
             self.conn.execute(
                 """
                 INSERT INTO live_group_responses (
@@ -53593,6 +53615,7 @@ class SchoolDB(LovesDB):
         Args:
             session_id: ``live_class_sessions.id``.
         """
+        self._note_class_build_write(session_id=int(session_id))
         with self._lock:  # re-entrant; the caller already holds it
             self._delete_live_board_feedback(int(session_id))
             item_rows = self.conn.execute(
@@ -56088,6 +56111,7 @@ class SchoolDB(LovesDB):
             logger.exception("live class %s team lock restore failed", class_id)
             return False
         if restored is not None:
+            self._note_class_build_write(class_id=int(class_id))
             active = self.get_active_live_session_for_class(int(class_id))
             if active is not None:
                 try:
@@ -60221,6 +60245,16 @@ class SchoolDB(LovesDB):
             session_id=session_id,
             mark_dirty=False,
         )
+
+    def _note_class_build_write(
+        self, *, class_id: int | None = None, session_id: int | None = None
+    ) -> None:
+        """Drop this worker's class build after a write that moves no stamp field.
+
+        MCK-628 (ELC 11): hooks are the fast path; other workers see the
+        write through the DB-derived key or within the 1 s TTL.
+        """
+        note_student_shared_cache_write(class_id=class_id, session_id=session_id)
 
     def _note_student_shared_cache_write(self, session_id: int) -> None:
         """Drop shared LRU rows after a poll-path side effect (MCK-594)."""
