@@ -4667,12 +4667,6 @@ body.staff-shell .ap-att-readonly .ap-att-row {
   cursor: default;
   pointer-events: none;
 }
-body.staff-shell .ap-att-readonly .ap-att-plus {
-  pointer-events: auto;
-  cursor: pointer;
-  position: relative;
-  z-index: 1;
-}
 body.staff-shell .ap-att-row.is-late .ap-att-check {
   color: #b45309;
   font-weight: 700;
@@ -5477,29 +5471,67 @@ body.staff-shell .track-live-root .ap-att-mood {
   font-size: 1.15rem;
   justify-self: end;
 }
-body.staff-shell .track-live-root .ap-att-plus {
-  justify-self: end;
-  min-width: 2.4rem;
-  min-height: 1.7rem;
-  padding: 0.1rem 0.35rem;
-  font-size: 0.78rem;
-  font-weight: 750;
-  line-height: 1;
+/* MCK-610: name, one column per closed question, Course, Participation, Score.
+   The wrapper scrolls both axes; Course, Part. and Score stick to the right. */
+body.staff-shell #class-list-pane .ap-att-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
 }
 body.staff-shell #class-list-pane .ap-att-cols,
 body.staff-shell #class-list-pane .ap-att-row {
   display: grid;
-  grid-template-columns: 1.25rem minmax(4.5rem, 1fr) 2.4rem 2.2rem auto;
-  gap: 0.25rem 0.4rem;
+  grid-template-columns:
+    1.1rem minmax(3.6rem, 1fr) repeat(var(--ap-q-n, 0), 1.15rem)
+    2.4rem 2.2rem 2rem;
+  gap: 0.25rem 0.2rem;
   align-items: baseline;
-}
-body.staff-shell #class-list-pane .ap-att-cols[data-show-team="1"],
-body.staff-shell #class-list-pane .ap-att-list[data-show-team="1"] .ap-att-row,
-body.staff-shell #class-list-pane #ap-att-list[data-show-team="1"] .ap-att-row {
-  grid-template-columns: 1.25rem minmax(4.5rem, 1fr) 2.4rem 2.2rem auto;
+  min-width: calc(12.4rem + var(--ap-q-n, 0) * 1.35rem);
+  padding-right: 0;
 }
 body.staff-shell #class-list-pane .ap-att-cols {
-  padding: 0 0.15rem 0.2rem;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f8fafc;
+}
+body.staff-shell #class-list-pane .ap-att-course,
+body.staff-shell #class-list-pane .ap-att-col-course,
+body.staff-shell #class-list-pane .ap-att-part,
+body.staff-shell #class-list-pane .ap-att-col-part,
+body.staff-shell #class-list-pane .ap-att-score,
+body.staff-shell #class-list-pane .ap-att-col-score {
+  position: sticky;
+  z-index: 2;
+  background: #f8fafc;
+  box-shadow: -0.2rem 0 0 #f8fafc;
+}
+body.staff-shell #class-list-pane .ap-att-score,
+body.staff-shell #class-list-pane .ap-att-col-score { right: 0; }
+body.staff-shell #class-list-pane .ap-att-part,
+body.staff-shell #class-list-pane .ap-att-col-part { right: 2.2rem; }
+body.staff-shell #class-list-pane .ap-att-course,
+body.staff-shell #class-list-pane .ap-att-col-course { right: 4.6rem; }
+body.staff-shell #class-list-pane .ap-att-part,
+body.staff-shell #class-list-pane .ap-att-col-part {
+  text-align: left;
+}
+body.staff-shell #class-list-pane .ap-att-score,
+body.staff-shell #class-list-pane .ap-att-col-score,
+body.staff-shell #class-list-pane .ap-att-col-course {
+  text-align: right;
+}
+body.staff-shell #class-list-pane .ap-att-q,
+body.staff-shell #class-list-pane .ap-att-col-q {
+  text-align: center;
+  font-size: 0.72rem;
+}
+body.staff-shell #class-list-pane .ap-att-q.is-right { color: #0f766e; font-weight: 700; }
+body.staff-shell #class-list-pane .ap-att-q.is-wrong { color: #b91c1c; font-weight: 700; }
+body.staff-shell #class-list-pane .ap-att-q.is-in { color: #475569; }
+body.staff-shell #class-list-pane .ap-att-q.is-missed { color: #94a3b8; }
+body.staff-shell #class-list-pane .ap-att-cols {
+  padding: 0 0 0.2rem 0.15rem;
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.02em;
@@ -5513,7 +5545,8 @@ body.staff-shell #class-list-pane .ap-att-cols[data-show-team="0"] .ap-att-col-t
   display: none;
 }
 body.staff-shell #class-list-pane .ap-att-course,
-body.staff-shell #class-list-pane .ap-att-game,
+body.staff-shell #class-list-pane .ap-att-part,
+body.staff-shell #class-list-pane .ap-att-score,
 body.staff-shell #class-list-pane .ap-att-team {
   font-size: 0.78rem;
   font-variant-numeric: tabular-nums;
@@ -5576,16 +5609,15 @@ body.staff-shell #class-list-pane .ap-guest-on-chip {
 body.staff-shell #class-list-pane #ap-att-list {
   display: flex;
   flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
+  flex: 0 0 auto;
+  overflow: visible;
   gap: 0;
 }
 body.staff-shell #class-list-pane .ap-att-readonly .ap-att-row,
 body.staff-shell #class-list-pane .ap-att-row {
   min-height: 1.35rem;
   margin: 0;
-  padding: 0.05rem 0.2rem;
+  padding: 0.05rem 0 0.05rem 0.2rem;
   border: 0;
   border-radius: 0;
   border-bottom: 1px solid #e2e8f0;
@@ -5605,22 +5637,17 @@ body.staff-shell #class-list-pane .ap-att-name {
   text-overflow: ellipsis;
 }
 body.staff-shell #class-list-pane .ap-att-course,
-body.staff-shell #class-list-pane .ap-att-game,
+body.staff-shell #class-list-pane .ap-att-part,
+body.staff-shell #class-list-pane .ap-att-score,
 body.staff-shell #class-list-pane .ap-att-team {
   font-size: 0.72rem;
-}
-body.staff-shell #class-list-pane .ap-att-plus {
-  min-width: 1.55rem;
-  min-height: 1.15rem;
-  padding: 0 0.15rem;
-  font-size: 0.68rem;
 }
 body.staff-shell #class-list-pane .ap-att-check {
   font-size: 0.72rem;
   line-height: 1;
 }
 body.staff-shell #class-list-pane .ap-att-cols {
-  padding: 0 0.2rem 0.08rem;
+  padding: 0 0 0.08rem 0.2rem;
   font-size: 0.62rem;
 }
 body.staff-shell .ap-choice-stack {

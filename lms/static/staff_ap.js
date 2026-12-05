@@ -205,6 +205,16 @@ let openProfilesDoc = null;
 let openProfilesLoadPromise = null;
 
 let overlayState = null;
+
+/**
+ * MCK-610: the read-only live Explore grid behind the Class List. One fetch
+ * when a question closes and when the drawer opens, never from the /state poll.
+ * @type {{sig: string | null, questions: any[], byId: Map<number, any>}}
+ */
+let classListGrid = { sig: null, questions: [], byId: new Map() };
+let classListGridBusy = false;
+let classListGridAgain = false;
+
 let pendingAction = null;
 let logContext = null;
 let lastAssignMode = "";
@@ -1970,6 +1980,7 @@ $("live-hide-key-btn")?.addEventListener("click", () => {
     /* storage off: the toggle simply does not stick */
   }
   applyHideKey();
+  renderAttendanceList();
 });
 applyHideKey();
 
@@ -6510,6 +6521,7 @@ function adoptLiveItemsSnapshot(items) {
   const before = surfaceStatusSignature();
   lastLiveItems = absorbSaveToCardSnapshot(items);
   if (surfaceStatusSignature() !== before) paintSurfacePublishing();
+  void syncClassListGrid();
 }
 
 /**
@@ -6992,7 +7004,6 @@ function paintLiveQuestionCards() {
               .join("")}</ol>`
           : "";
       const answerKey = item.correct_answer ?? card.correct_answer;
-      const hasAnswerKey = liveQuestionHasSingularKey(card);
       const promptId = Number(card.prompt_id) || 0;
       const liveItemId = Number(card.live_item_id || card.id) || 0;
       // MCK-261: this render map is its own function. The merge map's
@@ -7214,19 +7225,6 @@ function paintLiveQuestionCards() {
         liveVotablePill(item, card) && answered > 0 && liveItemId
           ? `<button type="button" class="secondary live-q-btn" data-start-vote="${liveItemId}">Start a vote</button>`
           : "";
-      const pointsButton =
-        (card.response_mode === "group_consensus" || groupChrome) &&
-        !liveGroupMcKeepsResponsePoints(item, card, hasAnswerKey)
-          ? ""
-          : `<button type="button" class="secondary live-q-btn" data-view-responses="${promptId}" data-question-title="${escapeHtml(
-              item.title || item.text || card.text
-            )}" data-question-type="${escapeHtml(item.type || card.type || "poll")}" data-has-answer-key="${
-              hasAnswerKey ? "1" : ""
-            }" data-live-points="${escapeHtml(
-              start.live_points == null ? "" : start.live_points
-            )}" ${
-              promptId ? "" : "disabled"
-            }>Responses &amp; points</button>`;
       const playlistItemId = resolvePlaylistItemId(card, item);
       const questionLabel = String(
         item.title || item.text || item.prompt || card.text || "This question"
@@ -7272,7 +7270,7 @@ function paintLiveQuestionCards() {
             groupOptsHtml: groupOpts,
             publishHtml: publish,
             revealHtml,
-            pointsHtml: `${startVoteButton}${pointsButton}`,
+            pointsHtml: startVoteButton,
             minimizeHtml,
             closeHtml,
             relocateHtml: relocateButton,
@@ -7606,11 +7604,6 @@ function groupConsensusResultsHtml(result, revealed, liveItemId) {
     return `<div class="live-consensus-teams" data-group-results="${hostId}" data-group-seq="${seq}"></div>`;
   }
   const consensusItem = result?.item || {};
-  const keyedMc = liveGroupMcKeepsResponsePoints(
-    consensusItem.item || consensusItem,
-    consensusItem,
-    liveQuestionHasSingularKey(consensusItem)
-  );
   const showAnswers = Boolean(revealed) || Boolean(result?.answers_revealed);
   const mask = questionsMaskStudentDetail();
   return `<div class="live-consensus-teams" data-group-results="${hostId}" data-group-seq="${seq}">${teams
@@ -7636,12 +7629,6 @@ function groupConsensusResultsHtml(result, revealed, liveItemId) {
               groupAnswerLabel(team.final_answer)
             )}</p>`
           : "";
-      const award =
-        submitted && !keyedMc
-          ? `<button type="button" data-award-consensus="${Number(
-              result?.item?.id || hostId
-            )}" data-team-id="${Number(team.team_id)}">+1 team</button>`
-          : "";
       const quietStrip = quietMemberStripHtml(team.quiet_dots);
       const teamLabel = maskedGroupLabel(index, team.team_name);
       return `<article class="live-consensus-team is-${escapeHtml(status)}">
@@ -7655,7 +7642,6 @@ function groupConsensusResultsHtml(result, revealed, liveItemId) {
         ${quietStrip}
         ${questionWaitHtml(team.question_waits, liveItemId, team.team_id)}
         ${answer}
-        ${award}
         ${inspect}
       </article>`;
     })
@@ -8107,22 +8093,6 @@ async function persistRankRace(liveItemId, on) {
 }
 
 /**
- * Award one point to every current member of a finalized team.
- * @param {number} liveItemId
- * @param {number} teamId
- */
-async function awardLifecycleTeam(liveItemId, teamId) {
-  const sessionId = liveSessionId || readLiveSessionId();
-  if (!sessionId || !liveItemId || !teamId) return;
-  await api(`/api/live-sessions/${sessionId}/items/${liveItemId}/points`, {
-    method: "POST",
-    body: JSON.stringify({ team_id: teamId, amount: 1 }),
-  });
-  await refreshLifecycleResults();
-  renderAttendanceList();
-}
-
-/**
  * Refresh result summaries for current-stage active and closed questions.
  */
 async function refreshLifecycleResults() {
@@ -8394,22 +8364,6 @@ function paintQuestionResponses(responses, keepTicks) {
   }
   host.innerHTML =
     chunks.join("") || `<p class="hint compact">No responses yet.</p>`;
-}
-
-/**
- * Keyed group multiple choice still uses Responses and points.
- *
- * Group submit and group consensus hide that control. A multiple-choice
- * card with one answer key is the exception, on every course: after Close
- * or Reveal the teacher uses the same award dialog as an individual question.
- *
- * @param {any} item
- * @param {any} card
- * @param {boolean} hasAnswerKey
- * @returns {boolean}
- */
-function liveGroupMcKeepsResponsePoints(item, card, hasAnswerKey) {
-  return Boolean(hasAnswerKey) && liveQuestionIsMultipleChoice(item, card);
 }
 
 /**
@@ -11877,6 +11831,104 @@ function classListRosterOrder(students) {
 }
 
 /**
+ * Ids of closed lifecycle items. The grid refetches only when this moves.
+ * @returns {string}
+ */
+function classListGridSignature() {
+  return lastLiveItems
+    .filter((row) => String(row?.status || "") === "closed")
+    .map((row) => Number(row.id) || 0)
+    .sort((a, b) => a - b)
+    .join(",");
+}
+
+/**
+ * Fetch the live grid when the Class List is open and a question closed
+ * since the last fetch (or when forced, as on drawer open).
+ * @param {boolean} [force]
+ */
+async function syncClassListGrid(force = false) {
+  const sessionId = liveSessionId || readLiveSessionId();
+  if (!sessionId || !classListIsOpen()) return;
+  const sig = classListGridSignature();
+  if (!force && sig === classListGrid.sig) return;
+  if (classListGridBusy) {
+    classListGridAgain = true;
+    return;
+  }
+  classListGridBusy = true;
+  try {
+    const grid = await api(`/api/live-sessions/${sessionId}/class-list-grid`);
+    classListGrid = {
+      sig,
+      questions: Array.isArray(grid?.questions) ? grid.questions : [],
+      byId: new Map((grid?.students || []).map((row) => [Number(row.student_id), row])),
+    };
+    renderAttendanceList();
+  } catch (_err) {
+    /* The list keeps its last grid until the next close or open. */
+  } finally {
+    classListGridBusy = false;
+    if (classListGridAgain) {
+      classListGridAgain = false;
+      void syncClassListGrid();
+    }
+  }
+}
+
+/**
+ * @param {{n?: number, of?: number} | undefined} part
+ * @returns {string} "3/4", or an em dash when nothing was offered.
+ */
+function classListFraction(part) {
+  const of = Number(part?.of) || 0;
+  if (of <= 0) return "—";
+  const n = Math.round((Number(part?.n) || 0) * 100) / 100;
+  return `${n}/${of}`;
+}
+
+/**
+ * One question cell of a student row: right, wrong, answered, or missed.
+ * Hide key turns right and wrong into a plain answered dot.
+ * @param {{number: number}} question
+ * @param {{participated?: boolean, correct?: boolean | null} | undefined} cell
+ * @param {boolean} hideKey
+ * @returns {string}
+ */
+function classListQuestionCellHtml(question, cell, hideKey) {
+  let state = "missed";
+  let mark = "–";
+  if (cell?.participated) {
+    state = "in";
+    mark = "•";
+    if (!hideKey && cell.correct === true) {
+      state = "right";
+      mark = "✓";
+    } else if (!hideKey && cell.correct === false) {
+      state = "wrong";
+      mark = "✗";
+    }
+  }
+  return `<span class="ap-att-q is-${state}" title="Q${Number(question.number)}">${mark}</span>`;
+}
+
+/**
+ * Header row of the Class List: one column per closed question, then
+ * Course, Participation, and Score.
+ */
+function paintClassListColumns() {
+  const cols = $("ap-att-cols");
+  const list = $("ap-att-list");
+  const n = classListGrid.questions.length;
+  for (const el of [cols, list]) el?.style.setProperty("--ap-q-n", String(n));
+  if (!cols) return;
+  const questionCols = classListGrid.questions
+    .map((question) => `<span class="ap-att-col-q">Q${Number(question.number)}</span>`)
+    .join("");
+  cols.innerHTML = `<span class="ap-att-col-mark"></span><span class="ap-att-col-name"></span>${questionCols}<span class="ap-att-col-course" title="Course points since day 1">Course</span><span class="ap-att-col-part" title="Participation this class">Part.</span><span class="ap-att-col-score" title="Score this class">Score</span>`;
+}
+
+/**
  * Append one join-only attendance row (display-only; no click toggles).
  * @param {HTMLElement} list
  * @param {any} student
@@ -11901,14 +11953,15 @@ function appendAttendanceStudentRow(list, student, checked) {
   const course = classListPts(
     student.career_total ?? sessionCareerTotals[String(student.id)] ?? 0
   );
-  const game = classListPts(
-    student.game_points ??
-      student.session_points ??
-      sessionGamePoints[String(student.id)] ??
-      0
-  );
   const who = displayName(student);
-  row.innerHTML = `<span class="ap-att-check" aria-hidden="true">${mark}</span><span class="ap-att-name">${escapeHtml(who)}</span><span class="ap-att-course" title="Course">${escapeHtml(course)}</span><span class="ap-att-game" title="Game">${escapeHtml(game)}</span><button type="button" class="ap-att-plus" data-kind="student" data-id="${Number(student.id)}" data-amount="1" data-pop-name="${escapeHtml(who)}" ${present ? "" : "disabled"} aria-label="Add one point">+1</button>`;
+  const grid = classListGrid.byId.get(Number(student.id));
+  const hideKey = hideKeyOn();
+  const cells = classListGrid.questions
+    .map((question, index) => classListQuestionCellHtml(question, grid?.cells?.[index], hideKey))
+    .join("");
+  const part = grid ? classListFraction(grid.participation) : "—";
+  const score = grid && !hideKey ? classListFraction(grid.score) : "—";
+  row.innerHTML = `<span class="ap-att-check" aria-hidden="true">${mark}</span><span class="ap-att-name">${escapeHtml(who)}</span>${cells}<span class="ap-att-course" title="Course">${escapeHtml(course)}</span><span class="ap-att-part" title="Participation">${escapeHtml(part)}</span><span class="ap-att-score" title="Score">${escapeHtml(score)}</span>`;
   list.appendChild(row);
 }
 
@@ -11938,6 +11991,7 @@ function renderAttendanceList() {
     cols.hidden = false;
     cols.dataset.showTeam = "0";
   }
+  paintClassListColumns();
   for (const group of classListRosterOrder(classListVisibleStudents(projectedClassListStudents()))) {
     if (grouped && group.name) {
       const sep = document.createElement("div");
@@ -11945,9 +11999,7 @@ function renderAttendanceList() {
       sep.setAttribute("role", "separator");
       sep.dataset.teamKey = group.key;
       if (group.color) sep.style.setProperty("--team", group.color);
-      const presentTeam = group.students.some((stu) => checked.has(stu.id));
-      const teamId = Number(group.key);
-      sep.innerHTML = `<span class="ap-att-team-sep-name">${escapeHtml(group.name)}</span><button type="button" class="ap-att-plus" data-kind="team" data-id="${teamId}" data-amount="1" data-rule="each_member" data-pop-name="${escapeHtml(group.name)}" ${presentTeam && Number.isFinite(teamId) && teamId > 0 ? "" : "disabled"} aria-label="Add one point to ${escapeHtml(group.name)}">+1</button>`;
+      sep.innerHTML = `<span class="ap-att-team-sep-name">${escapeHtml(group.name)}</span>`;
       list.appendChild(sep);
     }
     for (const student of group.students) {
@@ -12056,6 +12108,7 @@ function setClassListOpen(open) {
     /* Private mode keeps the choice for this page only. */
   }
   paintClassListToggle();
+  if (shown) void syncClassListGrid(true);
 }
 
 /**
@@ -14298,17 +14351,6 @@ async function postScoreFromButton(btn) {
   openLiveScoring(overlayState, { stayOnScore: true });
 }
 
-$("ap-att-list")?.addEventListener("click", async (event) => {
-  const btn = event.target.closest("button.ap-att-plus[data-kind]");
-  if (!btn) return;
-  try {
-    await postScoreFromButton(btn);
-    renderAttendanceList();
-  } catch (err) {
-    showError("#ap-overlay-error", err);
-  }
-});
-
 $("ap-live-teams")?.addEventListener("click", async (event) => {
   const cancel = event.target.closest("[data-cancel-rule]");
   if (cancel) {
@@ -15640,9 +15682,7 @@ async function handleLiveQuestionCardClick(event) {
   const raceToggle = event.target.closest("button[data-race-view-toggle]");
   const raceNext = event.target.closest("button[data-race-next]");
   const raceDone = event.target.closest("button[data-race-done]");
-  const award = event.target.closest("button[data-award-consensus]");
   const openRelocate = event.target.closest("button[data-open-relocate-dialog]");
-  const button = event.target.closest("button[data-view-responses]");
   try {
     if (openRelocate instanceof HTMLButtonElement) {
       const card = openRelocate.closest(".live-question-card");
@@ -15739,22 +15779,6 @@ async function handleLiveQuestionCardClick(event) {
       await skipRankTurn(Number(turnSkip.dataset.rankTurnSkip) || 0, Number(turnSkip.dataset.teamId) || 0);
       return;
     }
-    if (award instanceof HTMLButtonElement) {
-      await awardLifecycleTeam(
-        Number(award.dataset.awardConsensus) || 0,
-        Number(award.dataset.teamId) || 0
-      );
-      return;
-    }
-    if (!(button instanceof HTMLButtonElement)) return;
-    const livePoints = Number(button.dataset.livePoints);
-    openAwardAmount = Number.isFinite(livePoints) && livePoints !== 0 ? livePoints : 1;
-    await openQuestionResponses(
-      Number(button.dataset.viewResponses) || 0,
-      button.dataset.questionTitle || "Responses",
-      button.dataset.questionType || "poll",
-      button.dataset.hasAnswerKey === "1"
-    );
   } catch (err) {
     showError("#ap-overlay-error", err);
   }

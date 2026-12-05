@@ -22,7 +22,8 @@ export const MASK = "—";
 /** Elements whose whole text is a points number or total. */
 export const POINTS_SELECTOR = [
   ".ap-att-course", // Class List COURSE
-  ".ap-att-game", // Class List GAME
+  ".ap-att-part", // Class List PARTICIPATION
+  ".ap-att-score", // Class List SCORE
   ".live-response-points",
   ".ap-oq-pts",
   ".ap-oq-col-pts",

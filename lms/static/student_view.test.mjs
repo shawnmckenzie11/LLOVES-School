@@ -109,12 +109,13 @@ if (maskName("+1 Maple", pairs, guests) !== "+1 Student 3") fail("score pop");
   if (early.querySelectorAll(".who")[0].textContent !== "Ava") fail("restore after re-mask");
 }
 
-// ---- page: Class List (COURSE/GAME), guest, popup, question text -------
+// ---- page: Class List (COURSE/PARTICIPATION/SCORE), guest, popup, question text -------
 const page = h("body", {},
   h("div", { class: "ap-att-row" },
     h("span", { class: "ap-att-name", title: "Ava" }, "Ava"),
     h("span", { class: "ap-att-course", title: "Course" }, "4"),
-    h("span", { class: "ap-att-game", title: "Game" }, "2"),
+    h("span", { class: "ap-att-part", title: "Participation" }, "2/3"),
+    h("span", { class: "ap-att-score", title: "Score" }, "1/2"),
     h("button", { class: "ap-att-plus", "data-kind": "student", "data-pop-name": "Ava", "aria-label": "Add one point" }, "+1")),
   h("div", { class: "ap-att-row is-guest" },
     h("span", { class: "ap-att-name" }, "Zephyrine ", h("span", { class: "ap-guest-flag" }, "guest"))),
@@ -142,7 +143,8 @@ const page = h("body", {},
 applyMask(page, pairs, guests);
 const q = (sel) => page.querySelectorAll(sel);
 if (q(".ap-att-course")[0].textContent !== MASK) fail("COURSE masked");
-if (q(".ap-att-game")[0].textContent !== MASK) fail("GAME masked");
+if (q(".ap-att-part")[0].textContent !== MASK) fail("PARTICIPATION masked");
+if (q(".ap-att-score")[0].textContent !== MASK) fail("SCORE masked");
 if (q(".live-response-points")[0].textContent !== MASK) fail("popup points masked");
 if (q(".ap-att-name")[0].textContent !== "Student 1") fail("class list name");
 if (q(".ap-att-name")[0].getAttribute("title") !== "Student 1") fail("title masked");
