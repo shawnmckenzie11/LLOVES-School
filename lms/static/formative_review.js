@@ -4,8 +4,8 @@
  * The panel shows the board large, an editable bot draft, a 0..max points
  * row prefilled with the bot's score, and one "Approve & send" button
  * that becomes a disabled "Sent ✓" after approval (or "Update" if the
- * teacher edits the note or points and resends). The status line reads
- * "Approved · 2/3" in green.
+ * teacher edits the note or points and resends). The header status reads
+ * "Approved · 2/3" in green, replacing "Submitted".
  * Approving jumps to the next unreviewed board. Enter (Ctrl+Enter in the
  * note) approves, J and K move between boards, Esc closes. There is no
  * approve-all. Drafts come from a teacher-only route and never reach a
@@ -38,7 +38,43 @@ export function formativeTileBadge(view) {
 export function nextUnreviewed(order, boards, from) {
   const start = Math.max(0, order.indexOf(from) + 1);
   const rotated = [...order.slice(start), ...order.slice(0, start)];
-  return rotated.find((key) => key !== from && boards[key] && boards[key].state !== "approved") || "";
+  return (
+    rotated.find(
+      (key) =>
+        key !== from &&
+        !isTeacherBoardKey(key) &&
+        boards[key] &&
+        boards[key].state !== "approved"
+    ) || ""
+  );
+}
+
+/**
+ * True when a gallery key is the teacher's own board, not a student submission.
+ * @param {string} key
+ * @returns {boolean}
+ */
+export function isTeacherBoardKey(key) {
+  const raw = String(key || "");
+  const bare = raw.includes("|") ? raw.slice(raw.lastIndexOf("|") + 1) : raw;
+  return bare === "teacher" || bare === "solo:teacher" || bare.startsWith("teacher:");
+}
+
+/**
+ * Unreviewed student submissions. Drops on approve. Never counts the teacher's board.
+ * Counts from the review map so the chip is right before tiles paint.
+ * @param {Record<string, {state?: string}>|undefined} boards
+ * @param {{teacherKeys?: string[]}} [options]
+ * @returns {number}
+ */
+export function needsReviewCount(boards, options = {}) {
+  const skip = new Set((options.teacherKeys || []).map(String).filter(Boolean));
+  let pending = 0;
+  for (const [key, view] of Object.entries(boards || {})) {
+    if (!key || isTeacherBoardKey(key) || skip.has(key)) continue;
+    if (view && view.state !== "approved") pending += 1;
+  }
+  return pending;
 }
 
 /** Suggested-feedback hint. Copy goes to Wonder. */
@@ -139,15 +175,27 @@ export function wireFormativeReview(root, api) {
     }
   }
 
-  function paintTiles() {
-    let pending = 0;
+  function teacherBoardKeys() {
+    const keys = [];
     for (const tile of root.querySelectorAll(".wb-live-tile")) {
       if (!(tile instanceof HTMLElement)) continue;
-      const view = boards[String(tile.dataset.boardKey || "")];
+      const key = String(tile.dataset.boardKey || "");
+      const name = tile.querySelector(".wb-live-name")?.textContent?.trim() || "";
+      if (key && (isTeacherBoardKey(key) || name === "Teacher")) keys.push(key);
+    }
+    return keys;
+  }
+
+  function paintTiles() {
+    const skip = teacherBoardKeys();
+    for (const tile of root.querySelectorAll(".wb-live-tile")) {
+      if (!(tile instanceof HTMLElement)) continue;
+      const key = String(tile.dataset.boardKey || "");
+      if (skip.includes(key) || isTeacherBoardKey(key)) continue;
+      const view = boards[key];
       const badge = formativeTileBadge(view);
       tile.classList.remove("is-approved", "is-draft", "is-none");
       tile.classList.add(badge.cls);
-      if (view && view.state !== "approved") pending += 1;
       let mark = tile.querySelector(".wb-fx-badge");
       if (!(mark instanceof HTMLElement)) {
         mark = document.createElement("span");
@@ -157,6 +205,7 @@ export function wireFormativeReview(root, api) {
       mark.textContent = badge.label;
       mark.hidden = !badge.label;
     }
+    const pending = needsReviewCount(boards, { teacherKeys: skip });
     chip.textContent = `Needs review (${pending})`;
     chip.classList.toggle("is-zero", pending === 0);
   }
@@ -165,11 +214,27 @@ export function wireFormativeReview(root, api) {
    * Fill the panel from the review row for the open board.
    * @param {boolean} force Replace text the teacher is typing.
    */
+  function setHeaderStatus(line, approved) {
+    const header = root.querySelector("[data-wb-part='panel-status']");
+    if (!(header instanceof HTMLElement)) return;
+    if (approved && line) header.dataset.fxHeader = line;
+    else delete header.dataset.fxHeader;
+    if (approved && line) {
+      header.textContent = line;
+      header.hidden = false;
+    } else if (!header.dataset.fxHeader && header.textContent.startsWith("Approved")) {
+      header.textContent = "Submitted";
+      header.hidden = false;
+    }
+    header.classList.toggle("is-approved", Boolean(approved && line));
+  }
+
   function paintPanel(force) {
     const view = boards[openKey];
     if (!view) {
       status.textContent = openKey ? "Waiting for this student's answer." : "";
       status.classList.remove("is-approved");
+      setHeaderStatus("", false);
       syncApproveButton();
       return;
     }
@@ -179,8 +244,10 @@ export function wireFormativeReview(root, api) {
     const suggested = approved ? view.final_points : view.draft_points;
     picked = Math.max(0, Math.min(possible, Number(suggested ?? possible)));
     source.textContent = approved ? "" : view.state === "draft" ? SUGGESTED_FEEDBACK_HINT : "";
-    status.textContent = formativeStatusLine(view, possible);
-    status.classList.toggle("is-approved", approved);
+    // Approved score lives in the panel header; keep this line for send errors only.
+    status.textContent = "";
+    status.classList.remove("is-approved");
+    setHeaderStatus(formativeStatusLine(view, possible), approved);
     paintPoints();
     syncApproveButton();
   }

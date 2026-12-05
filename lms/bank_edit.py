@@ -898,11 +898,14 @@ def _apply_formative_edit(
 
     if not (wants_formative(body) or stored.get(FORMATIVE_FLAG)):
         return
-    before = stored.get("live_points", stored.get("points_possible", 1))
-    raw = body.get("live_points", body.get("livePoints", before))
+    if "live_points" in body or "livePoints" in body:
+        raw = body.get("live_points", body.get("livePoints"))
+    else:
+        raw = stored.get("live_points", stored.get("points_possible"))
     points = apply_to_payload(payload, raw)
+    before = stored.get("live_points", stored.get("points_possible"))
     try:
-        changed = int(float(before or 1)) != points
+        changed = int(before) != points
     except (TypeError, ValueError):
         changed = True
     if changed and question_has_answers(school, int(question_id)):

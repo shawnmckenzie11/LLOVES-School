@@ -590,13 +590,27 @@ def purge_students(conn: Any, class_id: int, student_ids: list[int]) -> None:
     )
 
 
-def prune_stale_drafts(school: Any, *, now: datetime | None = None) -> int:
-    """Delete drafts nobody touched for 30 days. Approved rows stay."""
+def prune_stale_drafts(school: Any, class_id: int, *, now: datetime | None = None) -> int:
+    """Delete this class's drafts nobody touched for 30 days. Approved rows stay.
+
+    Caller should not hold ``school._lock``. Only ``class_id`` is swept.
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        now: Clock, for tests.
+
+    Returns:
+        Number of draft rows deleted.
+    """
     cutoff = ((now or datetime.now()) - timedelta(days=DRAFT_TTL_DAYS)).replace(microsecond=0)
     with school._lock:
         cur = school.conn.execute(
-            "DELETE FROM formative_feedback WHERE status = 'draft' AND updated_at < ?",
-            (cutoff.isoformat(),),
+            """
+            DELETE FROM formative_feedback
+            WHERE class_id = ? AND status = 'draft' AND updated_at < ?
+            """,
+            (int(class_id), cutoff.isoformat()),
         )
         if school.conn.in_transaction:
             school.conn.commit()
@@ -610,7 +624,7 @@ def apply_to_payload(payload: dict[str, Any], raw_points: Any) -> int:
 
     Args:
         payload: Question JSON being saved. Changed in place.
-        raw_points: Points from the editor (1 to 5). Missing means 1.
+        raw_points: Points from the editor (1 to 5). Missing or None is an error.
 
     Returns:
         The validated points.
@@ -618,7 +632,7 @@ def apply_to_payload(payload: dict[str, Any], raw_points: Any) -> int:
     Raises:
         ValueError: Points are not a whole number from 1 to 5.
     """
-    points = POINTS_MIN if raw_points in (None, "") else parse_points(raw_points)
+    points = parse_points(raw_points)
     payload[FORMATIVE_FLAG] = True
     payload["type"] = "poll"
     if str(payload.get("answer_with") or "") not in {"board", "both"}:

@@ -145,6 +145,9 @@ def parse_live_defaults(body: dict[str, Any]) -> dict[str, Any]:
         raw = body.get("live_points", body.get("livePoints"))
         if raw in (None, ""):
             out["live_points"] = None
+        elif isinstance(raw, bool):
+            # bool is an int in Python; True must not become 1.
+            raise ValueError("live_points must be a number")
         else:
             try:
                 points = float(raw)

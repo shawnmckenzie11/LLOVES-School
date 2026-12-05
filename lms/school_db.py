@@ -53483,6 +53483,20 @@ class SchoolDB(LovesDB):
         self.bump_live_card_cache(session_id=int(session_id), tier1=True)
         return self.get_live_session(session_id)
 
+    def _prune_stale_formative_drafts(self, class_id: int) -> None:
+        """Sweep this class's untouched Formative drafts. Never fail End.
+
+        Runs after End work, and must be called outside ``school._lock``.
+        """
+        try:
+            from formative_item import prune_stale_drafts
+
+            prune_stale_drafts(self, int(class_id))
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).exception("formative draft prune failed")
+
     def end_live_class_session(
         self,
         session_id: int,
@@ -53513,14 +53527,9 @@ class SchoolDB(LovesDB):
             record_participation=bool(record_participation),
             replace_saved=bool(replace_saved),
         )
-        try:
-            from formative_item import prune_stale_drafts
-
-            prune_stale_drafts(self)
-        except Exception:
-            import logging
-
-            logging.getLogger(__name__).exception("formative draft prune failed")
+        class_id = int(ended["class_id"]) if ended and ended.get("class_id") is not None else None
+        if class_id is not None:
+            self._prune_stale_formative_drafts(class_id)
         return ended
 
     def end_active_live_sessions_for_class(
@@ -55482,7 +55491,7 @@ class SchoolDB(LovesDB):
                 "finish_busy": True,
             }
         try:
-            return self._finish_live_class_claimed(
+            result = self._finish_live_class_claimed(
                 int(class_id),
                 persist=persist,
                 celebrate=celebrate,
@@ -55492,6 +55501,8 @@ class SchoolDB(LovesDB):
             )
         finally:
             self._release_class_finish(int(class_id))
+        self._prune_stale_formative_drafts(int(class_id))
+        return result
 
     def _finish_live_class_claimed(
         self,

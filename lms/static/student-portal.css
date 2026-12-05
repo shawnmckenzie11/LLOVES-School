@@ -1622,6 +1622,14 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
     padding-bottom: 56px;
   }
 
+  /* MCK-618: a read-only or closed board has no toolbar, so drop the gutter. */
+  [data-qboard-readonly="1"] .qboard-phone .live-canvas-stage,
+  .student-live-card.is-closed .qboard-phone .live-canvas-stage,
+  .answered-stack-row .qboard-phone .live-canvas-stage {
+    padding-left: 0;
+    padding-bottom: 0;
+  }
+
   .qboard-phone .live-canvas-toolbar-cluster {
     inset: 0;
     width: auto;
@@ -4783,6 +4791,11 @@ body.student-home .slides-pane.is-google-slide .slides-fit-stage .slides-card-im
   font-size: 0.8rem;
   font-weight: 700;
   line-height: 1;
+}
+
+/* MCK-618: the stack chip already shows state; drop the board's Submitted line. */
+.answered-stack-row .qboard-note {
+  display: none !important;
 }
 
 /* MCK-618: Formative tags, score chip, and the once-per-approval pulse. */

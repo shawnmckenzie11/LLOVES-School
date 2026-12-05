@@ -477,6 +477,11 @@
   font-size: 0.75rem;
 }
 
+.wb-live-panel-status.is-approved {
+  color: #4ade80;
+  font-weight: 650;
+}
+
 .wb-live-feedback .wb-live-pen {
   display: inline-flex;
   align-items: center;
@@ -1102,8 +1107,12 @@ body.student-home:has(#canvas-pane:not([hidden])) {
 
 .wb-fx-status {
   margin: 0;
-  min-height: 1.2em;
+  min-height: 0;
   font-size: 0.9rem;
+}
+
+.wb-fx-status:empty {
+  display: none;
 }
 
 .wb-fx-status.is-approved {

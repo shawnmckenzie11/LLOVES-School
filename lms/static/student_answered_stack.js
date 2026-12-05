@@ -93,7 +93,8 @@ export function writeAnsweredStackExpanded(open) {
 export { STACK_OPEN_KEY };
 /**
  * MCK-618: tag and score chip on a Formative stack row.
- * Waiting shows "Waiting for feedback" and "–/N". Approved shows "E/N".
+ * Waiting shows "Waiting for feedback" and "–/N" (no type label, so the
+ * title is not truncated). Approved shows the type label and "E/N".
  * Other questions return "".
  *
  * @param {any} item Student lifecycle card.
@@ -109,7 +110,7 @@ export function formativeRowTag(item) {
     return `${type}<span class="formative-score-chip is-approved">${earned}/${possible}</span>`;
   }
   if (view.state === "waiting") {
-    return `${type}<span class="formative-wait-tag">Waiting for feedback</span><span class="formative-score-chip">–/${possible}</span>`;
+    return `<span class="formative-wait-tag">Waiting for feedback</span><span class="formative-score-chip">–/${possible}</span>`;
   }
   return "";
 }

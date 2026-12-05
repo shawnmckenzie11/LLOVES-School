@@ -8029,8 +8029,10 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
 
     One seeded live class: Maple submits a Formative board worth 3. The draft
     row is a fixture note (the in-app drafter is a stub that drafts nothing).
-    Shots: editor points row (1280), review panel (1280), student Answered
-    list collapsed and expanded at 390, before and after approval.
+    Shots: editor points row (1280), review panel (1280), after-approve
+    panel (1280), after-approve tile grid with the chip and check (1280),
+    and the student Answered list collapsed and expanded at 390, before
+    and after approval.
     """
     from playwright.sync_api import sync_playwright
 
@@ -8165,8 +8167,11 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         expect = "Waiting for feedback" if tag == "before" else "2/3"
         row = page.locator(".answered-stack-row").filter(has_text=expect).first
         row.wait_for(state="visible", timeout=15000)
-        if expect not in row.inner_text():
+        row_text = row.inner_text()
+        if expect not in row_text:
             raise SystemExit(f"stack row missing {expect!r} ({tag})")
+        if tag == "before" and "Formative" in row_text:
+            raise SystemExit("collapsed waiting row still shows the Formative label")
         collapsed = out_dir / f"mck618-student-{tag}-collapsed-390.png"
         page.screenshot(path=str(collapsed))
         written.append(collapsed)
@@ -8203,6 +8208,24 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         tools = page.locator(".answered-stack-row.is-expanded .live-canvas-toolbar:visible")
         if tools.count() > 0:
             raise SystemExit(f"closed board still shows a toolbar ({tag})")
+        if "Submitted" in expanded_text:
+            raise SystemExit(f"expanded card still shows Submitted ({tag})")
+        gutter = page.evaluate(
+            """() => {
+              const stage = document.querySelector(".answered-stack-row.is-expanded .live-canvas-stage");
+              const canvas = document.querySelector(".answered-stack-row.is-expanded .student-canvas");
+              if (!stage || !canvas) return "missing";
+              const s = stage.getBoundingClientRect();
+              const c = canvas.getBoundingClientRect();
+              const left = window.getComputedStyle(stage).paddingLeft;
+              if (left && left !== "0px") return `padding-left=${left}`;
+              if (Math.abs(c.left - s.left) > 2) return `gutter canvas=${c.left} stage=${s.left}`;
+              if (Math.abs(c.right - s.right) > 2) return `right canvas=${c.right} stage=${s.right}`;
+              return "ok";
+            }"""
+        )
+        if gutter != "ok":
+            raise SystemExit(f"read-only board has a toolbar gutter ({tag}): {gutter}")
         expanded = out_dir / f"mck618-student-{tag}-expanded-390.png"
         page.screenshot(path=str(expanded), full_page=True)
         written.append(expanded)
@@ -8243,7 +8266,11 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         tile.evaluate("(el) => el.click()")
         approve = card.locator(".wb-fx-approve").first
         approve.wait_for(state="visible", timeout=30000)
-        staff.wait_for_timeout(1200)
+        staff.wait_for_function(
+            """() => (document.querySelector(".wb-fx-needs")?.textContent || "").includes("Needs review (2)")""",
+            timeout=20000,
+        )
+        staff.wait_for_timeout(400)
         _mck281_blank_identity(staff)
         review = out_dir / "mck618-teacher-review-panel-1280.png"
         staff.screenshot(path=str(review))
@@ -8251,14 +8278,20 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         approve.click()
         staff.locator(".wb-live-tile.is-approved").first.wait_for(state="attached", timeout=20000)
         staff.locator(".wb-live-tile.is-draft").first.wait_for(state="attached", timeout=20000)
-        # Re-open the approved tile so the shot shows Sent ✓ and the pending tile together.
+        # Re-open the approved tile so the shot shows Sent ✓ and Approved in the header.
         staff.locator(".wb-live-tile.is-approved").first.evaluate("(el) => el.click()")
         staff.locator(".wb-fx-approve").first.wait_for(state="visible", timeout=15000)
         staff.wait_for_function(
             """() => {
               const btn = document.querySelector(".wb-fx-approve");
-              const status = document.querySelector("[data-fx='status']");
-              return Boolean(btn && btn.textContent.includes("Sent") && status && status.textContent.includes("Approved"));
+              const header = document.querySelector("[data-wb-part='panel-status']");
+              const chip = document.querySelector(".wb-fx-needs");
+              return Boolean(
+                btn && btn.textContent.includes("Sent") &&
+                header && header.textContent.includes("Approved") &&
+                header.classList.contains("is-approved") &&
+                (chip?.textContent || "").includes("Needs review (1)")
+              );
             }""",
             timeout=15000,
         )
@@ -8267,6 +8300,27 @@ def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         approved = out_dir / "mck618-teacher-after-approve-1280.png"
         staff.screenshot(path=str(approved))
         written.append(approved)
+        # Grid shot: chip count and the approved tile's check, without the panel covering them.
+        staff.locator("[data-wb-part='close']").first.click()
+        staff.locator("[data-wb-part='panel']").wait_for(state="hidden", timeout=10000)
+        staff.wait_for_function(
+            """() => {
+              const chip = document.querySelector(".wb-fx-needs");
+              const badge = document.querySelector(".wb-live-tile.is-approved .wb-fx-badge");
+              const rect = badge?.getBoundingClientRect();
+              return Boolean(
+                (chip?.textContent || "").includes("Needs review (1)") &&
+                badge && !badge.hidden && (badge.textContent || "").includes("✓") &&
+                rect && rect.width > 0 && rect.bottom < window.innerHeight
+              );
+            }""",
+            timeout=15000,
+        )
+        staff.wait_for_timeout(400)
+        _mck281_blank_identity(staff)
+        grid_shot = out_dir / "mck618-teacher-after-approve-grid-1280.png"
+        staff.screenshot(path=str(grid_shot))
+        written.append(grid_shot)
         if staff.locator(".wb-live-tile.is-approved").count() < 1:
             raise SystemExit("approved tile missing after Approve & send")
         if staff.locator(".wb-live-tile.is-draft").count() < 1:
