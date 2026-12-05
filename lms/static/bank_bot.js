@@ -5,6 +5,10 @@
  * the student poll.
  */
 import { api, escapeHtml } from "/static/common.js";
+import { bankDraftCardHtml } from "/static/bank_picker_meta.js";
+
+/** Last painted drafts, so Hide key can re-render without a second fetch. */
+const paintedDrafts = new WeakMap();
 
 /**
  * Wire Generate ranking and Recently removed on the question-bank tab.
@@ -82,7 +86,8 @@ export async function generateRanking(classId, body, showMessage, onChanged, hos
   showMessage(note);
   const status = panel?.querySelector("[data-bank-bot-status]");
   if (status) status.textContent = note;
-  paintDrafts(panel?.querySelector("[data-bank-bot-drafts]"), payload.drafts || [], classId, showMessage, onChanged);
+  const hideKey = Boolean(hosts?.hideKeyOn?.());
+  paintDrafts(panel?.querySelector("[data-bank-bot-drafts]"), payload.drafts || [], classId, showMessage, onChanged, hideKey);
 }
 
 /**
@@ -156,18 +161,21 @@ async function restoreQuestions(classId, questionIds, showMessage, onChanged) {
  * @param {(text: string) => void} showMessage
  * @param {() => void} onChanged
  */
-export function paintDrafts(host, drafts, classId, showMessage, onChanged) {
+export function paintDrafts(host, drafts, classId, showMessage, onChanged, hideKey) {
   if (!(host instanceof HTMLElement)) return;
+  const hidden = hideKey === true;
+  paintedDrafts.set(host, { drafts, classId, showMessage, onChanged });
   if (!drafts.length) {
     host.innerHTML = "";
     return;
   }
-  host.innerHTML = drafts.map((draft) => draftCard(draft)).join("");
+  host.innerHTML = drafts.map((draft) => bankDraftCardHtml(draft, hidden)).join("");
   host.querySelectorAll("[data-bank-bot-draft]").forEach((card) => {
     if (!(card instanceof HTMLElement)) return;
     const draftId = Number(card.dataset.bankBotDraft);
+    const source = drafts.find((row) => Number(row.id) === draftId);
     card.querySelector("[data-bank-bot-approve]")?.addEventListener("click", () => {
-      approveDraft(classId, draftId, readDraft(card), showMessage, onChanged)
+      approveDraft(classId, draftId, readDraft(card, source), showMessage, onChanged)
         .then(() => {
           card.remove();
           if (!host.contains(document.activeElement)) {
@@ -180,7 +188,7 @@ export function paintDrafts(host, drafts, classId, showMessage, onChanged) {
     card.querySelector("[data-bank-bot-save]")?.addEventListener("click", () => {
       api(`/api/staff/class/${classId}/bank-bot/drafts/${draftId}`, {
         method: "PATCH",
-        body: JSON.stringify(readDraft(card)),
+        body: JSON.stringify(readDraft(card, source)),
       })
         .then(() => showMessage("Draft saved. It is not in the bank yet."))
         .catch((error) => showMessage(errorText(error)));
@@ -194,56 +202,33 @@ export function paintDrafts(host, drafts, classId, showMessage, onChanged) {
 }
 
 /**
- * @param {Record<string, unknown>} draft
- * @returns {string}
+ * Re-paint stored drafts when Hide key changes. The key stays in memory only.
+ * @param {Element|null|undefined} host
+ * @param {boolean} hideKey
  */
-function draftCard(draft) {
-  const options = Array.isArray(draft.options) ? draft.options : [];
-  const order = Array.isArray(draft.rank_key) ? draft.rank_key.map((value) => Number(value)) : [];
-  const optionFields = options
-    .map(
-      (option, index) =>
-        `<label>Option ${index + 1}<input data-draft-option value="${escapeHtml(option)}"></label>`
-    )
-    .join("");
-  const orderFields = options
-    .map((_, index) => {
-      const selected = order[index];
-      const choices = options
-        .map((option, optionIndex) => {
-          const on = optionIndex === selected ? " selected" : "";
-          return `<option value="${optionIndex}"${on}>${optionIndex + 1} · ${escapeHtml(option)}</option>`;
-        })
-        .join("");
-      return `<label>${index + 1}<select data-draft-order>${choices}</select></label>`;
-    })
-    .join("");
-  return `<article class="bank-bot-draft card" data-bank-bot-draft="${Number(draft.id)}">
-    <p class="hint">Draft. Not in the bank until you add it.</p>
-    <label>Stem<textarea data-draft-stem rows="3">${escapeHtml(draft.stem || "")}</textarea></label>
-    ${optionFields}
-    <p class="hint">Answer order, first to last.</p>
-    <div class="bank-bot-order">${orderFields}</div>
-    <div class="row-actions">
-      <button type="button" data-bank-bot-save class="secondary">Save draft</button>
-      <button type="button" data-bank-bot-approve>Add to bank</button>
-      <button type="button" data-bank-bot-discard class="secondary">Discard</button>
-    </div>
-  </article>`;
+export function applyHideKeyToDrafts(host, hideKey) {
+  if (!(host instanceof HTMLElement)) return;
+  const state = paintedDrafts.get(host);
+  if (!state) return;
+  paintDrafts(host, state.drafts, state.classId, state.showMessage, state.onChanged, hideKey);
 }
 
 /**
  * @param {HTMLElement} card
+ * @param {Record<string, unknown>|undefined} source
  * @returns {{stem: string, options: string[], rank_key: number[]}}
  */
-function readDraft(card) {
+function readDraft(card, source) {
   const stem = card.querySelector("[data-draft-stem]");
   const options = [...card.querySelectorAll("[data-draft-option]")].map((input) =>
     input instanceof HTMLInputElement ? input.value.trim() : ""
   );
-  const rankKey = [...card.querySelectorAll("[data-draft-order]")].map((select) =>
-    select instanceof HTMLSelectElement ? Number(select.value) : 0
-  );
+  const selects = [...card.querySelectorAll("[data-draft-order]")];
+  const rankKey = selects.length
+    ? selects.map((select) => (select instanceof HTMLSelectElement ? Number(select.value) : 0))
+    : Array.isArray(source?.rank_key)
+      ? source.rank_key.map((value) => Number(value))
+      : [];
   return {
     stem: stem instanceof HTMLTextAreaElement ? stem.value.trim() : "",
     options,

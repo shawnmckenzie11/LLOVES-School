@@ -40,10 +40,10 @@ import {
   sortRankRows,
 } from "/static/bank_rank_rows.js";
 import {
+  applyHideKeyToDrafts,
   errorText,
   generateRanking,
   loadRemoved,
-  paintDrafts,
   selectionBody,
 } from "/static/bank_bot.js";
 import {
@@ -477,8 +477,10 @@ export async function mountBankMcPicker(opts) {
    * Rewrite MC meta lines when Hide key changes, without clearing checkboxes.
    */
   function applyHideKeyToList() {
-    if (!showBotTools || !(listEl instanceof HTMLElement)) return;
     const hideKey = bankPickerHideKeyOn();
+    const draftsHost = draftsPanel?.querySelector("[data-bank-bot-drafts]");
+    if (draftsHost instanceof HTMLElement) applyHideKeyToDrafts(draftsHost, hideKey);
+    if (!showBotTools || !(listEl instanceof HTMLElement)) return;
     listEl.querySelectorAll("[data-bank-mc-meta]").forEach((node) => {
       if (!(node instanceof HTMLElement)) return;
       const qid = Number(node.dataset.bankMcQid || 0);
@@ -874,6 +876,7 @@ export async function mountBankMcPicker(opts) {
   const botHosts = {
     panel: draftsPanel instanceof HTMLElement ? draftsPanel : null,
     removedHosts: removedPanel ? removedPanel.querySelectorAll("[data-bank-bot-removed]") : [],
+    hideKeyOn: () => bankPickerHideKeyOn(),
   };
   shell.querySelector("[data-bank-mc-generate]")?.addEventListener("click", () => {
     const picked = checkedRows();

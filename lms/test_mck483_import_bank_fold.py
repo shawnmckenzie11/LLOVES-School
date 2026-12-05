@@ -127,6 +127,7 @@ class ImportBankFoldTests(unittest.TestCase):
         css = (LMS_DIR / "static" / "staff-shell.css").read_text(encoding="utf-8")
         picker = (LMS_DIR / "static" / "bank_mc_picker.js").read_text(encoding="utf-8")
         bot = (LMS_DIR / "static" / "bank_bot.js").read_text(encoding="utf-8")
+        meta = (LMS_DIR / "static" / "bank_picker_meta.js").read_text(encoding="utf-8")
         self.assertIn('class="bank-mc-picker-clear"', picker)
         self.assertIn("flex-wrap: nowrap;", css)
         tools_at = css.find("body.staff-shell .bank-mc-picker-tools {")
@@ -135,8 +136,8 @@ class ImportBankFoldTests(unittest.TestCase):
         self.assertIn("flex-wrap: nowrap;", tools)
         self.assertIn("[data-bank-mc-clear]", css)
         self.assertIn("text-decoration: underline;", css)
-        self.assertIn("${optionIndex + 1} · ${escapeHtml(option)}", bot)
-        self.assertIn("bank-bot-order", bot)
+        self.assertIn("${optionIndex + 1} · ${escapeDraft(option)}", meta)
+        self.assertIn("bank-bot-order", meta)
         order_at = css.find("body.staff-shell .bank-bot-order {")
         self.assertGreater(order_at, 0)
         order = css[order_at : order_at + 350]
@@ -149,6 +150,12 @@ class ImportBankFoldTests(unittest.TestCase):
         hide = css[hide_at : hide_at + 280]
         self.assertIn("background: #0f172a;", hide)
         self.assertIn("color: #f8fafc;", hide)
+        self.assertIn("bankDraftCardHtml", bot)
+        self.assertIn("applyHideKeyToDrafts", bot)
+        self.assertIn("applyHideKeyToDrafts", picker)
+        self.assertIn("hideKeyOn:", picker)
+        self.assertIn("function bankDraftCardHtml", meta)
+        self.assertIn("function bankDraftKeyHits", meta)
 
     def test_hide_key_node_suite(self) -> None:
         """``node static/bank_mc_picker.test.mjs`` prints ok."""

@@ -4,6 +4,8 @@
  */
 import assert from "node:assert/strict";
 import {
+  bankDraftCardHtml,
+  bankDraftKeyHits,
   bankPickerAnswerMeta,
   bankPickerHideKeyOn,
   bankPickerHtmlHasAnswerKey,
@@ -78,6 +80,45 @@ check("selection bar: Remove is disabled until a row is checked", () => {
     removeDisabled: false,
     removeTitle: "",
   });
+});
+
+const rankingDraft = {
+  id: 9,
+  stem: "Order the steps that expand (2x + 1)^2.",
+  options: ["write 4x^2", "write 4x", "write 1", "add the terms"],
+  rank_key: [0, 1, 2, 3],
+};
+
+check("draft: Hide key off still shows the numbered answer order", () => {
+  const html = bankDraftCardHtml(rankingDraft, false);
+  assert.match(html, /Answer order, first to last/);
+  assert.match(html, /data-draft-order/);
+  assert.match(html, /1 · write 4x\^2/);
+  assert.ok(bankDraftKeyHits(html, rankingDraft).length > 0);
+});
+
+check("draft: no rank key reaches the DOM, attrs or JSON while Hide key is on", () => {
+  const html = bankDraftCardHtml(rankingDraft, true);
+  assert.deepEqual(bankDraftKeyHits(html, rankingDraft), []);
+  assert.doesNotMatch(html, /Answer order/);
+  assert.doesNotMatch(html, /data-draft-order/);
+  assert.doesNotMatch(html, /bank-bot-order/);
+  assert.doesNotMatch(html, /rank_key/);
+  assert.match(html, /write 4x\^2/);
+  const attrs = [...html.matchAll(/\s[\w:-]+="[^"]*"/g)].map((m) => m[0]).join("");
+  assert.deepEqual(bankDraftKeyHits(attrs, rankingDraft), []);
+  assert.deepEqual(bankDraftKeyHits(JSON.stringify({ html, attrs }), rankingDraft), []);
+});
+
+check("draft: mutating the key still leaves zero hits while Hide key is on", () => {
+  const mutated = { ...rankingDraft, rank_key: [3, 2, 1, 0] };
+  let html = bankDraftCardHtml(rankingDraft, false);
+  assert.ok(bankDraftKeyHits(html, rankingDraft).length > 0);
+  html = bankDraftCardHtml(mutated, true);
+  assert.deepEqual(bankDraftKeyHits(html, mutated), []);
+  assert.deepEqual(bankDraftKeyHits(JSON.stringify(html), mutated), []);
+  const stuffed = `<article data-draft='${JSON.stringify({ rank_key: mutated.rank_key })}'></article>`;
+  assert.ok(bankDraftKeyHits(stuffed, mutated).includes("rank_key-json") || bankDraftKeyHits(stuffed, mutated).includes("rank_key"));
 });
 
 if (failures) {
