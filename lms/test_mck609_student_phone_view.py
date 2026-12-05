@@ -68,6 +68,30 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
         self.assertIn(">Send</button>", html)
         self.assertNotIn(">Done</button>", html)
 
+    def test_answered_list_stays_in_student_chrome(self) -> None:
+        """The expanded list lives in the sidebar chrome, not under the live card.
+
+        Production c22f1737 moved #answered-stack-panel-wrap into
+        #live-response (MCK-618). Desktop .live-question-stack is
+        position:absolute and covers that panel, so expand and
+        minimize look broken in every class. The score-card list
+        must stay inside the header and out of the live response.
+        """
+        html = (LMS_DIR / "templates" / "student" / "home.html").read_text(encoding="utf-8")
+        header, after = html.split("</header>", 1)
+        self.assertIn('id="answered-toggle"', header)
+        self.assertIn('id="answered-list"', header)
+        self.assertIn('id="live-response"', after)
+        self.assertNotIn('id="answered-list"', after)
+        self.assertNotIn('id="answered-stack-panel-wrap"', html)
+        self.assertNotIn('id="answered-stack-panel"', html)
+        css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
+        self.assertIn(".live-question-stack {", css)
+        stack = css.split(".live-question-stack {")[1].split("}", 1)[0]
+        self.assertIn("position: absolute", stack)
+        self.assertNotIn("student-live-response > .answered-stack-panel-wrap", css)
+        self.assertNotIn("body.student-home > .answered-stack-panel-wrap", css)
+
     def test_closed_board_snapshot_get_count(self) -> None:
         """Closed mounts dedupe to one question-board GET; open boards add none."""
         node = LMS_DIR / "static" / "question_board_closed_snapshot_mck609.test.mjs"
