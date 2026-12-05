@@ -984,6 +984,15 @@
       "api_live_session_canvas_presence"
     ],
     [
+      "/api/live-sessions/<int:session_id>/class-list-grid",
+      [
+        "GET",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "api_live_class_list_grid"
+    ],
+    [
       "/api/live-sessions/<int:session_id>/flags",
       [
         "GET",
