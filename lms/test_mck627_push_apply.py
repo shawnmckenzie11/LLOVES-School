@@ -336,6 +336,14 @@ class GroupStatePushTests(PushHarness):
             self.assertNotIn(wide.group_part, text)
             self.assertNotIn(wide.self_part, text)
 
+    def test_it_force_end_purges_group_state(self) -> None:
+        """The session ender (IT force-end, restarts) is not the End Class route."""
+        item = self._turns_item()
+        self._turn("Ava", item, "o1")
+        self.assertTrue([r for r in self._tape() if r["type"] == "group_state"])
+        self.school.end_live_class_session(self.session_id)
+        self.assertFalse([r for r in self._tape() if r["type"] == "group_state"])
+
     def test_end_and_roster_delete_purge_group_state(self) -> None:
         item = self._turns_item()
         self._turn("Ava", item, "o1")
