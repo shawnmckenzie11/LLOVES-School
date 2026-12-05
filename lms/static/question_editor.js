@@ -58,6 +58,11 @@ const COPY_NOTE =
 /** Points every new question is written with (the Points field is gone). */
 const NEW_QUESTION_POINTS = 1;
 const SHOW_YOUR_WORK_PICKER = "show_your_work";
+/** MCK-618: a Show Your Work board with set points and approved feedback. */
+const FORMATIVE_PICKER = "formative";
+/** Points the Formative segmented control starts on. */
+let formativePoints = 1;
+let initialFormativePoints = 1;
 const SHOW_YOUR_WORK_STUDENT_PROMPT = "Show your work on the board.";
 
 /** Add New types, in menu order. Labels match the teacher panel. */
@@ -66,6 +71,7 @@ const TYPE_LABELS = {
   numeric: "Numeric",
   poll: "Poll",
   show_your_work: "Show Your Work",
+  formative: "Formative",
   rank: "Ranking",
 };
 
@@ -208,7 +214,36 @@ export function showTypeMenu(anchor, onPick) {
  * @returns {boolean}
  */
 function pickerIsShowYourWork(kind = selectedPickerType()) {
-  return String(kind).toLowerCase() === SHOW_YOUR_WORK_PICKER;
+  const token = String(kind).toLowerCase();
+  return token === SHOW_YOUR_WORK_PICKER || token === FORMATIVE_PICKER;
+}
+
+/**
+ * True when the picker chose Formative (MCK-618).
+ * @param {string} [kind]
+ * @returns {boolean}
+ */
+function pickerIsFormative(kind = selectedPickerType()) {
+  return String(kind).toLowerCase() === FORMATIVE_PICKER;
+}
+
+/**
+ * Show the Formative row and paint the 1-5 points control.
+ * Points lock once students have answered.
+ */
+function paintFormativeFields() {
+  const on = pickerIsFormative();
+  const row = $("live-add-q-formative-fields");
+  if (row instanceof HTMLElement) row.hidden = !on;
+  const locked = mode === "edit" && questionHasAnswers;
+  document.querySelectorAll("[data-formative-points]").forEach((button) => {
+    if (!(button instanceof HTMLButtonElement)) return;
+    const value = Number(button.dataset.formativePoints);
+    button.setAttribute("aria-checked", value === formativePoints ? "true" : "false");
+    button.disabled = locked;
+  });
+  const hint = $("live-add-q-points-locked");
+  if (hint instanceof HTMLElement) hint.hidden = !(on && locked);
 }
 
 const $ = (id) => document.getElementById(id);
@@ -322,6 +357,7 @@ function syncTypeFields() {
   syncBoardImageFields();
   syncRankOptionRows();
   paintVotable();
+  paintFormativeFields();
 }
 
 /**
@@ -537,7 +573,13 @@ function fillQuestion(question) {
   let typeValue = ["mc", "numeric", "rank"].includes(kind) ? kind : "mc";
   if (kind === "poll") {
     typeValue = storedWith === "board" || storedWith === "both" ? SHOW_YOUR_WORK_PICKER : "poll";
+    if (typeValue === SHOW_YOUR_WORK_PICKER && (question.formative_item || payload.formative_item)) {
+      typeValue = FORMATIVE_PICKER;
+    }
   }
+  const storedPoints = Math.round(Number(question.live_points ?? payload.live_points ?? 1));
+  formativePoints = storedPoints >= 1 && storedPoints <= 5 ? storedPoints : 1;
+  initialFormativePoints = formativePoints;
   votableOn = Boolean(question.votable || payload.votable);
   initialVotable = votableOn;
   const storedVote = question.vote_bonus ?? payload.vote_bonus;
@@ -661,6 +703,8 @@ function fillBlank(scope, type = "mc") {
   initialVoteBonus = 0.25;
   initialWinBonus = 0.25;
   questionHasAnswers = false;
+  formativePoints = 1;
+  initialFormativePoints = 1;
   const form = $("live-add-question-form");
   if (form instanceof HTMLFormElement) form.reset();
   rankKeyRows = [];
@@ -824,7 +868,7 @@ async function requestClose() {
  */
 async function collectBody() {
   const picker = selectedPickerType();
-  const kind = picker === SHOW_YOUR_WORK_PICKER ? "poll" : picker;
+  const kind = pickerIsShowYourWork(picker) ? "poll" : picker;
   const text = String($("live-add-q-text")?.value || "").trim();
   const equation = stripEquationLatex($("live-add-q-equation")?.value || "");
   const imageInput = $("live-add-q-image");
@@ -854,7 +898,12 @@ async function collectBody() {
     } else {
       body.answer_with = "text";
     }
-    if (mode !== "edit" || votableOn !== initialVotable) {
+    if (pickerIsFormative(picker)) {
+      body.formative_item = true;
+      if (mode === "edit" && formativePoints !== initialFormativePoints) {
+        body.live_points = formativePoints;
+      }
+    } else if (mode !== "edit" || votableOn !== initialVotable) {
       body.votable = votableOn;
     }
     if (votableOn && (mode !== "edit" || votableOn !== initialVotable || bonusesDirty())) {
@@ -863,7 +912,7 @@ async function collectBody() {
     }
   }
   if (mode === "add") {
-    body.live_points = NEW_QUESTION_POINTS;
+    body.live_points = pickerIsFormative(picker) ? formativePoints : NEW_QUESTION_POINTS;
     body.live_show_results = !(kind === "poll" && pickerIsShowYourWork(picker));
   }
   if (kind === "mc") {
@@ -997,6 +1046,13 @@ function bindEditor() {
       clearFieldErrors();
       formTouched = true;
       pill.focus();
+    });
+  });
+  document.querySelectorAll("[data-formative-points]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (!(button instanceof HTMLButtonElement) || button.disabled) return;
+      formativePoints = Number(button.dataset.formativePoints) || 1;
+      paintFormativeFields();
     });
   });
   $("live-add-q-votable-btn")?.addEventListener("click", () => {

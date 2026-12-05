@@ -91,3 +91,49 @@ export function writeAnsweredStackExpanded(open) {
 }
 
 export { STACK_OPEN_KEY };
+/**
+ * MCK-618: tag and score chip on a Formative stack row.
+ * Waiting shows "Waiting for feedback" and "–/N" (no type label, so the
+ * title is not truncated). Approved shows the type label and "E/N".
+ * Other questions return "".
+ *
+ * @param {any} item Student lifecycle card.
+ * @returns {string} Trusted HTML (numbers and fixed copy only).
+ */
+export function formativeRowTag(item) {
+  const view = item?.formative;
+  if (!view || typeof view !== "object") return "";
+  const possible = Math.max(0, Number(view.possible) || 0);
+  const type = '<span class="answered-stack-type">Formative</span>';
+  if (view.state === "approved") {
+    const earned = Math.max(0, Number(view.earned) || 0);
+    return `${type}<span class="formative-score-chip is-approved">${earned}/${possible}</span>`;
+  }
+  if (view.state === "waiting") {
+    return `<span class="formative-wait-tag">Waiting for feedback</span><span class="formative-score-chip">–/${possible}</span>`;
+  }
+  return "";
+}
+
+/**
+ * Count of approved Formative cards, used to pulse the pill once per approval.
+ * @param {any[]} items
+ * @returns {number}
+ */
+export function approvedFormativeCount(items) {
+  return (items || []).filter((item) => item?.formative?.state === "approved").length;
+}
+
+
+/**
+ * Note beside the student score: count of Formative answers still waiting.
+ * Copy goes to Wonder. Empty when none are pending.
+ *
+ * @param {any[]} items Student live items.
+ * @returns {string}
+ */
+export function waitingFeedbackNote(items) {
+  const n = (items || []).filter((item) => item?.formative?.state === "waiting").length;
+  if (!n) return "";
+  return n === 1 ? "1 waiting for feedback" : `${n} waiting for feedback`;
+}

@@ -8238,6 +8238,315 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
     return written
 
 
+def shoot_mck618(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
+    """MCK-618: Formative editor points, teacher Approve & send, student 390.
+
+    One seeded live class: Maple submits a Formative board worth 3. The draft
+    row is a fixture note (the in-app drafter is a stub that drafts nothing).
+    Shots: editor points row (1280), review panel (1280), after-approve
+    panel (1280), after-approve tile grid with the chip and check (1280),
+    and the student Answered list collapsed and expanded at 390, before
+    and after approval.
+    """
+    from playwright.sync_api import sync_playwright
+
+    origin = assert_loopback(base if "://" in base else f"http://{base}").rstrip("/")
+    school = _mck208_school(path)
+    import formative_item
+    class_id = shawn_class_id(path)
+    teacher = school.get_user_by_email(SHAWN_EMAIL)
+    if teacher is None:
+        raise SystemExit("Staff user missing. Run with --seed first.")
+    _mck208_end_active_live(school, class_id)
+    live = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
+    session_id = int(live["id"])
+    school.set_live_session_teacher_state(
+        session_id,
+        live_module="M1",
+        live_slot="C2",
+        stage="round",
+        page_number=4,
+        page_id="round_1",
+        class_set=True,
+    )
+    maple = school.game.find_student_by_codename(class_id, "Maple")
+    if maple is None:
+        raise SystemExit("Maple student missing from demo class")
+    maple_id = int(maple["id"])
+    school.join_live_class_session(session_id, maple_id, codename="Maple")
+    peer = school.game.find_student_by_codename(class_id, "Birch")
+    if peer is None:
+        with school._lock:
+            peer_id = school.game._insert_student_row(
+                class_id, last_display="", first_name="Birch", codename="Birch"
+            )
+            school.game.conn.commit()
+    else:
+        peer_id = int(peer["id"])
+    school.join_live_class_session(session_id, peer_id, codename="Birch")
+    stem = "Solve 2x + 3 = 11. Show each step."
+    placement = school.add_staff_question_to_class_playlist(
+        class_id,
+        "M1",
+        "C2",
+        question_type="poll",
+        text=stem,
+        page_number=4,
+        stage="round",
+        extra_item={"answer_with": "board", "formative_item": True},
+        live_defaults={"live_points": 3},
+    )
+    school.ensure_live_session_items(session_id)
+    item = next(
+        row
+        for row in school.list_live_session_items(session_id)
+        if str(row.get("item_id") or "") == str(placement.get("item_id") or "")
+    )
+    published = school.publish_live_session_item(session_id, int(item["id"]), publish_mode="individual")
+    prompt_id = int(published["prompt_id"])
+    school.append_question_board_ops(
+        session_id,
+        prompt_id,
+        maple_id,
+        [
+            {"type": "stroke_add", "id": "mck618-a", "points": [[0.1, 0.3], [0.3, 0.32], [0.5, 0.3]]},
+            {"type": "stroke_end", "id": "mck618-a"},
+            {"type": "stroke_add", "id": "mck618-b", "points": [[0.1, 0.5], [0.25, 0.52], [0.4, 0.5]]},
+            {"type": "stroke_end", "id": "mck618-b"},
+        ],
+    )
+    school.submit_question_board(session_id, prompt_id, maple_id, "")
+    school.append_question_board_ops(
+        session_id,
+        prompt_id,
+        peer_id,
+        [
+            {"type": "stroke_add", "id": "mck618-c", "points": [[0.2, 0.2], [0.4, 0.35], [0.6, 0.2]]},
+            {"type": "stroke_end", "id": "mck618-c"},
+        ],
+    )
+    school.submit_question_board(session_id, prompt_id, peer_id, "")
+    school.close_live_session_item(session_id, int(item["id"]))
+    next_q = school.add_staff_question_to_class_playlist(
+        class_id,
+        "M1",
+        "C2",
+        question_type="mc",
+        text="Which step comes first?",
+        page_number=4,
+        stage="round",
+        options=["Subtract 3", "Divide by 2", "Add 3", "Multiply by 2"],
+        correct_index=0,
+    )
+    school.ensure_live_session_items(session_id)
+    next_row = next(
+        row
+        for row in school.list_live_session_items(session_id)
+        if str(row.get("item_id") or "") == str(next_q.get("item_id") or "")
+    )
+    school.publish_live_session_item(session_id, int(next_row["id"]), publish_mode="individual")
+    ctx = formative_item._live_context(school, session_id, prompt_id)
+    formative_item.store_draft(
+        school,
+        class_id=ctx["class_id"],
+        session_id=session_id,
+        question_key=ctx["question_key"],
+        student_id=maple_id,
+        possible=3,
+        draft=formative_item.Draft(text="Good start. Check the step where you divide by 2.", points=2),
+    )
+    formative_item.store_draft(
+        school,
+        class_id=ctx["class_id"],
+        session_id=session_id,
+        question_key=ctx["question_key"],
+        student_id=peer_id,
+        possible=3,
+        draft=formative_item.Draft(text="Add the inverse operation next.", points=3),
+    )
+    visit = str(
+        next(row["visit_token"] for row in school.list_live_session_attendees(session_id) if row.get("codename") == "Maple")
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+
+    def student_shots(browser, tag: str) -> None:
+        phone = browser.new_context(viewport={"width": 390, "height": 844})
+        page = phone.new_page()
+        page.goto(f"{origin}/student/s/{visit}", wait_until="domcontentloaded")
+        _mck215_reach_live_home(page)
+        page.locator("#answered-stack-pill").wait_for(state="visible", timeout=30000)
+        _mask_demo_identity(page)
+        page.locator("#answered-stack-pill").click()
+        expect = "Waiting for feedback" if tag == "before" else "2/3"
+        row = page.locator(".answered-stack-row").filter(has_text=expect).first
+        row.wait_for(state="visible", timeout=15000)
+        row_text = row.inner_text()
+        if expect not in row_text:
+            raise SystemExit(f"stack row missing {expect!r} ({tag})")
+        if tag == "before" and "Formative" in row_text:
+            raise SystemExit("collapsed waiting row still shows the Formative label")
+        collapsed = out_dir / f"mck618-student-{tag}-collapsed-390.png"
+        page.screenshot(path=str(collapsed))
+        written.append(collapsed)
+        row.locator("[data-answered-stack-toggle]").click()
+        page.locator(".answered-stack-row.is-expanded .answered-stack-row-body").wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(1200)
+        if tag == "after":
+            body = page.locator(".answered-stack-row.is-expanded .answered-stack-row-body").inner_text()
+            if "divide by 2" not in body:
+                raise SystemExit("approved feedback missing from expanded row")
+        if tag == "before" and "divide by 2" in page.content():
+            raise SystemExit("draft reached the student page")
+        if "Which step comes first?" not in page.locator("body").inner_text():
+            raise SystemExit(f"active question not visible under the stack ({tag})")
+        overlap = page.evaluate(
+            """() => {
+              const panel = document.querySelector("#answered-stack-panel");
+              const live = document.querySelector("#live-question-stack-body .student-live-card");
+              if (!panel || !live) return "missing";
+              const p = panel.getBoundingClientRect();
+              const l = live.getBoundingClientRect();
+              return l.top + 1 >= p.bottom ? "ok" : `overlap panel=${p.bottom} live=${l.top}`;
+            }"""
+        )
+        if overlap != "ok":
+            raise SystemExit(f"expanded stack covers the live question ({tag}): {overlap}")
+        expanded_text = page.locator(".answered-stack-row.is-expanded").inner_text()
+        if "POLL" in expanded_text:
+            raise SystemExit(f"expanded card still says POLL ({tag})")
+        if "Formative" not in expanded_text:
+            raise SystemExit(f"expanded card missing Formative label ({tag})")
+        tools = page.locator(".answered-stack-row.is-expanded .live-canvas-toolbar:visible")
+        if tools.count() > 0:
+            raise SystemExit(f"closed board still shows a toolbar ({tag})")
+        if "Submitted" in expanded_text:
+            raise SystemExit(f"expanded card still shows Submitted ({tag})")
+        gutter = page.evaluate(
+            """() => {
+              const stage = document.querySelector(".answered-stack-row.is-expanded .live-canvas-stage");
+              const canvas = document.querySelector(".answered-stack-row.is-expanded .student-canvas");
+              if (!stage || !canvas) return "missing";
+              const s = stage.getBoundingClientRect();
+              const c = canvas.getBoundingClientRect();
+              const left = window.getComputedStyle(stage).paddingLeft;
+              if (left && left !== "0px") return `padding-left=${left}`;
+              if (Math.abs(c.left - s.left) > 2) return `gutter canvas=${c.left} stage=${s.left}`;
+              if (Math.abs(c.right - s.right) > 2) return `right canvas=${c.right} stage=${s.right}`;
+              return "ok";
+            }"""
+        )
+        if gutter != "ok":
+            raise SystemExit(f"read-only board has a toolbar gutter ({tag}): {gutter}")
+        expanded = out_dir / f"mck618-student-{tag}-expanded-390.png"
+        page.screenshot(path=str(expanded), full_page=True)
+        written.append(expanded)
+        phone.close()
+
+    with sync_playwright() as playwright:
+        browser = _launch(playwright)
+        student_shots(browser, "before")
+
+        staff_ctx = browser.new_context(viewport={"width": 1280, "height": 900}, storage_state=str(state_path))
+        staff = staff_ctx.new_page()
+        staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded", timeout=60000)
+        staff.wait_for_function(
+            f"() => Number(document.getElementById('ap-root')?.dataset?.liveSessionId || 0) === {session_id}",
+            timeout=45000,
+        )
+        _mck281_blank_identity(staff)
+        staff.locator("#live-add-question-btn").wait_for(state="visible", timeout=20000)
+        staff.locator("#live-add-question-btn").click()
+        staff.locator('#live-add-type-menu [data-add-type="formative"]').click()
+        staff.locator("#live-add-question-dialog").wait_for(state="visible", timeout=10000)
+        staff.locator("#live-add-q-formative-fields").wait_for(state="visible", timeout=5000)
+        staff.locator('[data-formative-points="3"]').click()
+        editor = out_dir / "mck618-teacher-editor-points-1280.png"
+        staff.locator("#live-add-question-dialog").screenshot(path=str(editor))
+        written.append(editor)
+        staff.keyboard.press("Escape")
+        discard = staff.locator('#live-add-q-discard-dialog button[value="discard"]')
+        if discard.is_visible():
+            discard.click()
+        staff.goto(f"{origin}/staff/class/{class_id}?tab=live", wait_until="domcontentloaded", timeout=60000)
+        staff.locator('.live-content-tab[data-tab="questions"]').click(timeout=30000)
+        card = staff.locator(".live-question-card").filter(has_text="Solve 2x + 3 = 11")
+        card.first.wait_for(state="visible", timeout=60000)
+        card.first.click(timeout=10000)
+        tile = card.locator(f'.wb-live .wb-live-tile[data-board-key="solo:{maple_id}"]')
+        tile.wait_for(state="attached", timeout=60000)
+        tile.evaluate("(el) => el.click()")
+        approve = card.locator(".wb-fx-approve").first
+        approve.wait_for(state="visible", timeout=30000)
+        staff.wait_for_function(
+            """() => (document.querySelector(".wb-fx-needs")?.textContent || "").includes("Needs review (2)")""",
+            timeout=20000,
+        )
+        staff.wait_for_timeout(400)
+        _mck281_blank_identity(staff)
+        review = out_dir / "mck618-teacher-review-panel-1280.png"
+        staff.screenshot(path=str(review))
+        written.append(review)
+        approve.click()
+        staff.locator(".wb-live-tile.is-approved").first.wait_for(state="attached", timeout=20000)
+        staff.locator(".wb-live-tile.is-draft").first.wait_for(state="attached", timeout=20000)
+        # Re-open the approved tile so the shot shows Sent ✓ and Approved in the header.
+        staff.locator(".wb-live-tile.is-approved").first.evaluate("(el) => el.click()")
+        staff.locator(".wb-fx-approve").first.wait_for(state="visible", timeout=15000)
+        staff.wait_for_function(
+            """() => {
+              const btn = document.querySelector(".wb-fx-approve");
+              const header = document.querySelector("[data-wb-part='panel-status']");
+              const chip = document.querySelector(".wb-fx-needs");
+              return Boolean(
+                btn && btn.textContent.includes("Sent") &&
+                header && header.textContent.includes("Approved") &&
+                header.classList.contains("is-approved") &&
+                (chip?.textContent || "").includes("Needs review (1)")
+              );
+            }""",
+            timeout=15000,
+        )
+        staff.wait_for_timeout(600)
+        _mck281_blank_identity(staff)
+        approved = out_dir / "mck618-teacher-after-approve-1280.png"
+        staff.screenshot(path=str(approved))
+        written.append(approved)
+        # Grid shot: chip count and the approved tile's check, without the panel covering them.
+        staff.locator("[data-wb-part='close']").first.click()
+        staff.locator("[data-wb-part='panel']").wait_for(state="hidden", timeout=10000)
+        staff.wait_for_function(
+            """() => {
+              const chip = document.querySelector(".wb-fx-needs");
+              const badge = document.querySelector(".wb-live-tile.is-approved .wb-fx-badge");
+              const rect = badge?.getBoundingClientRect();
+              return Boolean(
+                (chip?.textContent || "").includes("Needs review (1)") &&
+                badge && !badge.hidden && (badge.textContent || "").includes("✓") &&
+                rect && rect.width > 0 && rect.bottom < window.innerHeight
+              );
+            }""",
+            timeout=15000,
+        )
+        staff.wait_for_timeout(400)
+        _mck281_blank_identity(staff)
+        grid_shot = out_dir / "mck618-teacher-after-approve-grid-1280.png"
+        staff.screenshot(path=str(grid_shot))
+        written.append(grid_shot)
+        if staff.locator(".wb-live-tile.is-approved").count() < 1:
+            raise SystemExit("approved tile missing after Approve & send")
+        if staff.locator(".wb-live-tile.is-draft").count() < 1:
+            raise SystemExit("pending tile missing after Approve & send")
+        staff_ctx.close()
+
+        student_shots(browser, "after")
+        browser.close()
+    school.end_live_class_session(session_id, record_participation=False)
+    return written
+
+
 def _mck526_stamp_image_mc(school, session_id: int, item_id: int, urls: dict[str, str]) -> None:
     """Put stem and image-only options on one unpublished live item.
 
@@ -9762,6 +10071,7 @@ def main(argv: list[str] | None = None) -> int:
             "mck607",
             "mck609",
             "mck596",
+            "mck618",
         ),
         default="",
         help=(
@@ -9928,6 +10238,8 @@ def main(argv: list[str] | None = None) -> int:
             written.extend(shoot_mck607(args.base, state, out, path))
         if args.scenario == "mck609":
             written.extend(shoot_mck609(args.base, state, out, path))
+        if args.scenario == "mck618":
+            written.extend(shoot_mck618(args.base, state, out, path))
         if args.scenario == "mck496":
             written.extend(shoot_mck496(args.base, state, out, path))
         if args.url:

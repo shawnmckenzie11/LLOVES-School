@@ -3261,6 +3261,9 @@ def submit_catchup_board(
                         """,
                         (body, now, int(again["id"])),
                     )
+                _mark_catchup_formative_pending(
+                    school, item, payload, str(link["run_key"]), int(student_id)
+                )
             _finish_write(school, started)
         except QuestionBoardError:
             raise
@@ -3274,6 +3277,41 @@ def submit_catchup_board(
         "editing_locked": True,
         "read_only": True,
     }
+
+
+def _mark_catchup_formative_pending(
+    school: Any, item: Any, payload: dict[str, Any], link_run_key: str, student_id: int
+) -> None:
+    """Catch-up submit on a Formative: completed with earned 0 until approved.
+
+    The credit row uses ``-participation_items.id`` as its prompt id, so it
+    never meets a live prompt. Caller holds ``school._lock``.
+
+    Args:
+        school: Open school database.
+        item: ``participation_items`` row.
+        payload: Its question JSON.
+        link_run_key: Catch-up link run key.
+        student_id: Roster id.
+    """
+    try:
+        from formative_item import is_formative, mark_pending
+        from participation_weight import board_poll_worth
+    except ImportError:
+        from lms.formative_item import is_formative, mark_pending
+        from lms.participation_weight import board_poll_worth
+
+    if not is_formative(payload):
+        return
+    worth = board_poll_worth(str(item["prompt_kind"] or ""), payload) or 1
+    mark_pending(
+        school,
+        run_key=str(link_run_key),
+        credit_prompt_id=-int(item["id"]),
+        student_id=int(student_id),
+        question_key=str(item["question_key"]),
+        worth=int(worth),
+    )
 
 
 def _group_catchup_board_item(
