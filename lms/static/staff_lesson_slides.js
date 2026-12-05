@@ -7,7 +7,6 @@
 const root = document.getElementById("lesson-slides-root");
 const classId = root?.dataset.classId;
 let tableRows = [];
-let attendanceCaveat = "";
 
 /**
  * Format an ISO timestamp for teachers (local date + time).
@@ -226,11 +225,6 @@ function paintTable() {
   const otherHead = document.getElementById("ls-other-th");
   if (otherHead) otherHead.hidden = !showOther;
   document.getElementById("ls-questions-group")?.setAttribute("colspan", showOther ? "6" : "5");
-  const caveat = document.getElementById("ls-attendance-caveat");
-  if (caveat) {
-    caveat.textContent = attendanceCaveat;
-    caveat.hidden = !attendanceCaveat;
-  }
   if (!tableRows.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
@@ -506,7 +500,6 @@ async function loadTable() {
       return;
     }
     tableRows = Array.isArray(data.rows) ? data.rows : [];
-    attendanceCaveat = String(data.attendance_caveat || "");
     paintAutoCloseDays(data.catchup_auto_close_days);
     if (status) status.hidden = true;
     paintTable();

@@ -13,7 +13,6 @@
     body.staff-shell .wr-weeknav { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; margin: .5rem 0 1rem; }
     body.staff-shell .wr-weeknav .wr-week { font-weight: 600; }
     body.staff-shell .wr-weeknav .btn[aria-disabled="true"] { opacity: .5; pointer-events: none; }
-    body.staff-shell .wr-caveat { margin: .75rem 0; padding: .6rem .8rem; border: 1px solid #f59e0b; background: #fffbeb; color: #78350f; border-radius: 6px; }
     body.staff-shell .wr-table { border-collapse: collapse; width: 100%; margin: .75rem 0; }
     body.staff-shell .wr-table td,
     body.staff-shell .wr-table th { border: 1px solid var(--border, #ddd); padding: .4rem .6rem; text-align: left; vertical-align: top; font-weight: 400; }
@@ -76,10 +75,6 @@
       <span class="btn secondary" aria-disabled="true" title="Next week's report isn't ready yet." data-testid="next-week-disabled">Next week &rarr;</span>
       {% endif %}
     </div>
-
-    {% if caveat_text %}
-    <p class="wr-caveat" role="note" data-testid="attendance-caveat">{{ caveat_text }}</p>
-    {% endif %}
 
     {% if reports %}
     <table class="wr-table card">
