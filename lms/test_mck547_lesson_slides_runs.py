@@ -15,7 +15,6 @@ os.environ.pop("GOOGLE_CLIENT_ID", None)
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from lesson_slides_table import (  # noqa: E402
-    ATTENDANCE_CAVEAT,
     attended_count,
     build_lesson_slides_runs,
     build_lesson_slides_table,
@@ -90,15 +89,12 @@ class LessonSlidesRunsTests(RealVsTestFlowTests):
         self.assertEqual(sum(row["type_counts"].values()), 1)
         self.assertEqual(row["type_counts"]["mc"], 1)
 
-    def test_oct_21_caveat_only_for_runs_since_oct_21(self) -> None:
-        """The attendance caveat shows only when a shown run is on or after Oct 21."""
+    def test_attendance_caveat_is_not_in_the_payload(self) -> None:
+        """The Oct 21 attendance warning is gone after the MCK-542 apply."""
         self._end_run("M1", "C1", ended_iso="2026-10-14T14:30:00")
-        self.assertEqual(build_lesson_slides_runs(self.school, self.class_id)["attendance_caveat"], "")
+        self.assertNotIn("attendance_caveat", build_lesson_slides_runs(self.school, self.class_id))
         self._end_run("M1", "C2", ended_iso="2026-10-28T14:30:00")
-        self.assertEqual(
-            build_lesson_slides_runs(self.school, self.class_id)["attendance_caveat"],
-            ATTENDANCE_CAVEAT,
-        )
+        self.assertNotIn("attendance_caveat", build_lesson_slides_runs(self.school, self.class_id))
 
     def test_route_runs_only_and_default(self) -> None:
         """runs_only=1 returns run classes; the default route keeps every row."""

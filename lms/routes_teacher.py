@@ -4968,7 +4968,6 @@ def register_teacher(app, school, shared):
         prev_week: str | None = None,
         next_week: str | None = None,
         is_current_week: bool = False,
-        caveat_text: str = "",
         status: int = 200,
     ):
         """Render the weekly report (or the owner-only plan 404) in the A&P shell."""
@@ -4987,7 +4986,6 @@ def register_teacher(app, school, shared):
             prev_week=prev_week,
             next_week=next_week,
             is_current_week=is_current_week,
-            caveat_text=caveat_text,
         )
         response = make_response(page, status)
         response.headers["Cache-Control"] = "no-store"
@@ -5012,13 +5010,13 @@ def register_teacher(app, school, shared):
         from datetime import timedelta as _timedelta
 
         try:
-            from engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
+            from engagement_report import week_window
             from engagement_report_data import (
                 WeeklyReportUnavailable,
                 weekly_report_for_class,
             )
         except ImportError:  # pragma: no cover - package-style import
-            from lms.engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
+            from lms.engagement_report import week_window
             from lms.engagement_report_data import (
                 WeeklyReportUnavailable,
                 weekly_report_for_class,
@@ -5077,11 +5075,6 @@ def register_teacher(app, school, shared):
                 (first + _timedelta(days=7)).isoformat() if first < latest else None
             ),
             is_current_week=first == current_start,
-            caveat_text=(
-                ATTENDANCE_CAVEAT_TEXT
-                if any(r["quick"]["attendance"].get("caveat") for r in reports)
-                else ""
-            ),
         )
 
     def _serve_catchup_page(token: str, link: dict[str, Any]):

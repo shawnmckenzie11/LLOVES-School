@@ -1,8 +1,8 @@
 """MCK-543 / MCK-544: read a class's week from the school database.
 
 ``weekly_report_for_class`` builds every default-roster student's report in
-one pass: the runs, decks, rollup rows, answers, skips and the Oct 21
-attendance caveat are read once per class-week, not once per student.
+one pass: the runs, decks, rollup rows, answers and skips are read once
+per class-week, not once per student.
 ``weekly_report_for_student`` is the one-student form of the same code. Both
 only read. Nothing is stored, and no report row exists.
 
@@ -29,16 +29,12 @@ Sources, all existing:
 from __future__ import annotations
 
 import json
-import threading
-import time
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable
 
 try:
     from engagement_report import (
         FEATURE_KEY,
-        MCK542_ATTENDANCE_CAVEAT,
-        MCK542_SINCE,
         RunInput,
         WeekInput,
         build_weekly_report,
@@ -58,8 +54,6 @@ try:
 except ImportError:  # pragma: no cover - package-style import
     from lms.engagement_report import (
         FEATURE_KEY,
-        MCK542_ATTENDANCE_CAVEAT,
-        MCK542_SINCE,
         RunInput,
         WeekInput,
         build_weekly_report,
@@ -178,18 +172,6 @@ def _parse_teacher_state(raw: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
-
-
-_CAVEAT_TTL_S = 120.0
-_CAVEAT_MAX = 512
-_caveat_cache: dict[tuple[int, str, tuple[str, ...]], tuple[float, bool]] = {}
-_caveat_lock = threading.Lock()
-
-
-def clear_caveat_cache() -> None:
-    """Forget every cached Oct 21 caveat answer (tests, and after an apply)."""
-    with _caveat_lock:
-        _caveat_cache.clear()
 
 
 def _kept_runs(school: Any, class_id: int, window: Any) -> list[dict[str, Any]]:
@@ -437,54 +419,6 @@ def _catchup_in_week_by_student(
     return totals
 
 
-def _week_has_attendance_caveat(
-    school: Any, class_id: int, window: Any, run_keys: list[str]
-) -> bool:
-    """True when this class-week touches a column MCK-542 skipped or still needs.
-
-    Relies on :data:`MCK542_ATTENDANCE_CAVEAT`: flip it to False once the
-    production apply is verified and this returns False for every week.
-
-    The plan is read for this class only and only for the week's runs, from
-    the week start (never earlier than Oct 21, when the overcount began, so a
-    week wholly before that date reads nothing). The answer is cached per
-    class-week for a short time, so reopening the page does not re-plan.
-
-    Args:
-        school: Open ``SchoolDB``.
-        class_id: Game-show ``classes.id``.
-        window: The week.
-        run_keys: Run keys kept for the week.
-    """
-    if not MCK542_ATTENDANCE_CAVEAT or not run_keys:
-        return False
-    since = max(
-        (window.start - timedelta(days=1)).date().isoformat(), MCK542_SINCE
-    )
-    if window.end.date().isoformat() <= MCK542_SINCE:
-        return False
-    cache_key = (int(class_id), window.start.date().isoformat(), tuple(sorted(run_keys)))
-    now = time.monotonic()
-    with _caveat_lock:
-        hit = _caveat_cache.get(cache_key)
-        if hit is not None and hit[0] > now:
-            return hit[1]
-    try:
-        from mck542_attendance_recompute import plan_recompute
-    except ImportError:  # pragma: no cover - package-style import
-        from lms.mck542_attendance_recompute import plan_recompute
-
-    plans = plan_recompute(
-        school, since=since, class_ids={int(class_id)}, run_keys=set(run_keys)
-    )
-    needs = any(p.skip or p.conflicts or p.to_absent for p in plans)
-    with _caveat_lock:
-        if len(_caveat_cache) >= _CAVEAT_MAX:
-            _caveat_cache.clear()
-        _caveat_cache[cache_key] = (now + _CAVEAT_TTL_S, needs)
-    return needs
-
-
 def weekly_report_for_class(
     school: Any,
     class_id: int,
@@ -573,9 +507,6 @@ def weekly_report_for_class(
             }
         )
     catchup = _catchup_in_week_by_student(school, cid, window, roster, run_cache)
-    caveat = _week_has_attendance_caveat(
-        school, cid, window, [str(row["run_key"]) for row in kept]
-    )
     stamp = (now or datetime.now(window.start.tzinfo)).isoformat(timespec="seconds")
     reports: list[dict[str, Any]] = []
     for sid, name in names.items():
@@ -617,7 +548,6 @@ def weekly_report_for_class(
                     window=window,
                     runs=runs,
                     catchup_in_window=catchup.get(sid, 0),
-                    attendance_caveat=caveat,
                     generated_at=stamp,
                 )
             )

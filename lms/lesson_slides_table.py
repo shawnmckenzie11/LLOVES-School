@@ -773,9 +773,6 @@ def build_lesson_slides_table(school: Any, class_id: int) -> dict[str, Any]:
     }
 
 
-# Attendance counts from this date on may be too high until the MCK-542 apply runs.
-ATTENDANCE_CAVEAT_SINCE = "2026-10-21"
-ATTENDANCE_CAVEAT = "Attendance since Oct 21 may be too high. A fix is coming."
 _BOARD_ANSWER_WITH = frozenset({"board", "both"})
 _POLL_TYPE_TOKENS = frozenset({"poll", "share", "open", "open_ended"})
 _RANKING_TYPE_TOKENS = frozenset({"rank", "ranking", "team_rank"})
@@ -884,11 +881,6 @@ def build_lesson_slides_runs(school: Any, class_id: int) -> dict[str, Any]:
         row["attended_count"] = attended_count(school, class_id, str(row.get("run_key") or ""))
         rows.append(row)
     payload["rows"] = rows
-    payload["attendance_caveat"] = (
-        ATTENDANCE_CAVEAT
-        if any(str(r.get("last_run_at") or "") >= ATTENDANCE_CAVEAT_SINCE for r in rows)
-        else ""
-    )
     return payload
 
 

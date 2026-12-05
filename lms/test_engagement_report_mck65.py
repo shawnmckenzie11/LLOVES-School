@@ -17,7 +17,6 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime
-from unittest.mock import patch
 from pathlib import Path
 
 LMS_DIR = Path(__file__).resolve().parent
@@ -239,16 +238,15 @@ class BuilderTests(unittest.TestCase):
         board = next(s for s in r["detail"]["signals"] if s["signal"] == "board")
         self.assertAlmostEqual(board["share_of_group"], 0.44, places=6)
 
-    def test_official_and_caveat_pass_through(self) -> None:
+    def test_official_pass_through(self) -> None:
         r = _build(
             [_run(individual_offered=4, live_answered=2, official_answered=4, official_offered=4)],
-            attendance_caveat=True,
         )
         self.assertEqual(r["quick"]["individual"]["answered"], 2)
         self.assertEqual(r["quick"]["individual"]["offered"], 4)
         self.assertEqual(r["quick"]["individual"]["official"], {"answered": 4, "offered": 4})
-        self.assertTrue(r["quick"]["attendance"]["caveat"])
-        self.assertEqual(r["quick"]["attendance"]["note"], ER.ATTENDANCE_CAVEAT_TEXT)
+        self.assertNotIn("caveat", r["quick"]["attendance"])
+        self.assertNotIn("note", r["quick"]["attendance"])
         self.assertNotIn("catchup_opened", r["detail"]["live_vs_catchup"])
 
 
@@ -277,7 +275,6 @@ class LoaderFixture:
         self.client = self.app.test_client()
         self._ctx = self.app.app_context()
         self._ctx.push()
-        ERD.clear_caveat_cache()
         self.school.activate_from_semester_json()
         self.teacher = self.school.register_staff("teacher@example.com")
         offering = self.school.assign_course(
@@ -615,22 +612,6 @@ class LoaderTests(LoaderFixture, unittest.TestCase):
         per = next(p for p in r["detail"]["per_run"] if p["label"] == "M1C1")
         self.assertIsNone(per["attended"])
 
-    def test_oct21_caveat_on_a_skipped_column(self) -> None:
-        with self.school._lock:
-            live = self.school.conn.execute(
-                "SELECT id FROM live_class_sessions WHERE run_key = ?",
-                (self.run_a,),
-            ).fetchone()
-        self._sql("DELETE FROM live_session_attendees WHERE live_session_id = ?", (int(live["id"]),))
-        r = self._report(self.aspen)
-        att = r["quick"]["attendance"]
-        self.assertTrue(att["caveat"])
-        self.assertEqual(att["note"], ER.ATTENDANCE_CAVEAT_TEXT)
-        with patch.object(ERD, "MCK542_ATTENDANCE_CAVEAT", False):
-            off = self._report(self.aspen)
-        self.assertFalse(off["quick"]["attendance"]["caveat"])
-        self.assertNotIn("note", off["quick"]["attendance"])
-
     def test_bumped_from_two_of_four_shows_official_four_of_four(self) -> None:
         """AT18: a student bumped from 2/4 to 4/4 in Explore shows 4/4 official."""
         key = "run-official"
@@ -715,7 +696,7 @@ class LoaderTests(LoaderFixture, unittest.TestCase):
         self.assertEqual(r["quick"]["group_work"]["skipped_activities"], 0)
 
 
-    # ---- MCK-544: class-level pass, caveat scope, statement bound ----
+    # ---- MCK-544: class-level pass and statement bound ----
 
     def _count_statements(self, fn) -> int:
         """Run ``fn`` and count every SQL statement on the school and game connections."""
@@ -764,19 +745,16 @@ class LoaderTests(LoaderFixture, unittest.TestCase):
     def test_statement_count_is_bounded_by_the_week_not_by_history(self) -> None:
         """A class with 10x the history reads the same number of statements."""
         ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)  # warm lazy init
-        ERD.clear_caveat_cache()
         small = self._count_statements(
             lambda: ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
         )
         self._add_history(8, other_class=False)
         self._add_history(8, other_class=True)
-        ERD.clear_caveat_cache()
         medium = self._count_statements(
             lambda: ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
         )
         self._add_history(80, other_class=False)
         self._add_history(80, other_class=True)
-        ERD.clear_caveat_cache()
         large = self._count_statements(
             lambda: ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
         )
@@ -786,15 +764,13 @@ class LoaderTests(LoaderFixture, unittest.TestCase):
 
     def test_class_pass_reads_less_than_one_report_per_student(self) -> None:
         """The roster comes from one pass: no per-student fan-out of class reads."""
-        ERD.clear_caveat_cache()
         one_pass = self._count_statements(
             lambda: ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
         )
 
         def each() -> None:
             for sid in (self.aspen, self.birch, self.cedar):
-                ERD.clear_caveat_cache()
-                ERD.weekly_report_for_student(self.school, self.cid, sid, week=self.WEEK)
+                        ERD.weekly_report_for_student(self.school, self.cid, sid, week=self.WEEK)
 
         separate = self._count_statements(each)
         self.assertLess(one_pass, separate)
@@ -827,41 +803,6 @@ class LoaderTests(LoaderFixture, unittest.TestCase):
                 self.school, self.cid, sid, week=self.WEEK, now=now
             )
             self.assertEqual(alone, report)
-
-    def test_caveat_plan_is_scoped_to_the_class_week_and_cached(self) -> None:
-        """One scoped plan per class-week: week-start `since`, this class, these runs."""
-        import mck542_attendance_recompute as M542
-
-        calls: list[dict] = []
-        held: list[bool] = []
-        real = M542.plan_recompute
-
-        def spy(school, since="", class_ids=None, run_keys=None):
-            lock = getattr(school, "_lock", None)
-            held.append(bool(lock is not None and getattr(lock, "_is_owned", lambda: False)()))
-            calls.append({"since": since, "class_ids": class_ids, "run_keys": run_keys})
-            return real(school, since=since, class_ids=class_ids, run_keys=run_keys)
-
-        with patch.object(M542, "plan_recompute", spy):
-            ERD.clear_caveat_cache()
-            ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
-            ERD.weekly_report_for_class(self.school, self.cid, week=self.WEEK)
-            ERD.weekly_report_for_student(self.school, self.cid, self.aspen, week=self.WEEK)
-        self.assertEqual(len(calls), 1, "once per class-week, then cached")
-        call = calls[0]
-        self.assertEqual(call["since"], "2026-11-29")
-        self.assertNotEqual(call["since"], "0000-01-01")
-        self.assertEqual(call["class_ids"], {self.cid})
-        self.assertEqual(call["run_keys"], {self.run_a, self.run_b, "run-e"})
-        self.assertEqual(held, [False], "the school lock is not held across the plan read")
-
-    def test_caveat_is_not_planned_for_a_week_before_oct_21(self) -> None:
-        import mck542_attendance_recompute as M542
-
-        with patch.object(M542, "plan_recompute") as plan:
-            r = ERD.weekly_report_for_class(self.school, self.cid, week="2026-10-14")
-        plan.assert_not_called()
-        self.assertTrue(all(not x["quick"]["attendance"]["caveat"] for x in r))
 
     def test_plan_recompute_reads_only_the_asked_class(self) -> None:
         import mck542_attendance_recompute as M542
