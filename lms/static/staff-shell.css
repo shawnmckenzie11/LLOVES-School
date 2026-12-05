@@ -3414,6 +3414,9 @@ body.staff-shell.course-live #class-list-pane.class-list-drawer {
 }
 body.staff-shell.course-live.class-list-open #class-list-pane.class-list-drawer {
   transform: translateX(0);
+  /* Above .onb-check (z-index 85) so the Getting started card cannot
+     cover the lower pane, including at a 390px viewport. */
+  z-index: 90;
 }
 body.staff-shell.course-live #class-list-pane.class-list-drawer[hidden] {
   display: none !important;
@@ -3430,6 +3433,17 @@ body.staff-shell.course-live #class-list-pane .class-list-head {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem 0.55rem;
+}
+body.staff-shell #class-list-pane.is-chip-in-head .class-list-head .ap-att-earlier {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0.2rem 0.55rem;
+  flex: 0 0 auto;
+}
+body.staff-shell #class-list-pane.is-chip-in-head .ap-att-earlier-veil {
+  display: none;
 }
 body.staff-shell.course-live #class-list-pane.class-list-drawer * {
   pointer-events: auto;

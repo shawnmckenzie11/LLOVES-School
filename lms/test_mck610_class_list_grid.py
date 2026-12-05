@@ -192,6 +192,16 @@ class ClassListUiSourceTests(unittest.TestCase):
         self.assertNotIn("class-list-grid", self.js[start:end])
         self.assertNotIn("syncClassListGrid", self.js[start:end])
 
+    def test_client_signature_is_closed_item_ids_only(self) -> None:
+        sig = self.js.split("function classListGridSignature(")[1].split(
+            "\nasync function "
+        )[0]
+        self.assertIn('status || "") === "closed"', sig)
+        self.assertNotIn("engagement_rev", sig)
+        self.assertNotIn("roster", sig)
+        self.assertIn("function classListChipOverlaysGrid(", self.js)
+        self.assertIn("is-chip-in-head", self.js)
+
 
 if __name__ == "__main__":
     unittest.main()

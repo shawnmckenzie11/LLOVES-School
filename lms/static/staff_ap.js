@@ -11481,7 +11481,10 @@ function classListRosterOrder(students) {
 }
 
 /**
- * Ids of closed lifecycle items. The grid refetches only when this moves.
+ * Ids of closed lifecycle items only. An engagement or roster change does
+ * not refetch an already-open drawer until the next close or reopen, so
+ * light /state polls stay fetch-free. The server cache still keys on
+ * engagement_rev and roster count, so the next fetch is fresh.
  * @returns {string}
  */
 function classListGridSignature() {
@@ -11576,6 +11579,42 @@ function classListEarlierChipAria(n) {
 }
 
 /**
+ * Whether the mid band can keep one 56px question column after reserving
+ * the '+N earlier' chip. At a 390px viewport it cannot, so the chip moves
+ * into the Class List header instead of overlapping the column titles.
+ * @param {number} mid Space between the name and totals columns, in px.
+ * @param {number} total Closed question count.
+ * @param {number} [chipW]
+ * @param {number} [step]
+ * @returns {boolean}
+ */
+function classListChipOverlaysGrid(mid, total, chipW = 72, step = CLASS_LIST_Q_STEP_PX) {
+  const space = Math.max(0, Number(mid) || 0);
+  const n = Math.max(0, Number(total) || 0);
+  const chip = Math.max(0, Number(chipW) || 0);
+  const stride = Math.max(1, Number(step) || CLASS_LIST_Q_STEP_PX);
+  if (n * stride <= space) return false;
+  return Math.floor((space - chip - 8 + 0.01) / stride) >= 1;
+}
+
+/**
+ * How many 56px question columns fit beside the name, chip, and totals.
+ * @param {number} [mid]
+ * @param {number} [total]
+ * @param {number} [chipW]
+ * @param {number} [step]
+ * @returns {number}
+ */
+function classListVisibleQuestionCount(mid, total, chipW = 72, step = CLASS_LIST_Q_STEP_PX) {
+  const space = Math.max(0, Number(mid) || 0);
+  const overlay = classListChipOverlaysGrid(space, total, chipW, step);
+  const chip = Math.max(0, Number(chipW) || 0);
+  const stride = Math.max(1, Number(step) || CLASS_LIST_Q_STEP_PX);
+  const avail = space - (overlay ? chip + 8 : 0);
+  return Math.max(0, Math.floor((avail + 0.01) / stride));
+}
+
+/**
  * How many 56px question columns fit beside the name, chip, and totals.
  * @returns {number}
  */
@@ -11589,11 +11628,28 @@ function classListQuestionFit() {
   const mid =
     who instanceof HTMLElement && totals instanceof HTMLElement
       ? totals.getBoundingClientRect().left - who.getBoundingClientRect().right
-      : scroll.clientWidth - 88 - 152;
-  const n = classListGrid.questions.length;
-  const needsChip = n * step > Math.max(0, mid);
-  const avail = mid - (needsChip ? chip + 8 : 0);
-  return Math.max(0, Math.floor((avail + 0.01) / step));
+      : scroll.clientWidth - 88 - 164;
+  return classListVisibleQuestionCount(mid, classListGrid.questions.length, chip, step);
+}
+
+/**
+ * Mid-band width used to place or relocate the earlier chip.
+ * @returns {{mid: number, chipW: number, overlay: boolean}}
+ */
+function classListChipLayout() {
+  const scroll = $("ap-att-scroll");
+  const who = scroll?.querySelector(".ap-att-col-who, .ap-att-who");
+  const totals = scroll?.querySelector(".ap-att-col-totals, .ap-att-totals");
+  const chipW =
+    scroll instanceof HTMLElement
+      ? Number.parseFloat(getComputedStyle(scroll).getPropertyValue("--ap-chip-w")) || 72
+      : 72;
+  const mid =
+    who instanceof HTMLElement && totals instanceof HTMLElement
+      ? totals.getBoundingClientRect().left - who.getBoundingClientRect().right
+      : 0;
+  const overlay = classListChipOverlaysGrid(mid, classListGrid.questions.length, chipW);
+  return { mid, chipW, overlay };
 }
 
 /**
@@ -11692,18 +11748,29 @@ function syncClassListEarlierChip() {
   const scrolled = Math.floor((scroll.scrollLeft + 1) / step);
   const hidden = classListEarlierCount(classListGrid.questions.length, fit, scrolled);
   const label = classListEarlierChipLabel(hidden);
-  scroll.classList.toggle("has-earlier-chip", Boolean(label));
+  const layout = classListChipLayout();
+  const inHead = Boolean(label) && !layout.overlay;
   const wrap = scroll.closest(".ap-att-wrap") || scroll;
+  const pane = wrap.closest("#class-list-pane");
+  const head = pane?.querySelector(".class-list-head");
+  scroll.classList.toggle("has-earlier-chip", Boolean(label) && !inHead);
+  pane?.classList.toggle("is-chip-in-head", inHead);
+  if (chip instanceof HTMLElement && label) {
+    if (inHead && head && chip.parentElement !== head) head.appendChild(chip);
+    if (!inHead && wrap && chip.parentElement !== wrap) wrap.appendChild(chip);
+  } else if (chip instanceof HTMLElement && wrap && chip.parentElement !== wrap) {
+    wrap.appendChild(chip);
+  }
   const totals = scroll.querySelector(".ap-att-col-totals, .ap-att-totals");
   const cols = $("ap-att-cols");
   let rightPx = "";
   let topPx = "0px";
-  if (totals instanceof HTMLElement) {
+  if (!inHead && totals instanceof HTMLElement) {
     const wr = wrap.getBoundingClientRect();
     const tr = totals.getBoundingClientRect();
     rightPx = `${Math.max(0, Math.round(wr.right - tr.left))}px`;
   }
-  if (cols instanceof HTMLElement) {
+  if (!inHead && cols instanceof HTMLElement) {
     const wr = wrap.getBoundingClientRect();
     const cr = cols.getBoundingClientRect();
     topPx = `${Math.max(0, Math.round(cr.top - wr.top))}px`;
@@ -11712,8 +11779,8 @@ function syncClassListEarlierChip() {
     chip.hidden = !label;
     chip.textContent = label;
     chip.setAttribute("aria-label", classListEarlierChipAria(hidden) || "Earlier questions");
-    if (rightPx) chip.style.right = rightPx;
-    chip.style.top = topPx;
+    chip.style.right = rightPx;
+    chip.style.top = inHead ? "" : topPx;
   }
   if (veil instanceof HTMLElement) {
     // Header only: body marks under the chip are covered by the sticky

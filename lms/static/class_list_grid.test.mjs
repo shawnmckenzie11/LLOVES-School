@@ -41,6 +41,8 @@ const helpers = [
   "classListEarlierCount",
   "classListEarlierChipLabel",
   "classListEarlierChipAria",
+  "classListChipOverlaysGrid",
+  "classListVisibleQuestionCount",
   "classListGridSignature",
   "syncClassListGrid",
 ]
@@ -69,6 +71,14 @@ eq(
   3,
   "chip count after a window scroll"
 );
+{
+  const src = [functionSource("classListChipOverlaysGrid"), functionSource("classListVisibleQuestionCount")].join("\n");
+  const ctx = { CLASS_LIST_Q_STEP_PX: 64 };
+  eq(vm.runInNewContext(`${src}\nclassListChipOverlaysGrid(275, 9, 72, 64)`, ctx), true, "chip overlays the grid when 3 columns still fit");
+  eq(vm.runInNewContext(`${src}\nclassListVisibleQuestionCount(275, 9, 72, 64)`, ctx), 3, "three columns at the 540px mid band");
+  eq(vm.runInNewContext(`${src}\nclassListChipOverlaysGrid(105, 9, 72, 64)`, ctx), false, "chip leaves the grid at a 390px mid band");
+  eq(vm.runInNewContext(`${src}\nclassListVisibleQuestionCount(105, 9, 72, 64)`, ctx), 1, "one column stays visible at 390px");
+}
 
 const calls = [];
 const ctx = {
