@@ -27,6 +27,11 @@
   </style>
 </head>
 <body class="staff-shell staff-weekly-report">
+  {# Cut-offs match the shipped engagement_rubric.json (display only). #}
+  {% macro wr_extra(official) -%}
+    {%- set extra = official.answered - official.offered -%}
+    {%- if extra == extra|int -%}{{ extra|int }}{%- else -%}{{ extra }}{%- endif -%}
+  {%- endmacro %}
   <div class="wrap course-shell">
     <nav class="staff-top-menu no-print" aria-label="Staff navigation">
       <a class="staff-top-btn" href="{{ url_for('staff_home') }}">Dashboard</a>
@@ -105,6 +110,9 @@
           <td>
             {% if ind.official.offered %}
               {{ ind.official.answered }} of {{ ind.official.offered }} points
+              {% if ind.official.answered > ind.official.offered %}
+              <br><span class="wr-muted">incl. {{ wr_extra(ind.official) }} bonus</span>
+              {% endif %}
             {% else %}
               <span class="wr-muted">&ndash;</span>
             {% endif %}
@@ -129,6 +137,19 @@
             <details class="wr-detail">
               <summary>Why</summary>
               <p class="wr-muted">{{ ind.explanation }}</p>
+              {% if ind.status == 'scored' and ind.level and ind.score is not none %}
+              <p class="wr-muted" data-testid="level-why">
+                {%- if ind.level >= 4 -%}
+                The suggested level is L4 because the week's score ({{ ind.score }}) meets the L4 threshold (0.82).
+                {%- elif ind.level == 3 -%}
+                The suggested level is L3 because the week's score ({{ ind.score }}) is at or above the L3 threshold (0.68) and below L4 (0.82).
+                {%- elif ind.level == 2 -%}
+                The suggested level is L2 because the week's score ({{ ind.score }}) is at or above the L2 threshold (0.52) and below L3 (0.68).
+                {%- else -%}
+                The suggested level is L1 because the week's score ({{ ind.score }}) is below the L2 threshold (0.52).
+                {%- endif -%}
+              </p>
+              {% endif %}
               {% if not ind.official.offered %}
               <p class="wr-muted">not recorded</p>
               {% endif %}
@@ -138,7 +159,7 @@
                 <li>{{ run.label or 'Lesson' }} ({{ run.ended_on }}):
                   {% if run.attended is none %}attendance not recorded{% elif run.attended %}present{% else %}absent{% endif %},
                   {% if run.individual.official.offered %}
-                    {{ run.individual.official.answered }} of {{ run.individual.official.offered }} points{% if run.individual.answered %}, {{ run.individual.answered }} answered{% endif %}
+                    {{ run.individual.official.answered }} of {{ run.individual.official.offered }} points{% if run.individual.official.answered > run.individual.official.offered %}, incl. {{ wr_extra(run.individual.official) }} bonus{% endif %}{% if run.individual.answered %}, {{ run.individual.answered }} answered{% endif %}
                   {% else %}
                     not recorded
                   {% endif %}</li>

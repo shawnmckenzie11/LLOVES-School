@@ -4988,10 +4988,16 @@ def register_teacher(app, school, shared):
 
         try:
             from engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
-            from engagement_report_data import weekly_report_for_class
+            from engagement_report_data import (
+                WeeklyReportUnavailable,
+                weekly_report_for_class,
+            )
         except ImportError:  # pragma: no cover - package-style import
             from lms.engagement_report import ATTENDANCE_CAVEAT_TEXT, week_window
-            from lms.engagement_report_data import weekly_report_for_class
+            from lms.engagement_report_data import (
+                WeeklyReportUnavailable,
+                weekly_report_for_class,
+            )
 
         user = current_user()
         # Same owner check for every caller, before any report or roster read.
@@ -5012,7 +5018,14 @@ def register_teacher(app, school, shared):
         latest = _latest_completed_week_start()
         if week is None:
             week = latest.isoformat()
-        reports = weekly_report_for_class(school, class_id, week=week)
+        try:
+            reports = weekly_report_for_class(school, class_id, week=week)
+        except WeeklyReportUnavailable:
+            # has_feature and the loader's owner-plan check disagreed.
+            cls = school.enrich_class(school.game.get_class(class_id))
+            return _weekly_report_page_response(
+                user=user, class_id=class_id, cls=cls, plan_blocked=True, status=404
+            )
         window = week_window(week)
         first = window.start.date()
         current_start = week_window(None).start.date()

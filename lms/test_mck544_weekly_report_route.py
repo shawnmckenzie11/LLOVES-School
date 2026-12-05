@@ -246,6 +246,21 @@ class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
         n = self._count_statements(lambda: self.client.get(self.url()))
         self.assertLess(n, 400)
 
+
+    def test_owner_gets_styled_404_when_plan_checks_disagree(self) -> None:
+        """If has_feature is on but the loader's plan check is off, no 500."""
+        self.assertTrue(ERD.weekly_report_enabled(self.school, self.cid))
+        with patch.object(ERD, "weekly_report_enabled", return_value=False):
+            res = self.client.get(self.url())
+        self.assertEqual(res.status_code, 404)
+        html = res.get_data(as_text=True)
+        self.assertIn("The weekly engagement report comes with Pro. Ask your admin to upgrade.", html)
+        self.assertIn("See plans", html)
+        for name in ("Aspen", "Birch", "Cedar"):
+            self.assertNotIn(name, html)
+        self.assertNotIn("Internal Server Error", html)
+        self.assertNotIn("500", html[:200])
+
     def test_course_page_shows_the_link_to_a_pro_owner_only(self) -> None:
         course = f"/staff/class/{self.cid}?tab=ap&view=participation"
         pro = self.client.get(course).get_data(as_text=True)
@@ -295,6 +310,7 @@ class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
         with patch.object(ERD, "weekly_report_for_class", side_effect=with_official):
             scored = self.client.get(self.url()).get_data(as_text=True)
         self.assertIn("4.25 of 4 points", scored)
+        self.assertIn("incl. 0.25 bonus", scored)
         self.assertIn("2 of 3 points, 2 answered", scored)
         self.assertIn("3 answered in catch-up", scored)
         self.assertIn("Catch-up board points are not included in this score.", scored)
@@ -304,6 +320,29 @@ class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
         self.assertIn(">L2<", scored)
         self.assertNotIn("Engagement L2 (draft level)", scored)
         self.assertIn("Suggested level", scored)
+        self.assertIn("at or above the L2 threshold (0.52) and below L3 (0.68)", scored)
+
+        def with_bonus(*args, **kwargs):
+            reports = real(*args, **kwargs)
+            reports[0]["quick"]["individual"]["official"] = {"answered": 7, "offered": 6}
+            reports[0]["quick"]["individual"]["level"] = 1
+            reports[0]["quick"]["individual"]["score"] = 0.38
+            reports[0]["quick"]["individual"]["status"] = "scored"
+            reports[0]["detail"]["per_run"][0]["individual"]["official"] = {
+                "answered": 4, "offered": 3
+            }
+            return reports
+
+        with patch.object(ERD, "weekly_report_for_class", side_effect=with_bonus):
+            over = self.client.get(self.url()).get_data(as_text=True)
+        self.assertIn("7 of 6 points", over)
+        self.assertIn("incl. 1 bonus", over)
+        self.assertIn("4 of 3 points, incl. 1 bonus", over)
+        self.assertIn(
+            "The suggested level is L1 because the week's score (0.38) "
+            "is below the L2 threshold (0.52).",
+            over,
+        )
 
     def _count_statements(self, fn) -> int:
         """Run ``fn`` and count SQL statements on the school and game connections."""
