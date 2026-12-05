@@ -525,6 +525,26 @@ class FormativeLiveTests(_LiveBase):
             self.assertEqual(row.get("type"), "engagement_self", row.get("type"))
             self.assertEqual(int(row.get("student_id")), self.ids[0])
 
+    def test_approve_is_visible_after_session_row_memo(self) -> None:
+        """MCK-620: a primed session memo does not hide an Approve from /state."""
+        item = self._add("Memo approve", 3)
+        pid = int(item["prompt_id"])
+        self.school.append_question_board_ops(
+            self.session_id, pid, self.ids[0], _stroke("m")
+        )
+        primed = self.school.get_live_session(self.session_id)
+        assert primed is not None
+        self.assertEqual(primed.get("status"), "active")
+        ok = self._approve(item, self.ids[0], "Clear work.", 2)
+        self.assertEqual(ok.status_code, 200, ok.get_json())
+        state = self.school.student_live_items_payload(self.session_id, self.ids[0])
+        card = next(q for q in state["active_questions"] if int(q["prompt"]["id"]) == pid)
+        self.assertEqual(card["formative"]["state"], "approved")
+        self.assertEqual(int(card["formative"]["earned"]), 2)
+        again = self.school.get_live_session(self.session_id)
+        assert again is not None
+        self.assertEqual(again.get("status"), "active")
+
     def test_quit_drops_formative_rows(self) -> None:
         """Quit saves nothing: drafts and approvals for the session go."""
         item = self._add("Quit", 2)

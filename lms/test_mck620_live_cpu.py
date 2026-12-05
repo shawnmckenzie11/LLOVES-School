@@ -216,6 +216,22 @@ class Mck620LiveCpuTests(unittest.TestCase):
         self.assertEqual(expect.status_code, 200)
         self.assertGreater(calls["expectations"], 0)
 
+    def test_end_class_invalidates_session_row_memo(self) -> None:
+        """Ending a class is visible on the next get_live_session (eyes already off)."""
+        first = self.school.get_live_session(self.session_id)
+        assert first is not None
+        self.assertEqual(first.get("status"), "active")
+        teacher = first.get("teacher_state") or {}
+        self.assertFalse(bool(teacher.get("eyes_up")))
+        ended = self.school.end_live_class_session(
+            self.session_id, record_participation=False
+        )
+        assert ended is not None
+        self.assertEqual(ended.get("status"), "ended")
+        second = self.school.get_live_session(self.session_id)
+        assert second is not None
+        self.assertEqual(second.get("status"), "ended")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53466,6 +53466,7 @@ class SchoolDB(LovesDB):
                     int(session_id),
                     str(session_row.get("ended_at") or _now()),
                 )
+            self._invalidate_teacher_state_caches_after_raw_write(int(session_id))
             return self.get_live_session(session_id)
         now = _now()
         preset = str(session_row.get("ended_at") or "").strip()
@@ -53523,6 +53524,7 @@ class SchoolDB(LovesDB):
             )
         if self.presence is not None:
             self.presence.mark_session_ended(int(session_id), ended_value)
+        self._invalidate_teacher_state_caches_after_raw_write(int(session_id))
         self.bump_live_card_cache(session_id=int(session_id), tier1=True)
         return self.get_live_session(session_id)
 
