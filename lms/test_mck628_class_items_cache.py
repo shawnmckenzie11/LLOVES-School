@@ -386,6 +386,50 @@ class Mck628InvalidationTests(Mck628Base):
         self.assertEqual(row["status"], "closed")
         self.assertFalse(row["can_submit"])
 
+    def test_hide_minimize_after_a_cached_build_reaches_the_next_build(self) -> None:
+        """Minimize is visible on the next /state, even when the stamp stays put."""
+        self._class()
+        frozen = "2026-12-05T16:00:00"
+        with mock.patch("school_db._now", return_value=frozen):
+            published = self._publish("q-one", "individual")
+            before = next(
+                r
+                for r in self._state(self.student_ids[0])["live_items"]
+                if int(r["id"]) == int(published["id"])
+            )
+            self.assertFalse(before["students_minimized"])
+            self.school.update_live_session_item_settings(
+                self.session_id, int(published["id"]), students_minimized=True
+            )
+            row = next(
+                r
+                for r in self._state(self.student_ids[1])["live_items"]
+                if int(r["id"]) == int(published["id"])
+            )
+        self.assertTrue(row["students_minimized"])
+
+    def test_show_results_after_a_cached_build_reaches_the_next_build(self) -> None:
+        """show_live_results is also a no-stamp settings write (same function)."""
+        self._class()
+        frozen = "2026-12-05T16:00:00"
+        with mock.patch("school_db._now", return_value=frozen):
+            published = self._publish("q-one", "individual")
+            before = next(
+                r
+                for r in self._state(self.student_ids[0])["live_items"]
+                if int(r["id"]) == int(published["id"])
+            )
+            flipped = not bool(before["show_live_results"])
+            self.school.update_live_session_item_settings(
+                self.session_id, int(published["id"]), show_live_results=flipped
+            )
+            row = next(
+                r
+                for r in self._state(self.student_ids[1])["live_items"]
+                if int(r["id"]) == int(published["id"])
+            )
+        self.assertEqual(bool(row["show_live_results"]), flipped)
+
     def test_timer_close_inside_a_build_skips_the_store(self) -> None:
         """A close that lands mid-build (timer at 0:00) leaves no cache row behind."""
         self._class()
@@ -417,6 +461,20 @@ class Mck628InvalidationTests(Mck628Base):
             cache.time, "monotonic", return_value=base + SHARED_CACHE_TTL_S + 0.01
         ):
             self.assertIsNone(get_student_shared_slices(key)[0], "stale past the TTL")
+
+    def test_missed_hook_expires_within_ttl_item_settings(self) -> None:
+        """C2: a missed settings hook stays cached until the TTL, not after."""
+        self._class()
+        frozen = "2026-12-05T16:00:00"
+        with mock.patch("school_db._now", return_value=frozen):
+            published = self._publish("q-one", "individual")
+
+            def write() -> None:
+                self.school.update_live_session_item_settings(
+                    self.session_id, int(published["id"]), students_minimized=True
+                )
+
+            self._assert_hook_or_ttl(write)
 
     def test_missed_hook_expires_within_ttl_rank_display_pending(self) -> None:
         self._class()

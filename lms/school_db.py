@@ -26677,6 +26677,10 @@ class SchoolDB(LovesDB):
                 tuple(params),
             )
             self.conn.commit()
+        # These flags are not all in the poll stamp; updated_at has 1 s
+        # resolution, so a same-second write would otherwise stay cached
+        # until the TTL (MCK-628 / QA PR #608).
+        self._note_class_build_write(session_id=int(session_id))
         if (
             stored_publish is not None
             and str(item.get("kind") or "") == "whiteboard"
