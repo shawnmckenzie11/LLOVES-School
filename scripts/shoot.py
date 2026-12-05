@@ -7915,8 +7915,208 @@ def shoot_mck607(base: str, state_path: Path, out_dir: Path, path: Path) -> list
     return written
 
 
+def _mck609_publish_mc(
+    school,
+    class_id: int,
+    session_id: int,
+    maple_id: int,
+    stem: str,
+    page_number: int,
+    *,
+    answer: str | None = None,
+    minimized: bool = False,
+) -> int:
+    """Publish one individual MC, optionally answer and/or minimize it."""
+    placement = school.add_staff_question_to_class_playlist(
+        class_id,
+        "M1",
+        "C2",
+        question_type="mc",
+        text=stem,
+        page_number=page_number,
+        stage="round",
+        options=["8", "9", "10", "11"],
+        correct_index=2,
+    )
+    school.ensure_live_session_items(session_id)
+    item = next(
+        row
+        for row in school.list_live_session_items(session_id)
+        if str(row.get("item_id") or "") == str(placement.get("item_id") or "")
+    )
+    live_id = int(item["id"])
+    published = school.publish_live_session_item(
+        session_id, live_id, publish_mode="individual"
+    )
+    if answer:
+        prompt = school._prompt_for_live_item(published)
+        if prompt is None:
+            raise SystemExit("published mc missing prompt")
+        school.submit_live_prompt_response(int(prompt["id"]), maple_id, {"choice": answer})
+    if minimized:
+        school.update_live_session_item_settings(
+            session_id, live_id, students_minimized=True
+        )
+    return live_id
+
+
+def _mck609_student_page(browser, origin: str, visit: str, width: int, height: int):
+    """Open a real student login and reach /student/home without extra clicks."""
+    ctx = browser.new_context(viewport={"width": width, "height": height})
+    page = ctx.new_page()
+    page.goto(f"{origin}/student/s/{visit}", wait_until="domcontentloaded")
+    _mck215_reach_live_home(page)
+    page.wait_for_timeout(1500)
+    return ctx, page
+
+
+def _mck609_mask(page) -> None:
+    """Hide demo identity on a student shot."""
+    _mask_demo_identity(page)
+    page.evaluate(
+        """() => {
+          const name = document.getElementById("me-name");
+          if (name) name.textContent = "Ava";
+        }"""
+    )
+
+
+def _mck609_probe(page) -> dict:
+    """Read toggle, list, still-open line, and leftover minimized bars."""
+    return page.evaluate(
+        r"""() => {
+          const toggle = document.getElementById("answered-toggle");
+          const host = document.getElementById("me-answered-stack");
+          const list = document.getElementById("answered-list");
+          const hidden = (el) => {
+            if (!el) return true;
+            if (el.hidden) return true;
+            if (el.closest("[hidden]")) return true;
+            return getComputedStyle(el).display === "none";
+          };
+          const bars = [...document.querySelectorAll(".student-minimized-bar")].filter(
+            (el) => !el.closest("[hidden]")
+          );
+          return {
+            engagement: (document.getElementById("me-engagement") || {}).textContent || "",
+            toggleHidden: hidden(toggle) || hidden(host),
+            toggleLabel: toggle ? (toggle.innerText || "").replace(/\s+/g, " ").trim() : "",
+            expanded: toggle ? toggle.getAttribute("aria-expanded") === "true" : false,
+            stillOpen: Boolean(toggle && toggle.querySelector(".answered-open") && !hidden(toggle.querySelector(".answered-open"))),
+            listHidden: hidden(list),
+            listText: list && !hidden(list) ? (list.innerText || "").replace(/\s+/g, " ").trim() : "",
+            barCount: bars.length,
+            barText: bars.map((el) => (el.innerText || "").replace(/\s+/g, " ").trim()),
+          };
+        }"""
+    )
+
+
+def _shoot_mck609_answered_row_states(
+    browser,
+    school,
+    class_id: int,
+    teacher_id: int,
+    maple_id: int,
+    origin: str,
+    out_dir: Path,
+) -> list[Path]:
+    """Desktop and phone shots of the score-card answered row.
+
+    Covers collapsed, collapsed+still-open, expanded, expanded+still-open,
+    and empty. A real student visit token is used. After the join flow the
+    page is not clicked except to expand the row where that state is under
+    test. The old minimized bar must never appear while collapsed.
+    """
+    written: list[Path] = []
+
+    def start_session():
+        _mck208_end_active_live(school, class_id)
+        live = school.start_live_class_session(class_id, teacher_id, is_test=True)
+        session_id = int(live["id"])
+        school.set_live_session_teacher_state(
+            session_id,
+            live_module="M1",
+            live_slot="C2",
+            stage="round",
+            page_number=4,
+            page_id="round_1",
+            class_set=True,
+        )
+        school.join_live_class_session(session_id, maple_id, codename="Maple")
+        attendees = school.list_live_session_attendees(session_id)
+        visit = str(next(row["visit_token"] for row in attendees if row.get("codename") == "Maple"))
+        return session_id, visit
+
+    def shoot_state(label: str, session_id: int, visit: str, *, expand: bool, expect_toggle: bool, expect_still_open: bool):
+        for width, height in ((1280, 800), (390, 844)):
+            ctx, page = _mck609_student_page(browser, origin, visit, width, height)
+            if expect_toggle:
+                page.locator("#answered-toggle").wait_for(state="visible", timeout=20000)
+                if expand:
+                    page.locator("#answered-toggle").click()
+                    page.locator("#answered-list").wait_for(state="visible", timeout=10000)
+            else:
+                page.wait_for_selector("#me-engagement, .student-home", timeout=30000)
+                page.wait_for_timeout(800)
+            info = _mck609_probe(page)
+            if info["barCount"]:
+                raise SystemExit(
+                    f"minimized bar still visible ({label} {width}): {info['barText']}"
+                )
+            if expect_toggle:
+                if info["toggleHidden"]:
+                    raise SystemExit(f"answered toggle hidden ({label} {width})")
+                if "Answered questions" not in info["toggleLabel"]:
+                    raise SystemExit(f"missing Answered questions label ({label} {width}): {info['toggleLabel']}")
+                if expect_still_open and not info["stillOpen"]:
+                    raise SystemExit(f"missing still-open line ({label} {width}): {info['toggleLabel']}")
+                if (not expect_still_open) and info["stillOpen"]:
+                    raise SystemExit(f"unexpected still-open line ({label} {width}): {info['toggleLabel']}")
+                if expand and info["listHidden"]:
+                    raise SystemExit(f"answered list hidden after expand ({label} {width})")
+                if (not expand) and not info["listHidden"]:
+                    raise SystemExit(f"answered list visible while collapsed ({label} {width})")
+            elif not info["toggleHidden"]:
+                raise SystemExit(f"answered toggle visible on empty state ({label} {width})")
+            _mck609_mask(page)
+            shot = out_dir / f"mck609-{label}-{width}.png"
+            page.screenshot(path=str(shot))
+            written.append(shot)
+            ctx.close()
+        school.end_live_class_session(session_id, record_participation=False)
+        _mck208_end_active_live(school, class_id)
+
+    session_id, visit = start_session()
+    _mck609_publish_mc(school, class_id, session_id, maple_id, "Which sum is 10?", 4, answer="C")
+    shoot_state("collapsed", session_id, visit, expand=False, expect_toggle=True, expect_still_open=False)
+
+    session_id, visit = start_session()
+    _mck609_publish_mc(school, class_id, session_id, maple_id, "Which sum is 10?", 4, answer="C")
+    _mck609_publish_mc(
+        school, class_id, session_id, maple_id, "Still open item", 5, minimized=True
+    )
+    shoot_state("collapsed-still-open", session_id, visit, expand=False, expect_toggle=True, expect_still_open=True)
+
+    session_id, visit = start_session()
+    _mck609_publish_mc(school, class_id, session_id, maple_id, "Which sum is 10?", 4, answer="C")
+    shoot_state("expanded", session_id, visit, expand=True, expect_toggle=True, expect_still_open=False)
+
+    session_id, visit = start_session()
+    _mck609_publish_mc(school, class_id, session_id, maple_id, "Which sum is 10?", 4, answer="C")
+    _mck609_publish_mc(
+        school, class_id, session_id, maple_id, "Still open item", 5, minimized=True
+    )
+    shoot_state("expanded-still-open", session_id, visit, expand=True, expect_toggle=True, expect_still_open=True)
+
+    session_id, visit = start_session()
+    _mck609_publish_mc(school, class_id, session_id, maple_id, "Waiting only", 6)
+    shoot_state("empty", session_id, visit, expand=False, expect_toggle=False, expect_still_open=False)
+    return written
+
+
 def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list[Path]:
-    """MCK-609: student phone stack pill, closed SYW, and End celebration.
+    """MCK-609: student score-card answered row, closed SYW, and End celebration.
 
     Uses the same sqlite as the running dev server (``db_path()``, default
   ``lms/data/lloves.sqlite``). Do not point ``LLOVES_DB`` at a different file.
@@ -8085,7 +8285,7 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         student = phone2.new_page()
         student.goto(f"{origin}/student/s/{visit2}", wait_until="domcontentloaded")
         _mck215_reach_live_home(student)
-        student.locator("#answered-stack-pill").wait_for(state="visible", timeout=20000)
+        student.locator("#answered-toggle").wait_for(state="visible", timeout=20000)
         _mask_demo_identity(student)
         student.evaluate("""() => {
           const name = document.getElementById("me-name");
@@ -8094,13 +8294,24 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         pill = out_dir / "mck609-answered-stack-pill-390.png"
         student.locator(".student-chrome-top").screenshot(path=str(pill))
         written.append(pill)
-        student.locator("#answered-stack-pill").click()
+        student.locator("#answered-toggle").click()
         panel = out_dir / "mck609-answered-stack-panel-390.png"
         student.locator(".student-chrome-top").screenshot(path=str(panel))
         written.append(panel)
         phone2.close()
         school.end_live_class_session(sid2, record_participation=False)
         _mck208_end_active_live(school, class_id)
+        written.extend(
+            _shoot_mck609_answered_row_states(
+                browser,
+                school,
+                class_id,
+                int(teacher["id"]),
+                maple_id,
+                origin,
+                out_dir,
+            )
+        )
 
         live_wait = school.start_live_class_session(class_id, int(teacher["id"]), is_test=True)
         sid_wait = int(live_wait["id"])
@@ -8141,14 +8352,14 @@ def shoot_mck609(base: str, state_path: Path, out_dir: Path, path: Path) -> list
         wait_page.wait_for_selector("#live-question-stack .student-live-card", timeout=30000)
         pill_hidden = wait_page.evaluate(
             """() => {
-              const pill = document.getElementById("answered-stack-pill");
+              const pill = document.getElementById("answered-toggle");
               if (!pill) return true;
               if (pill.hidden) return true;
               return getComputedStyle(pill).display === "none";
             }"""
         )
         if not pill_hidden:
-            raise SystemExit("answered-stack pill visible with zero stack count (MCK-609)")
+            raise SystemExit("answered toggle visible with zero stack count (MCK-609)")
         _mask_demo_identity(wait_page)
         waiting_shot = out_dir / "mck609-waiting-no-stack-pill-390.png"
         wait_page.screenshot(path=str(waiting_shot))

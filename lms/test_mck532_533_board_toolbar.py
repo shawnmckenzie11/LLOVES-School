@@ -303,7 +303,7 @@ class BoardToolbarBrowserTests(unittest.TestCase):
             if key in {
                 "toolbar", "actStatus", "midStrokeDown", "midCards", "midMinimized",
                 "midDelta", "topDelta", "midInk", "afterInk", "cardsBefore", "cardsAfter",
-                "minimizedAfter", "minimizedBefore", "errors",
+                "minimizedAfter", "minimizedBefore", "stillOpenAfter", "errors",
             }
         }
         (EVIDENCE / "e2e-result.json").write_text(json.dumps(safe, indent=2), encoding="utf-8")
@@ -327,6 +327,7 @@ class BoardToolbarBrowserTests(unittest.TestCase):
         applied = (
             out["minimizedAfter"] > out["minimizedBefore"]
             or out["cardsAfter"] < out["cardsBefore"]
+            or out.get("stillOpenAfter")
         )
         self.assertTrue(applied, "minimize did not reach the student stack")
         self.assertTrue((EVIDENCE / "toolbar-360.png").is_file())

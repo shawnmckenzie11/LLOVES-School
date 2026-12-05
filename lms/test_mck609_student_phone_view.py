@@ -57,13 +57,40 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
         self.assertIn("studentCelebrateOnly(payload)", me)
 
     def test_answered_stack_dom(self) -> None:
-        """Stack pill and inline panel live in the student header chrome."""
+        """Score-card toggle and list live under Group engagement."""
         html = (LMS_DIR / "templates" / "student" / "home.html").read_text(encoding="utf-8")
-        self.assertIn('id="answered-stack-pill"', html)
-        self.assertIn('id="answered-stack-panel"', html)
-        self.assertIn('aria-controls="answered-stack-panel"', html)
+        self.assertIn('class="answered-toggle"', html)
+        self.assertIn('id="answered-toggle"', html)
+        self.assertIn('id="answered-list"', html)
+        self.assertIn('aria-controls="answered-list"', html)
+        self.assertIn("Answered questions", html)
+        self.assertNotIn('id="answered-stack-pill"', html)
         self.assertIn(">Send</button>", html)
         self.assertNotIn(">Done</button>", html)
+
+    def test_answered_list_stays_in_student_chrome(self) -> None:
+        """The expanded list lives in the sidebar chrome, not under the live card.
+
+        Production c22f1737 moved #answered-stack-panel-wrap into
+        #live-response (MCK-618). Desktop .live-question-stack is
+        position:absolute and covers that panel, so expand and
+        minimize look broken in every class. The score-card list
+        must stay inside the header and out of the live response.
+        """
+        html = (LMS_DIR / "templates" / "student" / "home.html").read_text(encoding="utf-8")
+        header, after = html.split("</header>", 1)
+        self.assertIn('id="answered-toggle"', header)
+        self.assertIn('id="answered-list"', header)
+        self.assertIn('id="live-response"', after)
+        self.assertNotIn('id="answered-list"', after)
+        self.assertNotIn('id="answered-stack-panel-wrap"', html)
+        self.assertNotIn('id="answered-stack-panel"', html)
+        css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
+        self.assertIn(".live-question-stack {", css)
+        stack = css.split(".live-question-stack {")[1].split("}", 1)[0]
+        self.assertIn("position: absolute", stack)
+        self.assertNotIn("student-live-response > .answered-stack-panel-wrap", css)
+        self.assertNotIn("body.student-home > .answered-stack-panel-wrap", css)
 
     def test_closed_board_snapshot_get_count(self) -> None:
         """Closed mounts dedupe to one question-board GET; open boards add none."""
@@ -81,9 +108,13 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
     def test_answered_stack_hidden_css(self) -> None:
         """[hidden] on stack chrome wins over flex display rules."""
         css = (LMS_DIR / "static" / "student-portal.css").read_text(encoding="utf-8")
-        self.assertIn("#answered-stack-pill[hidden]", css)
+        self.assertIn("#answered-toggle[hidden]", css)
+        self.assertIn("#answered-list[hidden]", css)
         self.assertIn(".me-answered-stack[hidden]", css)
-        block = css.split("#answered-stack-pill[hidden]")[1].split("}", 1)[0]
+        self.assertIn("var(--warn", css)
+        self.assertIn("min-height: 44px", css)
+        self.assertIn("max-height: 55vh", css)
+        block = css.split("#answered-toggle[hidden]")[1].split("}", 1)[0]
         self.assertIn("display: none", block)
 
     def test_board_close_hook_and_mck587(self) -> None:
@@ -130,17 +161,20 @@ class Mck609StudentPhoneViewTests(unittest.TestCase):
         self.assertNotIn("<button", celebrate)
 
     def test_stack_pill_metadata(self) -> None:
-        """Pill uses sessionStorage, aria labels, and stack count."""
+        """Toggle uses sessionStorage, Wonder copy, and still-open count."""
         portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
         stack_fn = portal.split("function paintAnsweredStackChrome(")[1].split(
             "function paintLifecycleQuestionStack("
         )[0]
         self.assertIn("answeredStackAriaLabel", stack_fn)
         self.assertIn("readAnsweredStackExpanded", stack_fn)
-        self.assertIn("answered-stack-dot", stack_fn)
+        self.assertIn("ANSWERED_COPY", stack_fn)
+        self.assertIn("answered-open", stack_fn)
         self.assertIn("partitionAnsweredStack", portal)
         self.assertIn("answeredStackCardRenderer", portal)
-        self.assertIn("writeAnsweredStackExpanded(false)", stack_fn)
+        self.assertIn("shouldAutoCollapseAnsweredList", portal)
+        self.assertIn("cueAnsweredMinimize", portal)
+        self.assertIn('event.key !== "Escape"', portal)
 
 
 class Mck609AcceptanceTests(Base):
@@ -259,11 +293,28 @@ class Mck609AcceptanceTests(Base):
     def test_stack_partition_excludes_active_open(self) -> None:
         """Answered rows collapse; the lone open question stays on-screen in JS."""
         portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
-        self.assertIn("let stackForPill = stackSplit.stack", portal)
-        self.assertIn("const focusRow = stackForPill.find", portal)
+        self.assertIn("finalizeAnsweredStack(stackSplit", portal)
+        self.assertIn("leftoverMinimizedBars(minimizedCards", portal)
         self.assertIn("paintAnsweredStackChrome(stackForPill", portal)
+        self.assertNotIn("stacked = stackForPill.slice();", portal)
         stack_js = (LMS_DIR / "static" / "student_answered_stack.js").read_text(encoding="utf-8")
         self.assertIn("openMinimizedUnanswered", stack_js)
+        self.assertIn("export function finalizeAnsweredStack(", stack_js)
+
+    def test_minimized_answered_mc_joins_pill(self) -> None:
+        """Teacher-minimized cards enter the list; leftover bars stay empty when collapsed."""
+        portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
+        paint = portal.split("function paintLifecycleQuestionStack(")[1].split(
+            "function lifecycleAnswerFromCard("
+        )[0]
+        self.assertIn("openCards.push(item);", paint)
+        self.assertIn("leftoverMinimizedBars", paint)
+        self.assertIn("listExpanded", paint)
+        self.assertIn("Include minimized cards so partition can tuck them behind the list.", paint)
+        stack_js = (LMS_DIR / "static" / "student_answered_stack.js").read_text(encoding="utf-8")
+        self.assertIn("export const ANSWERED_COPY", stack_js)
+        self.assertIn('rowLabel: "Answered questions"', stack_js)
+        self.assertIn("if (!expanded) return [];", stack_js)
 
 
     def test_closed_board_read_returns_strokes(self) -> None:

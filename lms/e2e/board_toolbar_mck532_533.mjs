@@ -98,6 +98,9 @@ function boardGeo(page) {
       h: box ? box.height : null,
       cards: document.querySelectorAll("#live-question-stack-body .student-live-card").length,
       minimizedBars: document.querySelectorAll(".student-minimized-bar").length,
+      stillOpenCue: Boolean(
+        document.querySelector("#answered-toggle .answered-open, #answered-list .answered-list-item.is-open")
+      ),
       scrollTop: body ? body.scrollTop : null,
       strokeDown: Boolean(document.querySelector("canvas.student-canvas.is-stroke-down")),
     };
@@ -170,7 +173,8 @@ const t1 = Date.now();
 while (
   Date.now() - t1 < 25000 &&
   after.minimizedBars === before.minimizedBars &&
-  after.cards === before.cards
+  after.cards === before.cards &&
+  !after.stillOpenCue
 ) {
   await sleep(100);
   after = await boardGeo(page);
@@ -195,6 +199,7 @@ console.log(JSON.stringify({
   cardsAfter: after.cards,
   minimizedAfter: after.minimizedBars,
   minimizedBefore: before.minimizedBars,
+  stillOpenAfter: after.stillOpenCue,
   errors,
 }));
 await context.close();
