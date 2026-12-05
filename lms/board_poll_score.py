@@ -133,6 +133,28 @@ def _worth_for_prompt(school: Any, prompt_id: int) -> tuple[int | None, dict[str
     return worth, row
 
 
+def _prompt_is_formative(school: Any, prompt_id: int, item: dict[str, Any] | None) -> bool:
+    """True when this prompt (or its lifecycle row) is a MCK-618 Formative board.
+
+    Args:
+        school: Open school database.
+        prompt_id: ``live_session_prompts.id``.
+        item: Lifecycle row from ``_worth_for_prompt``.
+    """
+    try:
+        from formative_item import is_formative
+    except ImportError:
+        from lms.formative_item import is_formative
+
+    with school._lock:
+        prompt = school.conn.execute(
+            "SELECT payload FROM live_session_prompts WHERE id = ?", (int(prompt_id),)
+        ).fetchone()
+    if prompt is not None and is_formative(prompt["payload"]):
+        return True
+    return bool(item) and is_formative((item or {}).get("item_json"))
+
+
 def _run_key(school: Any, session_id: int) -> str:
     """Current run key for a live session.
 
@@ -195,6 +217,7 @@ def note_contribution(
     qkey = question_key_for(item)
     now = _stamp()
     already = False
+    formative = _prompt_is_formative(school, int(prompt_id), item)
     with school._lock:
         prior = school.conn.execute(
             """
@@ -206,23 +229,39 @@ def note_contribution(
         already = prior is not None and int(prior["completed"] or 0) == 1
         if already:
             return
-        school.conn.execute(
-            """
-            INSERT INTO board_poll_credit (
-                run_key, prompt_id, student_id, question_key, worth,
-                completed, delta, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 1, 0, ?)
-            ON CONFLICT(run_key, prompt_id, student_id) DO UPDATE SET
-                completed = 1,
-                worth = excluded.worth,
-                question_key = CASE
-                    WHEN board_poll_credit.question_key = '' THEN excluded.question_key
-                    ELSE board_poll_credit.question_key
-                END,
-                updated_at = excluded.updated_at
-            """,
-            (run_key, int(prompt_id), int(student_id), qkey, int(worth), now),
-        )
+        if formative:
+            # MCK-618: earned stays 0 until the teacher approves.
+            try:
+                from formative_item import mark_pending
+            except ImportError:
+                from lms.formative_item import mark_pending
+
+            mark_pending(
+                school,
+                run_key=run_key,
+                credit_prompt_id=int(prompt_id),
+                student_id=int(student_id),
+                question_key=qkey,
+                worth=int(worth),
+            )
+        else:
+            school.conn.execute(
+                """
+                INSERT INTO board_poll_credit (
+                    run_key, prompt_id, student_id, question_key, worth,
+                    completed, delta, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1, 0, ?)
+                ON CONFLICT(run_key, prompt_id, student_id) DO UPDATE SET
+                    completed = 1,
+                    worth = excluded.worth,
+                    question_key = CASE
+                        WHEN board_poll_credit.question_key = '' THEN excluded.question_key
+                        ELSE board_poll_credit.question_key
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                (run_key, int(prompt_id), int(student_id), qkey, int(worth), now),
+            )
         if not already:
             found = school.conn.execute(
                 """
@@ -461,6 +500,8 @@ def adjust(
     worth, item = _worth_for_prompt(school, int(prompt_id))
     if worth is None or item is None:
         raise ValueError("This question does not use a whiteboard poll.")
+    if _prompt_is_formative(school, int(prompt_id), item):
+        raise ValueError("Set Formative points with Approve & send.")
     if int(item.get("id") or 0) and _session_of_item(school, int(item["id"])) != int(session_id):
         raise KeyError("prompt is not on this session")
     run_key = _run_key(school, int(session_id))
@@ -1298,6 +1339,13 @@ def wipe_removed_question(school: Any, class_id: int, item_id: str) -> None:
                 school.conn.execute(
                     f"""
                     DELETE FROM participation_cell_changes
+                    WHERE class_id = ? AND question_key IN ({marks})
+                    """,
+                    (int(class_id), *keys),
+                )
+                school.conn.execute(
+                    f"""
+                    DELETE FROM formative_feedback
                     WHERE class_id = ? AND question_key IN ({marks})
                     """,
                     (int(class_id), *keys),

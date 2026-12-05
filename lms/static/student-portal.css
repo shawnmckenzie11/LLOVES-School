@@ -1237,6 +1237,19 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
   text-transform: uppercase;
 }
 
+.student-live-card-kicker.is-formative,
+.answered-stack-type {
+  text-transform: none;
+  letter-spacing: 0.04em;
+}
+
+.answered-stack-type {
+  flex: 0 0 auto;
+  color: #9fb3c8;
+  font-size: 0.7rem;
+  font-weight: 750;
+}
+
 .student-live-card-status {
   color: #5eead4;
 }
@@ -1607,6 +1620,14 @@ body.student-home .student-live-response:has(.student-live-card) > .student-wait
     box-sizing: border-box;
     padding-left: 56px;
     padding-bottom: 56px;
+  }
+
+  /* MCK-618: a read-only or closed board has no toolbar, so drop the gutter. */
+  [data-qboard-readonly="1"] .qboard-phone .live-canvas-stage,
+  .student-live-card.is-closed .qboard-phone .live-canvas-stage,
+  .answered-stack-row .qboard-phone .live-canvas-stage {
+    padding-left: 0;
+    padding-bottom: 0;
   }
 
   .qboard-phone .live-canvas-toolbar-cluster {
@@ -2488,6 +2509,12 @@ body.student-home.is-waiting-room .student-wait {
 }
 
 @media (min-width: 720px) {
+  body.student-home > .answered-stack-panel-wrap {
+    grid-area: me;
+    align-self: start;
+    padding-top: 0;
+  }
+
   body.student-home {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 11.5rem;
@@ -2694,6 +2721,15 @@ body.student-home.is-celebrating #student-celebrate > :not(#how-was-class) {
 }
 .student-live-card[data-live-card-status="closed"] .qboard-change,
 .student-live-card.is-closed .qboard-change,
+[data-qboard-readonly="1"] .live-canvas-toolbar-cluster,
+[data-qboard-readonly="1"] .live-canvas-toolbar,
+[data-qboard-readonly="1"] .qboard-tools,
+.student-live-card.is-closed .live-canvas-toolbar-cluster,
+.student-live-card.is-closed .live-canvas-toolbar,
+.student-live-card.is-closed .qboard-tools {
+  display: none !important;
+}
+
 [data-qboard-readonly="1"] .qboard-change {
   display: none !important;
 }
@@ -2864,13 +2900,17 @@ body.student-home.is-celebrating .student-me .me-stats {
 }
 
 .answered-stack-panel-wrap {
+  flex: 0 0 auto;
   width: 100%;
+  max-width: 100%;
+  min-height: 0;
+  position: relative;
   padding: 0 0.65rem 0.35rem;
 }
 
 .answered-stack-panel {
   width: min(22rem, calc(100vw - 1.5rem));
-  max-height: min(50vh, 24rem);
+  max-height: 55vh;
   overflow: auto;
   border-radius: 0.75rem;
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -4751,4 +4791,128 @@ body.student-home .slides-pane.is-google-slide .slides-fit-stage .slides-card-im
   font-size: 0.8rem;
   font-weight: 700;
   line-height: 1;
+}
+
+/* MCK-618: the stack chip already shows state; drop the board's Submitted line. */
+.answered-stack-row .qboard-note {
+  display: none !important;
+}
+
+/* MCK-618: Formative tags, score chip, and the once-per-approval pulse. */
+.formative-wait-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  font-size: 0.8rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.formative-score-chip {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.35rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  color: #e8eef8;
+  font-size: 0.85rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.formative-score-chip.is-approved {
+  background: rgba(34, 197, 94, 0.2);
+  color: #86efac;
+}
+
+.formative-status,
+.formative-score-line {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.35rem 0;
+}
+
+.formative-score-line ~ .qboard-slot .student-board-feedback-line,
+.student-live-card .formative-status ~ .qboard-feedback .prompt-feedback-why {
+  font-size: 16px;
+  line-height: 1.45;
+}
+
+.answered-stack-pill.has-new-feedback::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #22c55e;
+  border: 2px solid #0b1320;
+}
+
+.answered-stack-pill.is-pulsing .answered-stack-count {
+  animation: formative-count-pulse 0.9s ease-out 2;
+}
+
+@keyframes formative-count-pulse {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.35); }
+  100% { transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .answered-stack-pill.is-pulsing .answered-stack-count {
+    animation: none;
+  }
+}
+
+
+/* MCK-618: pending Formative count next to the live score. Copy to Wonder. */
+.me-engagement-waiting {
+  display: inline-block;
+  margin-left: 0.4rem;
+  color: #fcd34d;
+  font-size: 0.75rem;
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.me-engagement-waiting[hidden] {
+  display: none !important;
+}
+
+@media (max-width: 719.98px) {
+  body.student-home .student-chrome,
+  body.student-home .student-chrome-top {
+    flex-shrink: 0;
+  }
+
+  /* The expanded answered stack is the first child of the live area.
+     The question stack stops filling the area absolutely so the list
+     can push the live question down (MCK-609). */
+  body.student-home .student-live-response > .answered-stack-panel-wrap:not([hidden]) {
+    flex: 0 0 auto;
+    position: relative;
+    z-index: 13;
+    max-height: 55vh;
+    overflow: auto;
+    order: -1;
+  }
+
+  body.student-home:has(.answered-stack-panel-wrap:not([hidden])) .live-question-stack {
+    position: relative;
+    top: auto;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    flex: 1 1 auto;
+    min-height: 8rem;
+    width: 100%;
+  }
 }

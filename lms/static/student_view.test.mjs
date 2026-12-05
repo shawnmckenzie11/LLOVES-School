@@ -109,12 +109,17 @@ if (maskName("+1 Maple", pairs, guests) !== "+1 Student 3") fail("score pop");
   if (early.querySelectorAll(".who")[0].textContent !== "Ava") fail("restore after re-mask");
 }
 
-// ---- page: Class List (COURSE/GAME), guest, popup, question text -------
+// ---- page: Class List (COURSE/PARTICIPATION/SCORE), guest, popup, question text -------
 const page = h("body", {},
   h("div", { class: "ap-att-row" },
     h("span", { class: "ap-att-name", title: "Ava" }, "Ava"),
+    h("span", { class: "ap-att-q is-right", title: "Q1" }, "✓"),
+    h("span", { class: "ap-att-q is-wrong", title: "Q2" }, "✗"),
+    h("span", { class: "ap-att-q is-in", title: "Q3" }, "•"),
+    h("span", { class: "ap-att-q is-missed", title: "Q4" }, "–"),
     h("span", { class: "ap-att-course", title: "Course" }, "4"),
-    h("span", { class: "ap-att-game", title: "Game" }, "2"),
+    h("span", { class: "ap-att-part", title: "Participation" }, "2/3"),
+    h("span", { class: "ap-att-score", title: "Score" }, "1/2"),
     h("button", { class: "ap-att-plus", "data-kind": "student", "data-pop-name": "Ava", "aria-label": "Add one point" }, "+1")),
   h("div", { class: "ap-att-row is-guest" },
     h("span", { class: "ap-att-name" }, "Zephyrine ", h("span", { class: "ap-guest-flag" }, "guest"))),
@@ -141,8 +146,14 @@ const page = h("body", {},
   h("p", { class: "hint" }, "3 answers"));
 applyMask(page, pairs, guests);
 const q = (sel) => page.querySelectorAll(sel);
+const marks = q(".ap-att-q");
+if (marks[0].textContent !== "•" || !marks[0].classes.includes("is-in") || marks[0].classes.includes("is-right")) fail("right mark is a neutral dot");
+if (marks[1].textContent !== "•" || !marks[1].classes.includes("is-in") || marks[1].classes.includes("is-wrong")) fail("wrong mark is a neutral dot");
+if (marks[2].textContent !== "•" || !marks[2].classes.includes("is-in")) fail("already-in mark stays a dot");
+if (marks[3].textContent !== "–" || !marks[3].classes.includes("is-missed")) fail("missed mark stays missed");
 if (q(".ap-att-course")[0].textContent !== MASK) fail("COURSE masked");
-if (q(".ap-att-game")[0].textContent !== MASK) fail("GAME masked");
+if (q(".ap-att-part")[0].textContent !== MASK) fail("PARTICIPATION masked");
+if (q(".ap-att-score")[0].textContent !== MASK) fail("SCORE masked");
 if (q(".live-response-points")[0].textContent !== MASK) fail("popup points masked");
 if (q(".ap-att-name")[0].textContent !== "Student 1") fail("class list name");
 if (q(".ap-att-name")[0].getAttribute("title") !== "Student 1") fail("title masked");
@@ -176,6 +187,10 @@ if (!mem.has(`${STUDENT_VIEW_KEY}-guests-5`) || mem.has(`${STUDENT_VIEW_KEY}-gue
 
 restoreMask();
 if (q(".ap-att-course")[0].textContent !== "4" || q(".ap-att-name")[0].textContent !== "Ava") fail("restore");
+if (marks[0].textContent !== "✓" || !marks[0].classes.includes("is-right")) fail("restore right mark");
+if (marks[1].textContent !== "✗" || !marks[1].classes.includes("is-wrong")) fail("restore wrong mark");
+if (marks[2].textContent !== "•" || !marks[2].classes.includes("is-in")) fail("restore in mark");
+if (marks[3].textContent !== "–" || !marks[3].classes.includes("is-missed")) fail("restore missed mark");
 if (q(".ap-att-name")[0].getAttribute("title") !== "Ava") fail("restore attr");
 if (plus[0].classes.includes(PLUS_MUTED_CLASS) || plus[1].classes.includes(PLUS_MUTED_CLASS)) fail("+1 chips restored");
 if (plus[0].getAttribute("class") !== "ap-att-plus") fail(`student +1 class: ${plus[0].getAttribute("class")}`);
@@ -192,6 +207,36 @@ if (plus[0].getAttribute("class") !== "ap-att-plus") fail(`student +1 class: ${p
   mutePlusChips(row, false);
   if (btn.getAttribute("class") !== "ap-att-plus") fail("absent +1 unmuted");
   if (!btn.hasAttribute("disabled")) fail("disabled kept after restore");
+}
+
+// ---- Class List: numbers are unique across the whole class, not per team ----
+{
+  const classRoster = [
+    { student_id: 7, first_name: "Ava", last_name: "Li" },
+    { student_id: 19, first_name: "Ben", last_name: "Ong", codename: "Birch" },
+    { student_id: 50, name: "Student 1", codename: "Student 1" },
+    { student_id: 60, name: "Dana", codename: "Dana", source: "catchup" },
+  ];
+  const classPairs = nameMasks(classRoster);
+  if (maskName("Ava", classPairs, null) !== "Student 1") fail("first id is Student 1");
+  if (maskName("Birch", classPairs, null) !== "Student 2") fail("second id is Student 2");
+  if (maskName("Student 1", classPairs, null) !== "Student 3") fail("rostered Student 1 keeps a unique class-wide number");
+  if (maskName("Dana", classPairs, null) !== "Student 4") fail("catch-up student uses the same class-wide sequence");
+  if (maskName("Student 3", classPairs, null) !== "Student 3") fail("already-correct mask stays");
+  const grouped = h("body", {},
+    h("div", { class: "ap-att-team-sep" }, h("span", { class: "ap-att-team-sep-name" }, "Team 1")),
+    h("div", { class: "ap-att-row" }, h("span", { class: "ap-att-name", title: "Ava" }, "Ava")),
+    h("div", { class: "ap-att-team-sep" }, h("span", { class: "ap-att-team-sep-name" }, "Team 2")),
+    h("div", { class: "ap-att-row" }, h("span", { class: "ap-att-name", title: "Student 1" }, "Student 1")),
+    h("div", { class: "ap-att-row" }, h("span", { class: "ap-att-name", title: "Birch" }, "Birch")),
+    h("div", { class: "ap-att-team-sep" }, h("span", { class: "ap-att-team-sep-name" }, "Catch-up")),
+    h("div", { class: "ap-att-row" }, h("span", { class: "ap-att-name", title: "Dana" }, "Dana")));
+  applyMask(grouped, classPairs, null);
+  const labels = grouped.querySelectorAll(".ap-att-name").map((el) => el.textContent);
+  if (labels.join() !== "Student 1,Student 3,Student 2,Student 4") fail(`class-wide labels: ${labels}`);
+  if (new Set(labels).size !== labels.length) fail("Class List student-view labels must be unique across teams and catch-up");
+  restoreMask();
+  if (grouped.querySelectorAll(".ap-att-name").map((el) => el.textContent).join() !== "Ava,Student 1,Birch,Dana") fail("restore class-wide names");
 }
 
 if (STUDENT_VIEW_COPY.banner !== "Student view · names and points hidden") fail("banner copy");

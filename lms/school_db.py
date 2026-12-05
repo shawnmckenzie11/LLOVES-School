@@ -2891,6 +2891,12 @@ class LovesDB:
                 from lms.board_poll_score import ensure_schema as ensure_board_poll_schema
 
             ensure_board_poll_schema(self.conn)
+            try:
+                from formative_item import ensure_schema as ensure_formative_schema
+            except ImportError:
+                from lms.formative_item import ensure_schema as ensure_formative_schema
+
+            ensure_formative_schema(self.conn)
             from lesson_slides_explore import ensure_schema as ensure_explore_schema
 
             ensure_explore_schema(self.conn)
@@ -9289,6 +9295,7 @@ class LovesDB:
             "engagement_rollup",
             "portfolio_mark_suggestions",
             "live_class_feedback",
+            "formative_feedback",
             "live_fix_flags",
             "live_fix_reports",
             "student_moods",
@@ -14414,6 +14421,7 @@ class SchoolDB(LovesDB):
             ),
             "image_url": str(payload.get("image_url") or ""),
             "answer_with": str(payload.get("answer_with") or "text"),
+            "formative_item": bool(payload.get("formative_item")),
             "image_as_board_background": payload.get("image_as_board_background", True),
             "votable": self._staff_row_votable(row, payload),
             "vote_bonus": payload.get("vote_bonus"),
@@ -21485,6 +21493,20 @@ class SchoolDB(LovesDB):
                 from lms.live_defaults import stamp_launch_defaults
 
             stamp_launch_defaults(item_payload, live_defaults)
+        try:
+            from formative_item import apply_to_payload, wants_formative
+        except ImportError:
+            from lms.formative_item import apply_to_payload, wants_formative
+        if wants_formative(extra_item):
+            if kind != "poll":
+                raise ValueError("Formative is a Show Your Work board.")
+            points = apply_to_payload(item_payload, (live_defaults or {}).get("live_points"))
+            live_defaults = {
+                **(live_defaults or {}),
+                "live_points": float(points),
+                "live_response_mode": "individual",
+                "live_show_results": False,
+            }
         if item_payload.get("answer_with") in {"board", "both"}:
             item_payload["show_live_results"] = False
             item_payload["live_show_results"] = False
@@ -25743,7 +25765,15 @@ class SchoolDB(LovesDB):
         if item["status"] == "closed" and not board_question:
             raise ValueError("Closed items cannot be republished.")
         mode = self._canonicalize_publish_mode(publish_mode)
-        if board_question and mode in {
+        try:
+            from formative_item import is_formative
+        except ImportError:
+            from lms.formative_item import is_formative
+        # MCK-618: Formative is individual only. A group_submit publish
+        # must not be rewritten to group_shared.
+        if is_formative(question_body):
+            mode = "individual"
+        elif board_question and mode in {
             "group",
             "group_submit",
             "group_consensus",
@@ -33102,6 +33132,11 @@ class SchoolDB(LovesDB):
                         self, int(session_id), int(prompt["id"]), int(student_id)
                     )
                     public_items[-1]["board_feedback"] = note
+                    formative = self._student_live_formative_state(
+                        int(session_id), item, raw_payload, int(student_id)
+                    )
+                    if formative is not None:
+                        public_items[-1]["formative"] = formative
             if str(item.get("kind") or "") == "whiteboard":
                 # MCK-174: tells a tab that saw this board before Close
                 # which cue line to show after Reopen. No ink rides here.
@@ -45266,6 +45301,11 @@ class SchoolDB(LovesDB):
                     """,
                     params,
                 )
+                try:
+                    from formative_item import purge_students
+                except ImportError:
+                    from lms.formative_item import purge_students
+                purge_students(self.conn, int(class_id), ids)
             except BaseException:
                 if own and self.conn.in_transaction:
                     self.conn.execute("ROLLBACK")
@@ -45671,8 +45711,10 @@ class SchoolDB(LovesDB):
 
         A real End always writes the Lesson Slides row, for Live, Open
         Office, and Test, even when no question was published or answered.
-        Catch-up for a live class still requires one individual answer. A
-        test class still gets its own catch-up link (MCK-269, MCK-290).
+        Catch-up for a live class needs one individual answer, or one
+        published Formative question (MCK-618), which is offered in
+        catch-up even when nobody answered live. A test class still gets
+        its own catch-up link (MCK-269, MCK-290).
         """
         sid = int(session_id)
         session = self.conn.execute(
@@ -45984,7 +46026,9 @@ class SchoolDB(LovesDB):
                 auto_is_real=True,
                 ended_at=ended_at,
             )
-        if offered is not None and answered is not None and is_real:
+        if offered is not None and is_real and (
+            answered is not None or self._run_offers_formative_unlocked(class_id, run_key)
+        ):
             self._upsert_real_catchup_link_unlocked(
                 class_id,
                 run_key,
@@ -46010,6 +46054,24 @@ class SchoolDB(LovesDB):
                 replace_saved=bool(replace_saved)
                 or self._replace_saved_confirmed_for_slot(teacher, module, slot),
             )
+
+    def _run_offers_formative_unlocked(self, class_id: int, run_key: str) -> bool:
+        """True when End stored a published Formative item for this run (MCK-618).
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            run_key: Live run key.
+        """
+        try:
+            from formative_item import is_formative
+        except ImportError:
+            from lms.formative_item import is_formative
+
+        rows = self.conn.execute(
+            "SELECT item_json FROM participation_items WHERE class_id = ? AND run_key = ?",
+            (int(class_id), str(run_key)),
+        ).fetchall()
+        return any(is_formative(row["item_json"]) for row in rows)
 
     @staticmethod
     def _json_object(raw: Any) -> dict[str, Any]:
@@ -49271,7 +49333,38 @@ class SchoolDB(LovesDB):
             from lms.board_poll_score import credit_question_keys
 
         keys.update(credit_question_keys(self, key))
+        keys.update(self._formative_offered_keys(int(class_id), key))
         return frozenset(keys)
+
+    def _formative_offered_keys(self, class_id: int, run_key: str) -> set[str]:
+        """Published Formative keys on a run. They count with zero live answers (MCK-618).
+
+        This is the one MCK-230 exception: a Formative is offered to every
+        present real student, so it enters the denominator once published.
+        Catch-up still only lifts earned.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            run_key: Participation run key.
+        """
+        try:
+            from formative_item import is_formative
+        except ImportError:
+            from lms.formative_item import is_formative
+
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT question_key, item_json FROM participation_items
+                WHERE class_id = ? AND run_key = ?
+                """,
+                (int(class_id), str(run_key)),
+            ).fetchall()
+        return {
+            str(row["question_key"])
+            for row in rows
+            if row["question_key"] and is_formative(row["item_json"])
+        }
 
     def participation_run_counts_in_tab(self, class_id: int, run_key: str) -> bool:
         """Whether a run belongs on the Participation tab (not test/discarded)."""
@@ -52223,6 +52316,70 @@ class SchoolDB(LovesDB):
             return ""
         return str(live["feedback_text"] or "")
 
+    def _student_live_formative_state(
+        self, session_id: int, item: dict[str, Any], payload: Any, student_id: int
+    ) -> dict[str, Any] | None:
+        """Approved feedback and points, or waiting, for one live Formative card.
+
+        Returns None for any other question. A draft never comes back.
+        One indexed read, only for Formative cards (MCK-618).
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            item: Lifecycle row.
+            payload: Question JSON students see.
+            student_id: Roster id.
+        """
+        try:
+            from board_poll_score import question_key_for
+            from formative_item import is_formative, student_view
+            from participation_weight import board_poll_worth
+        except ImportError:
+            from lms.board_poll_score import question_key_for
+            from lms.formative_item import is_formative, student_view
+            from lms.participation_weight import board_poll_worth
+
+        if not is_formative(payload):
+            return None
+        session = self.get_live_session(int(session_id)) or {}
+        view = student_view(
+            self,
+            int(session.get("class_id") or 0),
+            int(session_id),
+            question_key_for(item),
+            int(student_id),
+        )
+        if view["state"] == "waiting":
+            view["possible"] = int(board_poll_worth("poll", payload) or 1)
+        view.pop("feedback", None)
+        return view
+
+    def _catchup_formative_state(
+        self, link: dict[str, Any], student_id: int, question_key: str, *, answered: bool
+    ) -> dict[str, Any]:
+        """Student-safe Formative status for one catch-up card (MCK-618).
+
+        ``unanswered``, ``waiting`` (submitted, not approved) or
+        ``approved`` with the approved note and points. Drafts never appear.
+
+        Args:
+            link: Catch-up row.
+            student_id: Roster id.
+            question_key: ``item:`` key.
+            answered: True when a live or catch-up answer exists.
+        """
+        try:
+            from formative_item import student_view
+        except ImportError:
+            from lms.formative_item import student_view
+
+        if not answered:
+            return {"state": "unanswered"}
+        session_id = int(link.get("live_session_id") or 0)
+        return student_view(
+            self, int(link["class_id"]), session_id, str(question_key), int(student_id)
+        )
+
     def catchup_questions(self, token: str, student_id: int) -> list[dict[str, Any]]:
         """This class's individual questions for one student, for the catch-up page.
 
@@ -52257,8 +52414,10 @@ class SchoolDB(LovesDB):
             ).fetchall()
         out = []
         try:
+            from formative_item import is_formative
             from question_board import uses_board
         except ImportError:
+            from lms.formative_item import is_formative
             from lms.question_board import uses_board
 
         for r in rows:
@@ -52274,6 +52433,7 @@ class SchoolDB(LovesDB):
             board = uses_board(item)
             if r["source"] == "live" and not board:
                 continue
+            formative = is_formative(item)
             out.append({
                 "question_key": r["question_key"],
                 "item_id": int(r["item_id"]),
@@ -52293,7 +52453,17 @@ class SchoolDB(LovesDB):
                     if board
                     else ""
                 ),
-                "category": "individual",
+                "category": "formative" if formative else "individual",
+                **(
+                    {
+                        "formative": self._catchup_formative_state(
+                            link, int(student_id), str(r["question_key"]),
+                            answered=r["source"] in {"catchup", "live"},
+                        )
+                    }
+                    if formative
+                    else {}
+                ),
             })
         out.extend(self._group_engagement_catchup_questions(link, int(student_id)))
         out.extend(
@@ -53356,6 +53526,20 @@ class SchoolDB(LovesDB):
         self.bump_live_card_cache(session_id=int(session_id), tier1=True)
         return self.get_live_session(session_id)
 
+    def _prune_stale_formative_drafts(self, class_id: int) -> None:
+        """Sweep this class's untouched Formative drafts. Never fail End.
+
+        Runs after End work, and must be called outside ``school._lock``.
+        """
+        try:
+            from formative_item import prune_stale_drafts
+
+            prune_stale_drafts(self, int(class_id))
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).exception("formative draft prune failed")
+
     def end_live_class_session(
         self,
         session_id: int,
@@ -53381,11 +53565,15 @@ class SchoolDB(LovesDB):
         self._award_pending_rank_races(session_id)
         if clear_moods:
             self.clear_attendee_moods_and_characters(session_id)
-        return self.invalidate_live_session_code(
+        ended = self.invalidate_live_session_code(
             session_id,
             record_participation=bool(record_participation),
             replace_saved=bool(replace_saved),
         )
+        class_id = int(ended["class_id"]) if ended and ended.get("class_id") is not None else None
+        if class_id is not None:
+            self._prune_stale_formative_drafts(class_id)
+        return ended
 
     def end_active_live_sessions_for_class(
         self,
@@ -53866,6 +54054,11 @@ class SchoolDB(LovesDB):
             DELETE FROM live_session_items
             WHERE live_session_id IN ({placeholders})
             """,
+            id_params,
+        )
+        # MCK-618: Quit saves nothing, including Formative drafts and approvals.
+        self.conn.execute(
+            f"DELETE FROM formative_feedback WHERE live_session_id IN ({placeholders})",
             id_params,
         )
         keys = [str(key).strip() for key in run_keys if str(key).strip()]
@@ -55341,7 +55534,7 @@ class SchoolDB(LovesDB):
                 "finish_busy": True,
             }
         try:
-            return self._finish_live_class_claimed(
+            result = self._finish_live_class_claimed(
                 int(class_id),
                 persist=persist,
                 celebrate=celebrate,
@@ -55351,6 +55544,8 @@ class SchoolDB(LovesDB):
             )
         finally:
             self._release_class_finish(int(class_id))
+        self._prune_stale_formative_drafts(int(class_id))
+        return result
 
     def _finish_live_class_claimed(
         self,

@@ -95,6 +95,26 @@ function boardFeedbackBlock(text) {
 }
 
 /**
+ * MCK-618: Formative status line on a catch-up card.
+ * @param {any} view ``{state, earned?, possible?}`` from the server, approved only.
+ * @returns {string}
+ */
+export function formativeStatusHtml(view) {
+  if (!view || typeof view !== "object") return "";
+  if (view.state === "unanswered") {
+    return `<p class="formative-status"><span class="formative-wait-tag">Not answered yet</span></p>`;
+  }
+  const possible = Math.max(0, Number(view.possible) || 0);
+  if (view.state === "waiting") {
+    return `<p class="formative-status"><span class="formative-wait-tag">Waiting for feedback</span><span class="formative-score-chip">–/${possible}</span></p>`;
+  }
+  if (view.state === "approved") {
+    return `<p class="formative-status"><span class="formative-score-chip is-approved">${Math.max(0, Number(view.earned) || 0)}/${possible}</span></p>`;
+  }
+  return "";
+}
+
+/**
  * One catch-up question as a live question card.
  * Artifact needs the live session, so it takes a typed answer.
  * A rank, group or individual, is ordered here and sent as a complete list.
@@ -131,8 +151,11 @@ export function catchupCardHtml(question, tag) {
     question?.question_key || ""
   )}" data-catchup-category="${escapeText(category)}"${question?.group_rank ? ' data-group-rank="1"' : ""}${question?.group_item ? ' data-group-item="1"' : ""}>
         ${liveQuestionHeadHtml(content, promptKind, formatQuestionHtml)}
-        ${body}
-        ${boardFeedbackBlock(question?.board_feedback)}
+        ${
+          question?.formative
+            ? `${formativeStatusHtml(question.formative)}${boardFeedbackBlock(question?.board_feedback)}${body}`
+            : `${body}${boardFeedbackBlock(question?.board_feedback)}`
+        }
       </article>`;
 }
 

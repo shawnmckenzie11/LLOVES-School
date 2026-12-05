@@ -984,6 +984,16 @@ const ctx = {
   escapeHtml: (v) => String(v),
   paintDivisionMeter: () => {},
   paintScoreboardPreviewTotals: () => {},
+  // MCK-610: the grid cells are covered by test_mck610_class_list_grid.
+  classListGrid: { sig: null, questions: [], byId: new Map() },
+  hideKeyOn: () => false,
+  studentViewOn: () => false,
+  paintClassListColumns: () => {},
+  classListFraction: () => "—",
+  classListQuestionCellHtml: () => "",
+  classListQuestionCellsHtml: () => "",
+  bindClassListEarlierChip: () => {},
+  syncClassListEarlierChip: () => {},
 };
 vm.createContext(ctx);
 vm.runInContext(input.src, ctx);

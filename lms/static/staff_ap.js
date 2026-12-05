@@ -170,15 +170,13 @@ import { mountStudentView, studentViewOn } from "/static/student_view.js";
 const root = document.getElementById("ap-root");
 const classId = Number(root?.dataset.classId || 0);
 const nameSort = localStorage.getItem(`lloves-sort-${classId}`) === "za" ? "za" : "az";
-/** Hide names switch for projecting the Responses list (MCK-29). */
-const HIDE_NAMES_KEY = "lloves-hide-names";
-// MCK-199: the popup's Hide names switch is gone; Student view masks names
-// and points on every live screen (student_view.js), so this stays off.
+// MCK-199: the Responses dialog and its Hide names switch are gone.
+// Student view masks names and points (student_view.js). This stays off
+// so older Student-view / quiet-strip checks keep a single flag.
 let hideResponseNames = false;
 /** MCK-199 Student view controller (set once the header is wired). */
 let studentView = null;
 /** Last rows painted, so the switch can repaint without a fetch. */
-let lastResponseRows = [];
 /** Stable Hide-names labels for the open run (MCK-111). */
 let responseLabelBook = null;
 const HIDE_LABELS_KEY = `lloves-hide-labels-${classId}`;
@@ -205,6 +203,16 @@ let openProfilesDoc = null;
 let openProfilesLoadPromise = null;
 
 let overlayState = null;
+
+/**
+ * MCK-610: the read-only live Explore grid behind the Class List. One fetch
+ * when a question closes and when the drawer opens, never from the /state poll.
+ * @type {{sig: string | null, questions: any[], byId: Map<number, any>}}
+ */
+let classListGrid = { sig: null, questions: [], byId: new Map() };
+let classListGridBusy = false;
+let classListGridAgain = false;
+
 let pendingAction = null;
 let logContext = null;
 let lastAssignMode = "";
@@ -1853,8 +1861,6 @@ function liveProjectingForQuietStrip() {
   for (const surface of ["media", "canvas", "slides"]) {
     if (surfaceStatus(surface) === "active") return true;
   }
-  const responses = $("live-responses-dialog");
-  if (responses instanceof HTMLDialogElement && responses.open) return true;
   const rank = $("rank-score-dialog");
   if (rank instanceof HTMLDialogElement && rank.open) return true;
   return false;
@@ -1951,16 +1957,6 @@ function applyHideKey() {
   $("live-question-list")?.classList.toggle("is-key-hidden", on);
   const btn = $("live-hide-key-btn");
   if (btn) btn.setAttribute("aria-pressed", on ? "true" : "false");
-  // MCK-155 gate MED-1: the Responses dialog follows Hide key too. Marks
-  // read "Answered" and "+1 Everyone correct" is hidden, so a shared
-  // screen never shows who was right.
-  const dialog = $("live-responses-dialog");
-  dialog?.classList.toggle("is-key-hidden", on);
-  const correct = dialog?.querySelector('[data-response-select="correct"]');
-  if (correct instanceof HTMLButtonElement) correct.hidden = on;
-  if (dialog instanceof HTMLDialogElement && dialog.open) {
-    paintQuestionResponses(lastResponseRows, true);
-  }
 }
 
 $("live-hide-key-btn")?.addEventListener("click", () => {
@@ -1970,6 +1966,7 @@ $("live-hide-key-btn")?.addEventListener("click", () => {
     /* storage off: the toggle simply does not stick */
   }
   applyHideKey();
+  renderAttendanceList();
 });
 applyHideKey();
 
@@ -2813,9 +2810,7 @@ function paintGroupResultsInPlace(force = false) {
 }
 
 
-let openResponsePromptId = 0;
 /** Award amount for the open responses dialog. A stored live default replaces +1. */
-let openAwardAmount = 1;
 
 let teacherStateInFlight = false;
 let lastTeacherMediaSrc = "";
@@ -6510,6 +6505,7 @@ function adoptLiveItemsSnapshot(items) {
   const before = surfaceStatusSignature();
   lastLiveItems = absorbSaveToCardSnapshot(items);
   if (surfaceStatusSignature() !== before) paintSurfacePublishing();
+  void syncClassListGrid();
 }
 
 /**
@@ -6620,14 +6616,27 @@ function liveQuestionIsRank(item, card) {
 }
 
 /**
+ * MCK-618: a Formative board (Show Your Work with points and approved feedback).
+ * @param {any} item
+ * @param {any} [card]
+ * @returns {boolean}
+ */
+function liveQuestionIsFormative(item, card) {
+  const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+  const nested = item?.item && typeof item.item === "object" ? item.item : {};
+  return Boolean(item?.formative_item || card?.formative_item || payload.formative_item || nested.formative_item);
+}
+
+/**
  * Fixed-width type label on a teacher question row.
  * @param {any} item
  * @param {any} card
- * @returns {"MC"|"Numeric"|"Poll"|"Show Your Work"|"Rank"|""}
+ * @returns {"MC"|"Numeric"|"Poll"|"Show Your Work"|"Formative"|"Rank"|""}
  */
 function liveQuestionTypeLabel(item, card) {
   const answerWith = String(item?.answer_with || card?.answer_with || "").toLowerCase();
   const type = String(item?.type || card?.type || "").toLowerCase();
+  if (liveQuestionIsFormative(item, card)) return "Formative";
   if (
     answerWith === "board" ||
     answerWith === "both" ||
@@ -6992,7 +7001,6 @@ function paintLiveQuestionCards() {
               .join("")}</ol>`
           : "";
       const answerKey = item.correct_answer ?? card.correct_answer;
-      const hasAnswerKey = liveQuestionHasSingularKey(card);
       const promptId = Number(card.prompt_id) || 0;
       const liveItemId = Number(card.live_item_id || card.id) || 0;
       // MCK-261: this render map is its own function. The merge map's
@@ -7049,7 +7057,9 @@ function paintLiveQuestionCards() {
       const boardQuestion = answerWith === "board" || answerWith === "both";
       const boardDash =
         boardQuestion && promptId && (active || closed)
-          ? `<div class="qboard-dash" data-qboard-dash="${promptId}"></div>`
+          ? `<div class="qboard-dash" data-qboard-dash="${promptId}"${
+              liveQuestionIsFormative(item, card) ? ' data-qboard-formative="1"' : ""
+            }></div>`
           : "";
       const resultHtml =
         boardDash
@@ -7214,19 +7224,6 @@ function paintLiveQuestionCards() {
         liveVotablePill(item, card) && answered > 0 && liveItemId
           ? `<button type="button" class="secondary live-q-btn" data-start-vote="${liveItemId}">Start a vote</button>`
           : "";
-      const pointsButton =
-        (card.response_mode === "group_consensus" || groupChrome) &&
-        !liveGroupMcKeepsResponsePoints(item, card, hasAnswerKey)
-          ? ""
-          : `<button type="button" class="secondary live-q-btn" data-view-responses="${promptId}" data-question-title="${escapeHtml(
-              item.title || item.text || card.text
-            )}" data-question-type="${escapeHtml(item.type || card.type || "poll")}" data-has-answer-key="${
-              hasAnswerKey ? "1" : ""
-            }" data-live-points="${escapeHtml(
-              start.live_points == null ? "" : start.live_points
-            )}" ${
-              promptId ? "" : "disabled"
-            }>Responses &amp; points</button>`;
       const playlistItemId = resolvePlaylistItemId(card, item);
       const questionLabel = String(
         item.title || item.text || item.prompt || card.text || "This question"
@@ -7272,7 +7269,7 @@ function paintLiveQuestionCards() {
             groupOptsHtml: groupOpts,
             publishHtml: publish,
             revealHtml,
-            pointsHtml: `${startVoteButton}${pointsButton}`,
+            pointsHtml: startVoteButton,
             minimizeHtml,
             closeHtml,
             relocateHtml: relocateButton,
@@ -7281,7 +7278,7 @@ function paintLiveQuestionCards() {
           })
         : "";
       const typeLabel = liveQuestionTypeLabel(item, card);
-      const showYourWorkRow = typeLabel === "Show Your Work";
+      const showYourWorkRow = typeLabel === "Show Your Work" || typeLabel === "Formative";
       const thumb = showYourWorkRow
         ? ""
         : questionImageHtml(
@@ -7606,11 +7603,6 @@ function groupConsensusResultsHtml(result, revealed, liveItemId) {
     return `<div class="live-consensus-teams" data-group-results="${hostId}" data-group-seq="${seq}"></div>`;
   }
   const consensusItem = result?.item || {};
-  const keyedMc = liveGroupMcKeepsResponsePoints(
-    consensusItem.item || consensusItem,
-    consensusItem,
-    liveQuestionHasSingularKey(consensusItem)
-  );
   const showAnswers = Boolean(revealed) || Boolean(result?.answers_revealed);
   const mask = questionsMaskStudentDetail();
   return `<div class="live-consensus-teams" data-group-results="${hostId}" data-group-seq="${seq}">${teams
@@ -7636,12 +7628,6 @@ function groupConsensusResultsHtml(result, revealed, liveItemId) {
               groupAnswerLabel(team.final_answer)
             )}</p>`
           : "";
-      const award =
-        submitted && !keyedMc
-          ? `<button type="button" data-award-consensus="${Number(
-              result?.item?.id || hostId
-            )}" data-team-id="${Number(team.team_id)}">+1 team</button>`
-          : "";
       const quietStrip = quietMemberStripHtml(team.quiet_dots);
       const teamLabel = maskedGroupLabel(index, team.team_name);
       return `<article class="live-consensus-team is-${escapeHtml(status)}">
@@ -7655,7 +7641,6 @@ function groupConsensusResultsHtml(result, revealed, liveItemId) {
         ${quietStrip}
         ${questionWaitHtml(team.question_waits, liveItemId, team.team_id)}
         ${answer}
-        ${award}
         ${inspect}
       </article>`;
     })
@@ -7993,6 +7978,9 @@ async function closeLifecycleItem(liveItemId) {
     skipTeacherRaceRevealFor(liveItemId, result.results);
   }
   paintLiveQuestionCards();
+  // Light /state polls do not carry live_items, so Close has to fetch
+  // the grid itself while the Class List is open.
+  void syncClassListGrid();
 }
 
 /**
@@ -8107,22 +8095,6 @@ async function persistRankRace(liveItemId, on) {
 }
 
 /**
- * Award one point to every current member of a finalized team.
- * @param {number} liveItemId
- * @param {number} teamId
- */
-async function awardLifecycleTeam(liveItemId, teamId) {
-  const sessionId = liveSessionId || readLiveSessionId();
-  if (!sessionId || !liveItemId || !teamId) return;
-  await api(`/api/live-sessions/${sessionId}/items/${liveItemId}/points`, {
-    method: "POST",
-    body: JSON.stringify({ team_id: teamId, amount: 1 }),
-  });
-  await refreshLifecycleResults();
-  renderAttendanceList();
-}
-
-/**
  * Refresh result summaries for current-stage active and closed questions.
  */
 async function refreshLifecycleResults() {
@@ -8167,252 +8139,6 @@ async function refreshLifecycleResults() {
 }
 
 /**
- * Check response rows to match a teacher selection helper.
- * @param {"answered"|"correct"|"manual"} mode
- */
-function applyQuestionResponseSelection(mode) {
-  const token = String(mode || "");
-  document.querySelectorAll("#live-responses-list [data-response-student]").forEach((input) => {
-    if (!(input instanceof HTMLInputElement)) return;
-    if (token === "manual") return;
-    const mark =
-      input.closest(".live-response-row")?.querySelector(".live-response-mark")
-        ?.textContent || "";
-    input.checked = token === "answered" || (token === "correct" && mark === "Correct");
-  });
-}
-
-/**
- * Name shown for one response row. With Hide names on, rows are numbered
- * in list order ("Student 3", "Guest 1") so the list is safe to project.
- * @param {any} row
- * @param {number} ordinal 1-based position among rows of the same kind
- * @param {boolean} hidden
- * @returns {string}
- */
-function responseRowLabel(row, ordinal, hidden) {
-  if (!hidden) return String(row?.name || "");
-  return `${row?.student_id == null ? "Guest" : "Student"} ${ordinal}`;
-}
-
-/**
- * 32-bit FNV-1a of ``seed:id`` with a murmur3 ``fmix32`` finalizer.
- * Orders new students for numbering. Plain FNV-1a left neighbouring ids
- * (Class List neighbours) with neighbouring hashes, so adjacent students
- * often got adjacent labels; the finalizer spreads every input bit.
- * @param {string} seed
- * @param {number} id
- * @returns {number}
- */
-function hiddenLabelHash(seed, id) {
-  let hash = 0x811c9dc5;
-  const text = `${seed}:${id}`;
-  for (let index = 0; index < text.length; index += 1) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  hash ^= hash >>> 16;
-  hash = Math.imul(hash, 0x85ebca6b);
-  hash ^= hash >>> 13;
-  hash = Math.imul(hash, 0xc2b2ae35);
-  hash ^= hash >>> 16;
-  return hash >>> 0;
-}
-
-/**
- * Empty label book for one run.
- * @param {string} run
- * @param {string} [seed]
- * @returns {{run: string, seed: string, next: number, byStudent: Record<string, number>}}
- */
-function newHiddenLabelBook(run, seed) {
-  const fresh =
-    seed ||
-    (globalThis.crypto?.getRandomValues
-      ? String(globalThis.crypto.getRandomValues(new Uint32Array(1))[0])
-      : String(Math.floor(Math.random() * 2 ** 32)));
-  return { run: String(run || ""), seed: fresh, next: 1, byStudent: {} };
-}
-
-/**
- * Give each student without a label the next number.
- *
- * A label never changes for the run, so "Student 4" stays one student
- * across reopens and late joins. New students in one batch are numbered
- * in a seeded shuffle, not A-Z, so the labels cannot be read off the
- * Class List order.
- * @param {{seed: string, next: number, byStudent: Record<string, number>}} book
- * @param {number[]} studentIds
- * @returns {boolean} True when a label was added.
- */
-function assignHiddenLabels(book, studentIds) {
-  const fresh = [...new Set(studentIds.map(Number))].filter(
-    (id) => Number.isFinite(id) && book.byStudent[String(id)] == null
-  );
-  if (!fresh.length) return false;
-  fresh.sort(
-    (a, b) => hiddenLabelHash(book.seed, a) - hiddenLabelHash(book.seed, b) || a - b
-  );
-  for (const id of fresh) {
-    book.byStudent[String(id)] = book.next;
-    book.next += 1;
-  }
-  return true;
-}
-
-/**
- * Label book for this run from localStorage, or a new one.
- * @param {string} run ``run_key`` from the responses reply.
- */
-function loadHiddenLabelBook(run) {
-  try {
-    const saved = JSON.parse(localStorage.getItem(HIDE_LABELS_KEY) || "null");
-    if (
-      saved &&
-      saved.run === String(run || "") &&
-      saved.byStudent &&
-      typeof saved.byStudent === "object"
-    ) {
-      return saved;
-    }
-  } catch (_) {
-    /* a bad blob starts a new book */
-  }
-  return newHiddenLabelBook(run);
-}
-
-/**
- * Keep the labels for reloads and other tabs.
- * @param {any} book
- */
-function saveHiddenLabelBook(book) {
-  try {
-    localStorage.setItem(HIDE_LABELS_KEY, JSON.stringify(book));
-  } catch (_) {
-    /* private mode: labels last for this page only */
-  }
-}
-
-/**
- * Checkbox state in the list now, so a repaint keeps unsaved ticks.
- * @param {Element} host
- * @returns {Map<number, boolean>}
- */
-function currentResponseTicks(host) {
-  const ticks = new Map();
-  host.querySelectorAll("[data-response-student]").forEach((input) => {
-    ticks.set(Number(input.getAttribute("data-response-student")), Boolean(input.checked));
-  });
-  return ticks;
-}
-
-/**
- * Blur the Class List behind the dialog while names are hidden.
- */
-function syncHiddenNamesBackdrop() {
-  const dialog = $("live-responses-dialog");
-  const open = Boolean(dialog && dialog.open);
-  document.body?.classList.toggle("is-response-names-hidden", hideResponseNames && open);
-}
-
-/**
- * Render response rows in the same alphabetical/team order as Class list.
- *
- * With Hide names on, each student keeps one label for the run and rows
- * sort by label inside each team, so row order does not follow A-Z.
- * @param {any[]} responses
- * @param {boolean} [keepTicks] Keep the checkboxes as they are now.
- */
-function paintQuestionResponses(responses, keepTicks) {
-  const host = $("live-responses-list");
-  if (!host) return;
-  const rows = Array.isArray(responses) ? responses : [];
-  lastResponseRows = rows;
-  const hidden = hideResponseNames;
-  // MCK-155 gate MED-1: with Hide key on, no Correct/Incorrect per row.
-  const keyHidden = hideKeyOn();
-  host.classList.toggle("is-names-hidden", hidden);
-  const ticks = keepTicks ? currentResponseTicks(host) : null;
-  const book = hidden ? responseLabelBook || newHiddenLabelBook("") : null;
-  if (book) {
-    responseLabelBook = book;
-    const ids = rows
-      .filter((row) => row.student_id != null)
-      .map((row) => Number(row.student_id));
-    if (assignHiddenLabels(book, ids)) saveHiddenLabelBook(book);
-  }
-  const labelOf = (row) => Number(book?.byStudent[String(Number(row.student_id))] || 0);
-  const isTicked = (row) => {
-    const id = Number(row.student_id);
-    if (ticks && ticks.has(id)) return ticks.get(id);
-    return Boolean(Number(row.awarded_points || 0));
-  };
-  let guestOrdinal = 0;
-  const byStudent = new Map(
-    rows
-      .filter((row) => row.student_id != null)
-      .map((row) => [Number(row.student_id), row])
-  );
-  const groups = classListRosterOrder(projectedClassListStudents());
-  const chunks = [];
-  for (const group of groups) {
-    const groupRows = group.students
-      .map((student) => byStudent.get(Number(student.id)))
-      .filter(Boolean);
-    if (hidden) groupRows.sort((a, b) => labelOf(a) - labelOf(b));
-    if (!groupRows.length) continue;
-    if (group.name) {
-      chunks.push(
-        `<h3 class="live-response-team" style="--team:${escapeHtml(group.color || "#64748b")}">${escapeHtml(group.name)}</h3>`
-      );
-    }
-    chunks.push(
-      ...groupRows.map(
-        // Gate N-1: ticks and "+1" given before Hide key sit on exactly
-        // the right rows, so with Hide key on they are not shown (the tick
-        // state is kept for when the key comes back).
-        (row) => `<label class="live-response-row">
-          <input type="checkbox" data-response-student="${Number(row.student_id)}"${
-            isTicked(row) ? " checked" : ""
-          }${keyHidden ? ' class="is-key-tick" tabindex="-1" aria-hidden="true"' : ""}>
-          <span class="live-response-name">${escapeHtml(responseRowLabel(row, labelOf(row), hidden))}</span>
-          <span class="live-response-answer">${escapeHtml(row.answer || "—")}</span>
-          <span class="live-response-mark">${
-            keyHidden ? "Answered" : row.correct === true ? "Correct" : row.correct === false ? "Incorrect" : "Answered"
-          }</span>
-          <span class="live-response-points">${
-            !keyHidden && row.awarded_points ? `+${escapeHtml(row.awarded_points)}` : ""
-          }</span>
-        </label>`
-      )
-    );
-  }
-  for (const row of rows.filter((item) => item.student_id == null)) {
-    chunks.push(
-      `<div class="live-response-row"><span></span><span class="live-response-name">${escapeHtml(responseRowLabel(row, ++guestOrdinal, hidden))}</span><span class="live-response-answer">${escapeHtml(row.answer || "—")}</span><span class="live-response-mark">Guest</span><span></span></div>`
-    );
-  }
-  host.innerHTML =
-    chunks.join("") || `<p class="hint compact">No responses yet.</p>`;
-}
-
-/**
- * Keyed group multiple choice still uses Responses and points.
- *
- * Group submit and group consensus hide that control. A multiple-choice
- * card with one answer key is the exception, on every course: after Close
- * or Reveal the teacher uses the same award dialog as an individual question.
- *
- * @param {any} item
- * @param {any} card
- * @param {boolean} hasAnswerKey
- * @returns {boolean}
- */
-function liveGroupMcKeepsResponsePoints(item, card, hasAnswerKey) {
-  return Boolean(hasAnswerKey) && liveQuestionIsMultipleChoice(item, card);
-}
-
-/**
  * Group MC reuses the individual Close / Minimize footer. Group rank and
  * consensus keep their own reveal controls.
  *
@@ -8441,113 +8167,6 @@ function liveQuestionHasSingularKey(card) {
     return raw.filter((value) => String(value ?? "").trim() !== "").length === 1;
   }
   return raw != null && String(raw).trim() !== "";
-}
-
-/**
- * Label the award buttons with a question's live points, or +1.
- * @param {number} amount
- */
-function paintAwardButtonLabels(amount) {
-  const dialog = $("live-responses-dialog");
-  if (!(dialog instanceof HTMLElement)) return;
-  const points = Number.isFinite(amount) && amount !== 0 ? amount : 1;
-  const token = Number.isInteger(points) ? String(points) : String(points);
-  const labels = {
-    answered: `+${token} Everyone who answered`,
-    correct: `+${token} Everyone correct`,
-    manual: `+${token} Selected`,
-  };
-  for (const [key, label] of Object.entries(labels)) {
-    const button = dialog.querySelector(`[data-response-select="${key}"]`);
-    if (button instanceof HTMLButtonElement) button.textContent = label;
-  }
-  const commit = dialog.querySelector("[data-response-commit]");
-  if (commit instanceof HTMLButtonElement) {
-    commit.textContent = points === 1 ? "Award Points" : `Award +${token}`;
-  }
-}
-
-/**
- * Fetch and open the ephemeral response viewer for one prompt.
- * @param {number} promptId
- * @param {string} title
- * @param {string} questionType
- * @param {boolean} [hasAnswerKey]
- */
-async function openQuestionResponses(promptId, title, questionType, hasAnswerKey) {
-  const sessionId = liveSessionId || readLiveSessionId();
-  if (!sessionId || !promptId) return;
-  const result = await api(responsesUrl(sessionId, promptId, hideResponseNames));
-  openResponsePromptId = promptId;
-  responseLabelBook = loadHiddenLabelBook(result.run_key || `session-${sessionId}`);
-  const heading = $("live-responses-title");
-  if (heading) heading.textContent = title || "Responses";
-  paintAwardButtonLabels(openAwardAmount);
-  paintQuestionResponses(result.responses);
-  const dialog = $("live-responses-dialog");
-  const correct = dialog?.querySelector('[data-response-select="correct"]');
-  const keyed =
-    questionType === "mc" ||
-    Boolean(hasAnswerKey) ||
-    (Array.isArray(result.responses) &&
-      result.responses.some((row) => row && row.correct != null));
-  if (correct instanceof HTMLButtonElement) {
-    correct.disabled = !keyed;
-    correct.title = keyed
-      ? ""
-      : "Polls and numeric questions have no answer key.";
-    correct.hidden = hideKeyOn();
-  }
-  dialog?.classList.toggle("is-key-hidden", hideKeyOn());
-  if (dialog instanceof HTMLDialogElement && !dialog.open) dialog.showModal();
-  syncHiddenNamesBackdrop();
-}
-
-/**
- * Responses URL. ``hide_names=1`` asks the server to leave names out.
- * @param {number} sessionId
- * @param {number} promptId
- * @param {boolean} hidden
- * @returns {string}
- */
-function responsesUrl(sessionId, promptId, hidden) {
-  const base = `/api/live-sessions/${sessionId}/questions/${promptId}/responses`;
-  return hidden ? `${base}?hide_names=1` : base;
-}
-
-/**
- * Turn Hide names on or off and repaint the open list, keeping ticks.
- *
- * Turning it off refetches, because the hidden reply has no names.
- * @param {boolean} on
- * @param {{store?: boolean}} [options] ``store`` writes localStorage.
- */
-async function setHideResponseNames(on, options = {}) {
-  hideResponseNames = Boolean(on);
-  const toggle = $("live-hide-names");
-  if (toggle instanceof HTMLInputElement) toggle.checked = hideResponseNames;
-  if (options.store) {
-    localStorage.setItem(HIDE_NAMES_KEY, hideResponseNames ? "1" : "0");
-  }
-  syncQuietStripSuppressed();
-  syncHiddenNamesBackdrop();
-  const dialog = $("live-responses-dialog");
-  const sessionId = liveSessionId || readLiveSessionId();
-  if (!hideResponseNames && dialog?.open && openResponsePromptId && sessionId) {
-    try {
-      const result = await api(responsesUrl(sessionId, openResponsePromptId, false));
-      paintQuestionResponses(result.responses, true);
-      return;
-    } catch (_) {
-      /* keep the painted rows; names come back on the next open */
-    }
-  }
-  paintQuestionResponses(
-    hideResponseNames
-      ? lastResponseRows.map((row) => ({ ...row, name: "", character: null }))
-      : lastResponseRows,
-    true
-  );
 }
 
 /**
@@ -11877,6 +11496,336 @@ function classListRosterOrder(students) {
 }
 
 /**
+ * Ids of closed lifecycle items only. An engagement or roster change does
+ * not refetch an already-open drawer until the next close or reopen, so
+ * light /state polls stay fetch-free. The server cache still keys on
+ * engagement_rev and roster count, so the next fetch is fresh.
+ * @returns {string}
+ */
+function classListGridSignature() {
+  return lastLiveItems
+    .filter((row) => String(row?.status || "") === "closed")
+    .map((row) => Number(row.id) || 0)
+    .sort((a, b) => a - b)
+    .join(",");
+}
+
+/**
+ * Fetch the live grid when the Class List is open and a question closed
+ * since the last fetch (or when forced, as on drawer open).
+ * @param {boolean} [force]
+ */
+async function syncClassListGrid(force = false) {
+  const sessionId = liveSessionId || readLiveSessionId();
+  if (!sessionId || !classListIsOpen()) return;
+  const sig = classListGridSignature();
+  if (!force && sig === classListGrid.sig) return;
+  if (classListGridBusy) {
+    classListGridAgain = true;
+    return;
+  }
+  classListGridBusy = true;
+  try {
+    const grid = await api(`/api/live-sessions/${sessionId}/class-list-grid`);
+    classListGrid = {
+      sig,
+      questions: Array.isArray(grid?.questions) ? grid.questions : [],
+      byId: new Map((grid?.students || []).map((row) => [Number(row.student_id), row])),
+    };
+    renderAttendanceList();
+  } catch (_err) {
+    // Record the sig even when the request fails (403, 409, 500, …)
+    // so a /state poll does not retry this same revision every tick.
+    // Opening the drawer passes force=true and fetches again.
+    classListGrid.sig = sig;
+  } finally {
+    classListGridBusy = false;
+    if (classListGridAgain) {
+      classListGridAgain = false;
+      void syncClassListGrid();
+    }
+  }
+}
+
+/** Width of one Class List question column, in pixels. */
+const CLASS_LIST_Q_COL_PX = 56;
+/** Column width plus the 8px grid gap, used when scrolling. */
+const CLASS_LIST_Q_STEP_PX = 64;
+
+/**
+ * Closed questions, newest first, for the Class List grid.
+ * @param {any[]} questions Chronological payload from class-list-grid.
+ * @returns {any[]}
+ */
+function classListQuestionOrder(questions) {
+  return [...(questions || [])].reverse();
+}
+
+/**
+ * How many earlier (older) questions sit past the visible window.
+ * @param {number} total
+ * @param {number} fit How many 56px columns are on screen.
+ * @param {number} [scrolled] Columns already scrolled toward earlier.
+ * @returns {number}
+ */
+function classListEarlierCount(total, fit, scrolled = 0) {
+  const n = Math.max(0, Number(total) || 0);
+  const shown = Math.max(0, Number(fit) || 0);
+  const skipped = Math.max(0, Number(scrolled) || 0);
+  return Math.max(0, n - skipped - shown);
+}
+
+/**
+ * @param {number} n
+ * @returns {string} "+6 earlier", or empty when nothing is hidden.
+ */
+function classListEarlierChipLabel(n) {
+  const count = Math.max(0, Number(n) || 0);
+  return count > 0 ? `+${count} earlier` : "";
+}
+
+/**
+ * @param {number} n
+ * @returns {string} "Show 6 earlier questions", or empty when nothing is hidden.
+ */
+function classListEarlierChipAria(n) {
+  const count = Math.max(0, Number(n) || 0);
+  return count > 0 ? `Show ${count} earlier questions` : "";
+}
+
+/**
+ * Whether the mid band can keep one 56px question column after reserving
+ * the '+N earlier' chip. At a 390px viewport it cannot, so the chip moves
+ * into the Class List header instead of overlapping the column titles.
+ * @param {number} mid Space between the name and totals columns, in px.
+ * @param {number} total Closed question count.
+ * @param {number} [chipW]
+ * @param {number} [step]
+ * @returns {boolean}
+ */
+function classListChipOverlaysGrid(mid, total, chipW = 72, step = CLASS_LIST_Q_STEP_PX) {
+  const space = Math.max(0, Number(mid) || 0);
+  const n = Math.max(0, Number(total) || 0);
+  const chip = Math.max(0, Number(chipW) || 0);
+  const stride = Math.max(1, Number(step) || CLASS_LIST_Q_STEP_PX);
+  if (n * stride <= space) return false;
+  return Math.floor((space - chip - 8 + 0.01) / stride) >= 1;
+}
+
+/**
+ * How many 56px question columns fit beside the name, chip, and totals.
+ * @param {number} [mid]
+ * @param {number} [total]
+ * @param {number} [chipW]
+ * @param {number} [step]
+ * @returns {number}
+ */
+function classListVisibleQuestionCount(mid, total, chipW = 72, step = CLASS_LIST_Q_STEP_PX) {
+  const space = Math.max(0, Number(mid) || 0);
+  const overlay = classListChipOverlaysGrid(space, total, chipW, step);
+  const chip = Math.max(0, Number(chipW) || 0);
+  const stride = Math.max(1, Number(step) || CLASS_LIST_Q_STEP_PX);
+  const avail = space - (overlay ? chip + 8 : 0);
+  return Math.max(0, Math.floor((avail + 0.01) / stride));
+}
+
+/**
+ * How many 56px question columns fit beside the name, chip, and totals.
+ * @returns {number}
+ */
+function classListQuestionFit() {
+  const scroll = $("ap-att-scroll");
+  const who = scroll?.querySelector(".ap-att-col-who, .ap-att-who");
+  const totals = scroll?.querySelector(".ap-att-col-totals, .ap-att-totals");
+  if (!(scroll instanceof HTMLElement)) return 3;
+  const step = CLASS_LIST_Q_STEP_PX;
+  const chip = Number.parseFloat(getComputedStyle(scroll).getPropertyValue("--ap-chip-w")) || 72;
+  const mid =
+    who instanceof HTMLElement && totals instanceof HTMLElement
+      ? totals.getBoundingClientRect().left - who.getBoundingClientRect().right
+      : scroll.clientWidth - 88 - 164;
+  return classListVisibleQuestionCount(mid, classListGrid.questions.length, chip, step);
+}
+
+/**
+ * Mid-band width used to place or relocate the earlier chip.
+ * @returns {{mid: number, chipW: number, overlay: boolean}}
+ */
+function classListChipLayout() {
+  const scroll = $("ap-att-scroll");
+  const who = scroll?.querySelector(".ap-att-col-who, .ap-att-who");
+  const totals = scroll?.querySelector(".ap-att-col-totals, .ap-att-totals");
+  const chipW =
+    scroll instanceof HTMLElement
+      ? Number.parseFloat(getComputedStyle(scroll).getPropertyValue("--ap-chip-w")) || 72
+      : 72;
+  const mid =
+    who instanceof HTMLElement && totals instanceof HTMLElement
+      ? totals.getBoundingClientRect().left - who.getBoundingClientRect().right
+      : 0;
+  const overlay = classListChipOverlaysGrid(mid, classListGrid.questions.length, chipW);
+  return { mid, chipW, overlay };
+}
+
+/**
+ * @param {{n?: number, of?: number} | undefined} part
+ * @returns {string} "3/4", or an em dash when nothing was offered.
+ */
+function classListFraction(part) {
+  const of = Number(part?.of) || 0;
+  if (of <= 0) return "—";
+  const n = Math.round((Number(part?.n) || 0) * 100) / 100;
+  return `${n}/${of}`;
+}
+
+/**
+ * One question cell of a student row: right, wrong, answered, or missed.
+ * Hide key turns right and wrong into a plain answered dot.
+ * @param {{number: number}} question
+ * @param {{participated?: boolean, correct?: boolean | null} | undefined} cell
+ * @param {boolean} hideKey
+ * @returns {string}
+ */
+function classListQuestionCellHtml(question, cell, hideKey) {
+  let state = "missed";
+  let mark = "–";
+  if (cell?.participated) {
+    state = "in";
+    mark = "•";
+    if (!hideKey && cell.correct === true) {
+      state = "right";
+      mark = "✓";
+    } else if (!hideKey && cell.correct === false) {
+      state = "wrong";
+      mark = "✗";
+    }
+  }
+  return `<span class="ap-att-q is-${state}" title="Q${Number(question.number)}">${mark}</span>`;
+}
+
+/**
+ * Question cells in newest-first order, aligned with classListQuestionOrder.
+ * @param {any} grid
+ * @param {boolean} hideKey
+ * @returns {string}
+ */
+function classListQuestionCellsHtml(grid, hideKey) {
+  const questions = classListGrid.questions;
+  return classListQuestionOrder(questions)
+    .map((question, i) =>
+      classListQuestionCellHtml(question, grid?.cells?.[questions.length - 1 - i], hideKey)
+    )
+    .join("");
+}
+
+/**
+ * Header row of the Class List: newest question first, then Course, Part., Score.
+ */
+function paintClassListColumns() {
+  const cols = $("ap-att-cols");
+  const list = $("ap-att-list");
+  const scroll = $("ap-att-scroll");
+  const order = classListQuestionOrder(classListGrid.questions);
+  const n = order.length;
+  for (const el of [cols, list, scroll]) el?.style.setProperty("--ap-q-n", String(n));
+  if (!cols) return;
+  const questionCols = order
+    .map((question) => `<span class="ap-att-col-q">Q${Number(question.number)}</span>`)
+    .join("");
+  cols.innerHTML = `<span class="ap-att-who ap-att-col-who"><span class="ap-att-col-mark"></span><span class="ap-att-col-name"></span></span>${questionCols}<span class="ap-att-totals ap-att-col-totals"><span class="ap-att-col-course" title="Course points since day 1">Course</span><span class="ap-att-col-part" title="Participation this class">Part.</span><span class="ap-att-col-score" title="Score this class">Score</span></span>`;
+  bindClassListEarlierChip();
+  syncClassListEarlierChip();
+}
+
+/**
+ * Scroll the question columns toward earlier items by one visible window.
+ */
+function scrollClassListEarlier() {
+  const scroll = $("ap-att-scroll");
+  if (!(scroll instanceof HTMLElement)) return;
+  const fit = Math.max(1, classListQuestionFit());
+  const step = CLASS_LIST_Q_STEP_PX;
+  const max = Math.max(0, scroll.scrollWidth - scroll.clientWidth);
+  const next = Math.min(max, scroll.scrollLeft + fit * step);
+  scroll.scrollTo({ left: next, behavior: "smooth" });
+}
+
+/**
+ * Update the '+N earlier' chip from the current scroll position.
+ */
+function syncClassListEarlierChip() {
+  const scroll = $("ap-att-scroll");
+  const chip = $("ap-att-earlier");
+  const veil = $("ap-att-earlier-veil");
+  if (!(scroll instanceof HTMLElement)) return;
+  const fit = classListQuestionFit();
+  const step = CLASS_LIST_Q_STEP_PX;
+  const scrolled = Math.floor((scroll.scrollLeft + 1) / step);
+  const hidden = classListEarlierCount(classListGrid.questions.length, fit, scrolled);
+  const label = classListEarlierChipLabel(hidden);
+  const layout = classListChipLayout();
+  const inHead = Boolean(label) && !layout.overlay;
+  const wrap = scroll.closest(".ap-att-wrap") || scroll;
+  const pane = wrap.closest("#class-list-pane");
+  const head = pane?.querySelector(".class-list-head");
+  scroll.classList.toggle("has-earlier-chip", Boolean(label) && !inHead);
+  pane?.classList.toggle("is-chip-in-head", inHead);
+  if (chip instanceof HTMLElement && label) {
+    if (inHead && head && chip.parentElement !== head) head.appendChild(chip);
+    if (!inHead && wrap && chip.parentElement !== wrap) wrap.appendChild(chip);
+  } else if (chip instanceof HTMLElement && wrap && chip.parentElement !== wrap) {
+    wrap.appendChild(chip);
+  }
+  const totals = scroll.querySelector(".ap-att-col-totals, .ap-att-totals");
+  const cols = $("ap-att-cols");
+  let rightPx = "";
+  let topPx = "0px";
+  if (!inHead && totals instanceof HTMLElement) {
+    const wr = wrap.getBoundingClientRect();
+    const tr = totals.getBoundingClientRect();
+    rightPx = `${Math.max(0, Math.round(wr.right - tr.left))}px`;
+  }
+  if (!inHead && cols instanceof HTMLElement) {
+    const wr = wrap.getBoundingClientRect();
+    const cr = cols.getBoundingClientRect();
+    topPx = `${Math.max(0, Math.round(cr.top - wr.top))}px`;
+  }
+  if (chip instanceof HTMLElement) {
+    chip.hidden = !label;
+    chip.textContent = label;
+    chip.setAttribute("aria-label", classListEarlierChipAria(hidden) || "Earlier questions");
+    chip.style.right = rightPx;
+    chip.style.top = inHead ? "" : topPx;
+  }
+  if (veil instanceof HTMLElement) {
+    // Header only: body marks under the chip are covered by the sticky
+    // totals gutter, so row dividers can continue through that column.
+    veil.hidden = !label;
+    if (rightPx) veil.style.right = rightPx;
+    veil.style.top = topPx;
+    const headerH = cols instanceof HTMLElement ? cols.getBoundingClientRect().height : 0;
+    veil.style.height = `${Math.max(0, Math.round(headerH))}px`;
+  }
+}
+
+/**
+ * Bind the earlier chip and the scroll listener once.
+ */
+function bindClassListEarlierChip() {
+  const scroll = $("ap-att-scroll");
+  const chip = $("ap-att-earlier");
+  if (chip instanceof HTMLButtonElement && chip.dataset.bound !== "1") {
+    chip.dataset.bound = "1";
+    chip.addEventListener("click", () => scrollClassListEarlier());
+  }
+  if (scroll instanceof HTMLElement && scroll.dataset.earlierBound !== "1") {
+    scroll.dataset.earlierBound = "1";
+    scroll.addEventListener("scroll", () => syncClassListEarlierChip(), { passive: true });
+    window.addEventListener("resize", () => syncClassListEarlierChip());
+  }
+}
+
+/**
  * Append one join-only attendance row (display-only; no click toggles).
  * @param {HTMLElement} list
  * @param {any} student
@@ -11901,14 +11850,13 @@ function appendAttendanceStudentRow(list, student, checked) {
   const course = classListPts(
     student.career_total ?? sessionCareerTotals[String(student.id)] ?? 0
   );
-  const game = classListPts(
-    student.game_points ??
-      student.session_points ??
-      sessionGamePoints[String(student.id)] ??
-      0
-  );
   const who = displayName(student);
-  row.innerHTML = `<span class="ap-att-check" aria-hidden="true">${mark}</span><span class="ap-att-name">${escapeHtml(who)}</span><span class="ap-att-course" title="Course">${escapeHtml(course)}</span><span class="ap-att-game" title="Game">${escapeHtml(game)}</span><button type="button" class="ap-att-plus" data-kind="student" data-id="${Number(student.id)}" data-amount="1" data-pop-name="${escapeHtml(who)}" ${present ? "" : "disabled"} aria-label="Add one point">+1</button>`;
+  const grid = classListGrid.byId.get(Number(student.id));
+  const hideKey = hideKeyOn() || studentViewOn();
+  const cells = classListQuestionCellsHtml(grid, hideKey);
+  const part = grid ? classListFraction(grid.participation) : "—";
+  const score = grid && !hideKey ? classListFraction(grid.score) : "—";
+  row.innerHTML = `<span class="ap-att-who"><span class="ap-att-check" aria-hidden="true">${mark}</span><span class="ap-att-name">${escapeHtml(who)}</span></span>${cells}<span class="ap-att-totals"><span class="ap-att-course" title="Course">${escapeHtml(course)}</span><span class="ap-att-part" title="Participation">${escapeHtml(part)}</span><span class="ap-att-score" title="Score">${escapeHtml(score)}</span></span>`;
   list.appendChild(row);
 }
 
@@ -11938,6 +11886,7 @@ function renderAttendanceList() {
     cols.hidden = false;
     cols.dataset.showTeam = "0";
   }
+  paintClassListColumns();
   for (const group of classListRosterOrder(classListVisibleStudents(projectedClassListStudents()))) {
     if (grouped && group.name) {
       const sep = document.createElement("div");
@@ -11945,9 +11894,7 @@ function renderAttendanceList() {
       sep.setAttribute("role", "separator");
       sep.dataset.teamKey = group.key;
       if (group.color) sep.style.setProperty("--team", group.color);
-      const presentTeam = group.students.some((stu) => checked.has(stu.id));
-      const teamId = Number(group.key);
-      sep.innerHTML = `<span class="ap-att-team-sep-name">${escapeHtml(group.name)}</span><button type="button" class="ap-att-plus" data-kind="team" data-id="${teamId}" data-amount="1" data-rule="each_member" data-pop-name="${escapeHtml(group.name)}" ${presentTeam && Number.isFinite(teamId) && teamId > 0 ? "" : "disabled"} aria-label="Add one point to ${escapeHtml(group.name)}">+1</button>`;
+      sep.innerHTML = `<span class="ap-att-team-sep-name">${escapeHtml(group.name)}</span>`;
       list.appendChild(sep);
     }
     for (const student of group.students) {
@@ -11959,10 +11906,12 @@ function renderAttendanceList() {
     row.className = "ap-att-row is-present is-guest";
     row.dataset.participantUuid = guest.participant_uuid;
     row.setAttribute("aria-pressed", "true");
-    row.innerHTML = `<span class="ap-att-check" aria-hidden="true">✓</span><span class="ap-att-name">${escapeHtml(guest.codename)} <span class="ap-guest-flag">guest</span></span>`;
+    row.innerHTML = `<span class="ap-att-who"><span class="ap-att-check" aria-hidden="true">✓</span><span class="ap-att-name">${escapeHtml(guest.codename)} <span class="ap-guest-flag">guest</span></span></span><span class="ap-att-totals"></span>`;
     list.appendChild(row);
   }
   updateAttCount();
+  bindClassListEarlierChip();
+  syncClassListEarlierChip();
   paintDivisionMeter();
   paintScoreboardPreviewTotals();
 }
@@ -12056,6 +12005,7 @@ function setClassListOpen(open) {
     /* Private mode keeps the choice for this page only. */
   }
   paintClassListToggle();
+  if (shown) void syncClassListGrid(true);
 }
 
 /**
@@ -14298,17 +14248,6 @@ async function postScoreFromButton(btn) {
   openLiveScoring(overlayState, { stayOnScore: true });
 }
 
-$("ap-att-list")?.addEventListener("click", async (event) => {
-  const btn = event.target.closest("button.ap-att-plus[data-kind]");
-  if (!btn) return;
-  try {
-    await postScoreFromButton(btn);
-    renderAttendanceList();
-  } catch (err) {
-    showError("#ap-overlay-error", err);
-  }
-});
-
 $("ap-live-teams")?.addEventListener("click", async (event) => {
   const cancel = event.target.closest("[data-cancel-rule]");
   if (cancel) {
@@ -14793,6 +14732,7 @@ studentView = mountStudentView({
     syncQuietStripSuppressed();
     paintGroupResultsInPlace(true);
     paintLiveQuestionCards();
+    renderAttendanceList();
   },
 });
 
@@ -15640,9 +15580,7 @@ async function handleLiveQuestionCardClick(event) {
   const raceToggle = event.target.closest("button[data-race-view-toggle]");
   const raceNext = event.target.closest("button[data-race-next]");
   const raceDone = event.target.closest("button[data-race-done]");
-  const award = event.target.closest("button[data-award-consensus]");
   const openRelocate = event.target.closest("button[data-open-relocate-dialog]");
-  const button = event.target.closest("button[data-view-responses]");
   try {
     if (openRelocate instanceof HTMLButtonElement) {
       const card = openRelocate.closest(".live-question-card");
@@ -15739,22 +15677,6 @@ async function handleLiveQuestionCardClick(event) {
       await skipRankTurn(Number(turnSkip.dataset.rankTurnSkip) || 0, Number(turnSkip.dataset.teamId) || 0);
       return;
     }
-    if (award instanceof HTMLButtonElement) {
-      await awardLifecycleTeam(
-        Number(award.dataset.awardConsensus) || 0,
-        Number(award.dataset.teamId) || 0
-      );
-      return;
-    }
-    if (!(button instanceof HTMLButtonElement)) return;
-    const livePoints = Number(button.dataset.livePoints);
-    openAwardAmount = Number.isFinite(livePoints) && livePoints !== 0 ? livePoints : 1;
-    await openQuestionResponses(
-      Number(button.dataset.viewResponses) || 0,
-      button.dataset.questionTitle || "Responses",
-      button.dataset.questionType || "poll",
-      button.dataset.hasAnswerKey === "1"
-    );
   } catch (err) {
     showError("#ap-overlay-error", err);
   }
@@ -15770,50 +15692,6 @@ if (liveQuestionsLayout instanceof HTMLElement) {
     void handleLiveQuestionCardClick(event);
   });
 }
-
-{
-  $("live-responses-dialog")?.addEventListener("close", () => {
-    syncHiddenNamesBackdrop();
-  });
-}
-
-$("live-responses-dialog")?.addEventListener("click", async (event) => {
-  const select = event.target.closest("button[data-response-select]");
-  if (select instanceof HTMLButtonElement) {
-    applyQuestionResponseSelection(select.dataset.responseSelect || "");
-    return;
-  }
-  const commit = event.target.closest("button[data-response-commit]");
-  if (!(commit instanceof HTMLButtonElement) || !openResponsePromptId) return;
-  const studentIds = [
-    ...document.querySelectorAll(
-      "#live-responses-list [data-response-student]:checked"
-    ),
-  ].map((input) => Number(input.dataset.responseStudent));
-  const sessionId = liveSessionId || readLiveSessionId();
-  try {
-    const result = await api(
-      `/api/live-sessions/${sessionId}/questions/${openResponsePromptId}/responses`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          mode: "manual",
-          student_ids: studentIds,
-          amount: openAwardAmount,
-          replace: true,
-          hide_names: hideResponseNames,
-        }),
-      }
-    );
-    if (result?.game) overlayState = result.game;
-    paintQuestionResponses(result?.responses || []);
-    renderAttendanceList();
-    const dialog = $("live-responses-dialog");
-    if (dialog instanceof HTMLDialogElement && dialog.open) dialog.close();
-  } catch (err) {
-    showError("#ap-overlay-error", err);
-  }
-});
 
 document.querySelectorAll("input[name='live-team-keep']").forEach((input) => {
   input.addEventListener("change", () => {
