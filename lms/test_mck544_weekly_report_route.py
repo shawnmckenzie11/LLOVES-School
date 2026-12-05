@@ -244,18 +244,10 @@ class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
         self.assertNotIn("next-week-disabled", past)
         self.assertIn("week=" + (latest - timedelta(days=14)).isoformat(), past)
 
-    def test_caveat_text_shows_only_when_the_loader_says_so(self) -> None:
-        import engagement_report as ER
-
-        with patch.object(ERD, "_week_has_attendance_caveat", return_value=True):
-            on = self.client.get(self.url()).get_data(as_text=True)
-        self.assertIn(ER.ATTENDANCE_CAVEAT_TEXT, on)
-        # The loader only has a class-week flag, so the row line stays off
-        # and the banner carries the warning.
-        self.assertNotIn('class="wr-muted">may be too high', on)
-        with patch.object(ERD, "_week_has_attendance_caveat", return_value=False):
-            off = self.client.get(self.url()).get_data(as_text=True)
-        self.assertNotIn(ER.ATTENDANCE_CAVEAT_TEXT, off)
+    def test_attendance_caveat_banner_is_gone(self) -> None:
+        html = self.client.get(self.url()).get_data(as_text=True)
+        self.assertNotIn("Attendance since Oct 21 may be too high", html)
+        self.assertNotIn('data-testid="attendance-caveat"', html)
 
     def test_module_totals_are_labelled_as_not_this_week(self) -> None:
         html = self.client.get(self.url()).get_data(as_text=True)

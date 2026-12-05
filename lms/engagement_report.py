@@ -54,14 +54,6 @@ FEATURE_KEY = "weekly_engagement_report"
 SCHEMA_VERSION = 1
 TORONTO = ZoneInfo("America/Toronto")
 
-# Flip to False (and drop the branch that reads it) once the MCK-542
-# production apply is verified. Until then, a week that touches a
-# skipped gradebook column or an affected pre-Oct-21 run carries the
-# Lesson Slides caveat line.
-MCK542_ATTENDANCE_CAVEAT = True
-MCK542_SINCE = "2026-10-21"
-ATTENDANCE_CAVEAT_TEXT = "Attendance since Oct 21 may be too high. A fix is coming."
-
 STATUS_SCORED = "scored"
 STATUS_INSUFFICIENT = "insufficient_evidence"
 STATUS_NOT_ENGAGED = "not_engaged"
@@ -269,8 +261,6 @@ class WeekInput:
             week on any counted run, including runs from earlier weeks.
             This is answers given in catch-up, not a separate "opened"
             flag.
-        attendance_caveat: True when this week needs the Oct 21 attendance
-            caveat (see ``MCK542_ATTENDANCE_CAVEAT``).
         generated_at: Stamp copied into the report, so the same inputs give
             the same report.
     """
@@ -281,7 +271,6 @@ class WeekInput:
     window: WeekWindow
     runs: Sequence[RunInput]
     catchup_in_window: int = 0
-    attendance_caveat: bool = False
     generated_at: str = ""
 
 
@@ -356,22 +345,18 @@ def _team_ids(runs: Sequence[RunInput]) -> list[int]:
     return sorted(ids)
 
 
-def _attendance(runs: Sequence[RunInput], *, caveat: bool = False) -> dict[str, Any]:
-    """Present, missed, and unavailable run counts, plus an optional caveat."""
+def _attendance(runs: Sequence[RunInput]) -> dict[str, Any]:
+    """Present, missed, and unavailable run counts."""
     present = sum(1 for run in runs if run.attended is True)
     missed = sum(1 for run in runs if run.attended is False)
     unavailable = sum(1 for run in runs if run.attended is None)
-    out: dict[str, Any] = {
+    return {
         "present": present,
         "missed": missed,
         "held": len(runs),
         "unavailable": unavailable,
         "data_quality": "unavailable" if unavailable else "ok",
-        "caveat": bool(caveat),
     }
-    if caveat:
-        out["note"] = ATTENDANCE_CAVEAT_TEXT
-    return out
 
 
 def _evidence_rows(cells: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -438,7 +423,7 @@ def build_weekly_report(
     offered = sum(run.individual_offered for run in runs)
     official_answered = sum(run.official_answered for run in runs)
     official_offered = sum(run.official_offered for run in runs)
-    attendance = _attendance(runs, caveat=bool(data.attendance_caveat))
+    attendance = _attendance(runs)
     logged_in_unavailable_run = any(
         run.attended is None
         and any(int(row.get("count") or 0) > 0 for row in run.rollup_rows)

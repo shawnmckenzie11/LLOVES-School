@@ -2,7 +2,7 @@
  * Student live-session presence: heartbeat while the tab is open.
  *
  * Runs only on ``/student/home``. Tab close/refresh no longer leaves — a
- * ~10s heartbeat (plus staff overlay sweep) sets ``left_at`` after missed
+ * ~20s heartbeat (plus staff overlay sweep) sets ``left_at`` after missed
  * beats. Explicit Leave still posts ``/api/student/leave``.
  */
 (function () {
@@ -10,7 +10,12 @@
     return;
   }
 
-  var HEARTBEAT_MS = 10000;
+  // The state poll refreshes presence too, and a student counts as gone
+  // after 90 s (LIVE_HEARTBEAT_STALE_SECONDS). A beat goes out every 20 s,
+  // unless a /state landed in the last 10 s, so one lost beat still leaves
+  // the student inside the 90 s window (MCK-620).
+  var HEARTBEAT_MS = 20000;
+  var SKIP_BEAT_AFTER_STATE_MS = 10000;
   var heartbeatInFlight = false;
 
   /**
@@ -83,9 +88,21 @@
     }
   }
 
+  /**
+   * Timer beat: skipped when a /state landed inside the window, since the
+   * state route refreshes presence too. Retry, pageshow and visibility
+   * events call ``sendHeartbeat`` directly and always beat.
+   */
+  function sendTimerBeat() {
+    if (Date.now() - Number(window.__llovesLastStateOkAt || 0) < SKIP_BEAT_AFTER_STATE_MS) {
+      return;
+    }
+    sendHeartbeat();
+  }
+
   document.addEventListener("lloves-live-retry", sendHeartbeat);
   sendHeartbeat();
-  window.setInterval(sendHeartbeat, HEARTBEAT_MS);
+  window.setInterval(sendTimerBeat, HEARTBEAT_MS);
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible") {
       sendHeartbeat();

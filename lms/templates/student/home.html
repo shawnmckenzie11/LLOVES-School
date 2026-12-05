@@ -34,9 +34,18 @@
         <p class="me-stat"><span class="me-stat-label">Group engagement</span><strong id="me-group-engagement">0/0</strong></p>
       </div>
       <div class="me-answered-stack" id="me-answered-stack" hidden>
-        <button type="button" id="answered-stack-pill" class="answered-stack-pill" aria-expanded="false" aria-controls="answered-stack-panel" hidden></button>
+        <button type="button" class="answered-toggle" id="answered-toggle" aria-expanded="false" aria-controls="answered-list">
+          <span class="answered-toggle-copy">
+            <span class="answered-toggle-label">Answered questions</span>
+          </span>
+          <span class="answered-toggle-meta">
+            <span class="answered-toggle-count">0</span>
+            <span class="answered-toggle-chevron" aria-hidden="true">▾</span>
+          </span>
+        </button>
       </div>
     </div>
+    <ul id="answered-list" class="answered-list" hidden></ul>
     <div id="student-minimized-host" class="student-minimized-host" hidden aria-label="Minimized questions"></div>
     <div id="student-question-dock" class="student-question-dock" hidden aria-label="Docked questions, media, whiteboards, and slides"></div>
     <div id="me-team-list" class="me-team-list" hidden aria-label="Your team"></div>
@@ -47,9 +56,6 @@
     </p>
   </header>
   <main class="student-live-response" id="live-response" aria-live="polite">
-    <div id="answered-stack-panel-wrap" class="answered-stack-panel-wrap" hidden>
-      <div id="answered-stack-panel" class="answered-stack-panel" hidden aria-labelledby="answered-stack-pill"></div>
-    </div>
     {% if teacher_features.media %}
     <p class="media-chip" id="media-chip" hidden></p>
     <p class="media-stem" id="media-stem" hidden></p>

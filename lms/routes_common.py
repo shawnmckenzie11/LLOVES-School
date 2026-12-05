@@ -107,8 +107,11 @@ def bind_shared(app, school):
         student_id: int | None = None,
         detail: dict[str, Any] | None = None,
         actor: dict[str, Any] | None = None,
-    ) -> None:
-        """Write an access/admin audit row; never raise to the request."""
+    ) -> bool:
+        """Write an access/admin audit row; never raise to the request.
+
+        Returns True when the row was written, False when the write failed.
+        """
         user = actor if actor is not None else current_user()
         try:
             school.record_access_event(
@@ -122,8 +125,10 @@ def bind_shared(app, school):
                 ip=request_client_ip(),
                 detail=detail,
             )
+            return True
         except Exception:  # noqa: BLE001 - pages must still render
             app.logger.exception("access audit write failed")
+            return False
 
     def _content_questions_scope(class_id: int):
         """MCK-79: course code and selectable modules for Contest Questions.

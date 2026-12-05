@@ -65,6 +65,7 @@ import { draftFailureNote, groupFlowReplySkipsResync } from "/static/phone_save.
 import {
   CATCHING_UP_COPY,
   connectLiveNewsWire,
+  createQuietStreak,
   newsStateDelayMs,
   newsStreamOpen,
   studentFallbackPollMs,
@@ -82,12 +83,21 @@ import {
 } from "/static/student_engagement_epoch.js";
 import { armStudentStateAbort, STUDENT_RETRY_FLOOR_MS } from "/static/student_state_poll_mck607.js";
 import {
+  ANSWERED_COPY,
+  answeredRowChip,
+  answeredRowTitle,
   approvedFormativeCount,
   formativeRowTag,
   waitingFeedbackNote,
   answeredStackAriaLabel,
+  finalizeAnsweredStack,
+  leftoverMinimizedBars,
   partitionAnsweredStack,
   readAnsweredStackExpanded,
+  shouldAutoCollapseAnsweredList,
+  sortAnsweredListRows,
+  stillOpenCount,
+  toAnsweredListRow,
   writeAnsweredStackExpanded,
 } from "/static/student_answered_stack.js";
 import {
@@ -177,15 +187,20 @@ const newQuestionPill = document.getElementById("new-question-pill");
 let pendingNewQuestionId = "";
 const studentQuestionDock = document.getElementById("student-question-dock");
 const answeredStackHost = document.getElementById("me-answered-stack");
-const answeredStackPill = document.getElementById("answered-stack-pill");
-const answeredStackPanel = document.getElementById("answered-stack-panel");
-const answeredStackPanelWrap = document.getElementById("answered-stack-panel-wrap");
+const answeredToggle = document.getElementById("answered-toggle");
+const answeredList = document.getElementById("answered-list");
 let answeredStackExpandedRowId = "";
 /** MCK-618: approved Formative cards already seen (-1 before the first paint). */
 let answeredStackApprovedSeen = -1;
 /** @type {any[]|null} */
 let answeredStackLastItems = null;
+/** @type {string[]} */
+let answeredStackSeenIds = [];
 let answeredStackUiReady = false;
+/** @type {Set<string>} */
+let answeredListQuestionIds = new Set();
+/** @type {string[]} */
+let answeredStackPrevOnScreenIds = [];
 /** @type {((item: any, session: any[]) => string) | null} */
 let answeredStackCardRenderer = null;
 const promptFeedback = document.getElementById("prompt-feedback");
@@ -672,6 +687,8 @@ let studentPollQueued = false;
 let studentPollTimer = 0;
 /** Automatic delay after busy/503. ``0`` keeps the slow fallback poll. */
 let studentBackoffMs = 0;
+/** Unchanged /state polls in a row (MCK-620). Any change resets it. */
+const studentQuiet = createQuietStreak();
 /** Consecutive fast /state polls for MCK-596 reset. */
 let studentFastStreak = 0;
 /** Epoch ms when live data went stale (backoff/slow/busy). ``0`` when fresh. */
@@ -950,6 +967,10 @@ function paintMe(payload) {
   if (studentCelebrateOnly(payload)) {
     meEl.hidden = true;
     if (answeredStackHost) answeredStackHost.hidden = true;
+    if (answeredList instanceof HTMLElement) {
+      answeredList.hidden = true;
+      answeredList.replaceChildren();
+    }
     return;
   }
   meEl.hidden = false;
@@ -4263,6 +4284,7 @@ function paintQuestionDock(items, payload) {
   const session = Array.isArray(items) ? items : [];
   const dockedQuestions = session
     .filter((item) => dockedLiveCardKeys.has(liveCardDockKey(item)))
+    .filter((item) => !answeredListQuestionIds.has(String(item?.id || "")))
     .slice()
     .sort(compareQuestionPushOrder);
   for (const item of dockedQuestions) {
@@ -5227,130 +5249,231 @@ function armHeldLifecycleStackPaint() {
 }
 
 /**
- * Ensure pill / panel listeners exist once.
+ * Live run key used to scope the answered-list open state.
+ * @param {any} payload
+ * @returns {string}
+ */
+function answeredListRunKey(payload) {
+  return String(payload?.live_run_key || "").trim();
+}
+
+/**
+ * First tappable control on a restored question card.
+ * @param {HTMLElement} card
+ * @returns {HTMLElement|null}
+ */
+function firstQuestionControl(card) {
+  if (!(card instanceof HTMLElement)) return null;
+  const node = card.querySelector(
+    "button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])"
+  );
+  return node instanceof HTMLElement ? node : card;
+}
+
+/**
+ * Animate a leaving card toward the score-card row and pulse the count.
+ * prefers-reduced-motion keeps only the 1s count pulse.
+ * @param {Element|null} fromEl
+ */
+function cueAnsweredMinimize(fromEl) {
+  const count = answeredToggle?.querySelector(".answered-toggle-count");
+  if (count instanceof HTMLElement) {
+    count.classList.remove("is-pulse");
+    void count.offsetWidth;
+    count.classList.add("is-pulse");
+    window.setTimeout(() => count.classList.remove("is-pulse"), 1100);
+  }
+  const reduce = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  const dest = answeredToggle instanceof HTMLElement ? answeredToggle : null;
+  if (reduce || !(fromEl instanceof HTMLElement) || !dest) return;
+  const from = fromEl.getBoundingClientRect();
+  const to = dest.getBoundingClientRect();
+  if (!from.width || !to.width) return;
+  const ghost = fromEl.cloneNode(true);
+  if (!(ghost instanceof HTMLElement)) return;
+  ghost.classList.add("answered-minimize-fly");
+  ghost.style.left = `${from.left}px`;
+  ghost.style.top = `${from.top}px`;
+  ghost.style.width = `${from.width}px`;
+  ghost.style.height = `${from.height}px`;
+  ghost.style.margin = "0";
+  document.body.appendChild(ghost);
+  const dx = to.left + to.width / 2 - (from.left + from.width / 2);
+  const dy = to.top + to.height / 2 - (from.top + from.height / 2);
+  const sx = Math.max(0.12, Math.min(1, to.width / from.width));
+  const sy = Math.max(0.12, Math.min(1, to.height / from.height));
+  window.requestAnimationFrame(() => {
+    ghost.style.transform = `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`;
+    ghost.style.opacity = "0";
+  });
+  window.setTimeout(() => ghost.remove(), 500);
+}
+
+const ANSWERED_GROUP_ICON =
+  '<svg class="answered-list-group" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M5 7a2.2 2.2 0 1 0 0-4.4A2.2 2.2 0 0 0 5 7zm6 0a2.2 2.2 0 1 0 0-4.4A2.2 2.2 0 0 0 11 7zM5 8.2c-1.9 0-3.5 1.1-3.5 2.5V12h7v-1.3c0-1.4-1.6-2.5-3.5-2.5zm6 .4c-.3 0-.7 0-1 .1.8.5 1.3 1.2 1.3 2V12H15v-1c0-1.2-1.5-2.3-4-2.4z"/></svg>';
+
+/**
+ * Ensure toggle / list listeners exist once.
  */
 function ensureAnsweredStackUi() {
   if (answeredStackUiReady) return;
   answeredStackUiReady = true;
-  answeredStackPill?.addEventListener("click", () => {
-    if (!(answeredStackPill instanceof HTMLButtonElement)) return;
-    const open = answeredStackPill.getAttribute("aria-expanded") !== "true";
-    writeAnsweredStackExpanded(open);
-    paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
+  answeredToggle?.addEventListener("click", () => {
+    if (!(answeredToggle instanceof HTMLButtonElement)) return;
+    const open = answeredToggle.getAttribute("aria-expanded") !== "true";
+    writeAnsweredStackExpanded(open, answeredListRunKey(lastStudentPayload));
+    if (lastStudentPayload) {
+      paintLifecycleQuestionStack(lastStudentPayload);
+    } else {
+      paintAnsweredStackChrome(answeredStackLastItems || [], [], lastStudentPayload || {});
+    }
+    if (open) answeredToggle.focus();
   });
-  answeredStackPanel?.addEventListener("click", (event) => {
-    const row = event.target instanceof Element ? event.target.closest("[data-answered-stack-row]") : null;
+  answeredList?.addEventListener("click", (event) => {
+    const row = event.target instanceof Element ? event.target.closest("[data-answered-id]") : null;
     if (!(row instanceof HTMLElement)) return;
-  const toggle = event.target instanceof Element
-      ? event.target.closest("[data-answered-stack-toggle]")
+    const action = event.target instanceof Element
+      ? event.target.closest("[data-answered-action]")
       : null;
-    if (!(toggle instanceof HTMLElement)) return;
-    const id = row.getAttribute("data-answered-stack-row") || "";
+    if (!(action instanceof HTMLElement)) return;
+    const id = row.getAttribute("data-answered-id") || "";
+    const kind = action.getAttribute("data-answered-action") || "";
+    if (kind === "restore") {
+      if (id) {
+        studentReopenedMinimized.add(id);
+        const dockToken = [...dockedLiveCardKeys].find(
+          (token) => dockedQuestionLiveId(token) === (Number(id) || 0)
+        );
+        if (dockToken) dockedLiveCardKeys.delete(dockToken);
+        writeDockedQuestionKeys(lastStudentPayload);
+      }
+      writeAnsweredStackExpanded(false, answeredListRunKey(lastStudentPayload));
+      answeredStackExpandedRowId = "";
+      if (lastStudentPayload) paintLifecycleQuestionStack(lastStudentPayload);
+      window.requestAnimationFrame(() => {
+        const card = liveQuestionStackBody?.querySelector(
+          `[data-live-card-id="${CSS.escape(id)}"]`
+        );
+        firstQuestionControl(card instanceof HTMLElement ? card : null)?.focus?.();
+      });
+      return;
+    }
     answeredStackExpandedRowId = answeredStackExpandedRowId === id ? "" : id;
     if (lastStudentPayload) {
       paintLifecycleQuestionStack(lastStudentPayload);
     } else {
-      paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
+      paintAnsweredStackChrome(answeredStackLastItems || [], [], lastStudentPayload || {});
     }
   });
-  document.addEventListener("click", (event) => {
-    if (!(answeredStackPill instanceof HTMLButtonElement)) return;
-    if (answeredStackPill.getAttribute("aria-expanded") !== "true") return;
-    // The path is fixed at dispatch, so a row the panel just repainted still counts as inside.
-    const path = event.composedPath();
-    if (path.includes(answeredStackHost) || path.includes(answeredStackPanelWrap)) return;
-    writeAnsweredStackExpanded(false);
-    paintAnsweredStackChrome(answeredStackLastItems || [], false, lastStudentPayload || {});
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!(answeredToggle instanceof HTMLButtonElement)) return;
+    if (answeredToggle.getAttribute("aria-expanded") !== "true") return;
+    writeAnsweredStackExpanded(false, answeredListRunKey(lastStudentPayload));
+    if (lastStudentPayload) paintLifecycleQuestionStack(lastStudentPayload);
+    else paintAnsweredStackChrome(answeredStackLastItems || [], [], lastStudentPayload || {});
+    answeredToggle.focus();
   });
 }
 
 /**
- * Paint the answered / minimized stack pill and inline panel (MCK-609).
- * @param {any[]} stackItems Newest-first rows behind the pill.
- * @param {boolean} openMinimizedUnanswered Amber dot when a minimized row is still open.
+ * Paint the answered-questions row and list on the score card (MCK-609).
+ * @param {any[]} stackItems Rows behind the toggle.
+ * @param {any[]} sessionAll Full push-order session, used for Q numbers.
  * @param {any} payload Live student snapshot.
  */
-function paintAnsweredStackChrome(stackItems, openMinimizedUnanswered, payload) {
+function paintAnsweredStackChrome(stackItems, sessionAll, payload) {
   ensureAnsweredStackUi();
-  if (!(answeredStackHost instanceof HTMLElement) || !(answeredStackPill instanceof HTMLButtonElement)) {
+  if (!(answeredStackHost instanceof HTMLElement) || !(answeredToggle instanceof HTMLButtonElement)) {
     return;
   }
+  const runKey = answeredListRunKey(payload);
   if (studentCelebrateOnly(payload)) {
-    writeAnsweredStackExpanded(false);
+    writeAnsweredStackExpanded(false, runKey);
     answeredStackExpandedRowId = "";
     answeredStackHost.hidden = true;
-    answeredStackPill.hidden = true;
-    answeredStackPanel.hidden = true;
-    if (answeredStackPanelWrap instanceof HTMLElement) answeredStackPanelWrap.hidden = true;
+    answeredToggle.hidden = true;
+    if (answeredList instanceof HTMLElement) {
+      answeredList.hidden = true;
+      answeredList.innerHTML = "";
+    }
     answeredStackLastItems = null;
     return;
   }
   const items = Array.isArray(stackItems) ? stackItems : [];
-  answeredStackLastItems = items.slice().reverse();
-  const count = answeredStackLastItems.length;
+  const session = Array.isArray(sessionAll) && sessionAll.length ? sessionAll : items;
+  const hasAnswered = hasStoredIndividualAnswer;
+  const models = items.map((item) => {
+    const label = questionPushLabel(item, session);
+    const n = Number(String(label || "").replace(/^Q/i, "")) || 0;
+    return { item, row: toAnsweredListRow(item, n, hasAnswered) };
+  });
+  const ordered = sortAnsweredListRows(models.map((entry) => entry.row));
+  const byId = new Map(models.map((entry) => [String(entry.row.id), entry]));
+  answeredStackLastItems = ordered
+    .map((row) => byId.get(String(row.id))?.item)
+    .filter(Boolean);
+  const count = ordered.length;
+  const openCount = stillOpenCount(ordered);
   answeredStackHost.hidden = count === 0;
-  answeredStackPill.hidden = count === 0;
+  answeredToggle.hidden = count === 0;
   if (!count) {
-    answeredStackPanel.hidden = true;
-    answeredStackPill.setAttribute("aria-expanded", "false");
-    return;
-  }
-  const expanded = readAnsweredStackExpanded();
-  answeredStackPill.setAttribute("aria-expanded", expanded ? "true" : "false");
-  answeredStackPill.setAttribute("aria-label", answeredStackAriaLabel(count, expanded));
-  const approved = approvedFormativeCount(answeredStackLastItems);
-  // The first paint only records the count, so a reload does not pulse.
-  const newFeedback = answeredStackApprovedSeen >= 0 && approved > answeredStackApprovedSeen;
-  answeredStackApprovedSeen = approved;
-  answeredStackPill.classList.toggle("has-new-feedback", newFeedback || answeredStackPill.classList.contains("has-new-feedback"));
-  if (newFeedback) {
-    answeredStackPill.classList.remove("is-pulsing");
-    void answeredStackPill.offsetWidth;
-    answeredStackPill.classList.add("is-pulsing");
-  }
-  if (expanded) answeredStackPill.classList.remove("has-new-feedback");
-  answeredStackPill.innerHTML = `<span class="answered-stack-icon" aria-hidden="true"></span><span class="answered-stack-count">${count}</span><span class="answered-stack-chevron" aria-hidden="true">${expanded ? "▾" : "▸"}</span>${openMinimizedUnanswered ? '<span class="answered-stack-dot" title="Still open. You can still answer." aria-label="Still open. You can still answer."></span>' : ""}`;
-  if (answeredStackPanelWrap instanceof HTMLElement) {
-    answeredStackPanelWrap.hidden = !expanded;
-  }
-  answeredStackPanel.hidden = !expanded;
-  if (!expanded) {
-    answeredStackPanel.innerHTML = "";
+    if (answeredList instanceof HTMLElement) {
+      answeredList.hidden = true;
+      answeredList.innerHTML = "";
+    }
+    answeredToggle.setAttribute("aria-expanded", "false");
     answeredStackExpandedRowId = "";
     return;
   }
-  const session = answeredStackLastItems;
-  answeredStackPanel.innerHTML = session
-    .map((item) => {
-      const content = item?.content || item?.prompt?.payload || {};
-      const qLabel = questionPushLabel(item, session);
-      const title = String(content.text || content.prompt || content.question || "Question").trim() || "Question";
-      const group =
-        item.response_mode === "group_consensus" || item.response_mode === "group_submit";
-      const rowOpen = String(item?.status || "") !== "closed" && !item?.my_response;
-      const expandedRow = String(item?.id || "") === answeredStackExpandedRowId;
-      return `<div class="answered-stack-row${expandedRow ? " is-expanded" : ""}" data-answered-stack-row="${escapeText(item?.id || "")}">
-        <button type="button" class="answered-stack-row-head" data-answered-stack-toggle>
-          <span class="answered-stack-row-q">${escapeText(qLabel)}</span>
-          ${group ? '<span class="answered-stack-group" aria-hidden="true">👥</span>' : ""}
-          <span class="answered-stack-row-title">${escapeText(title)}</span>
+  const expanded = readAnsweredStackExpanded(runKey);
+  answeredToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+  answeredToggle.setAttribute("aria-label", answeredStackAriaLabel(count, expanded, openCount));
+  const stillOpenLine = openCount
+    ? `<span class="answered-open"><span class="answered-open-dot" aria-hidden="true"></span>${escapeText(
+        ANSWERED_COPY.stillOpenLine(openCount)
+      )}</span>`
+    : "";
+  const approved = approvedFormativeCount(answeredStackLastItems);
+  const newFeedback = answeredStackApprovedSeen >= 0 && approved > answeredStackApprovedSeen;
+  answeredStackApprovedSeen = approved;
+  answeredToggle.innerHTML = `<span class="answered-toggle-copy"><span class="answered-toggle-label">${escapeText(
+    ANSWERED_COPY.rowLabel
+  )}</span>${stillOpenLine}</span><span class="answered-toggle-meta"><span class="answered-toggle-count${
+    newFeedback ? " is-pulse" : ""
+  }">${count}</span><span class="answered-toggle-chevron" aria-hidden="true">▾</span></span>`;
+  if (!(answeredList instanceof HTMLElement)) return;
+  if (!expanded) {
+    answeredList.hidden = true;
+    answeredList.innerHTML = "";
+    answeredStackExpandedRowId = "";
+    return;
+  }
+  answeredList.hidden = false;
+  answeredList.innerHTML = ordered
+    .map((row) => {
+      const expandedRow = String(row.id) === answeredStackExpandedRowId && row.status !== "open";
+      const action = row.status === "open" ? "restore" : "expand";
+      const item = byId.get(String(row.id))?.item;
+      return `<li class="answered-list-item is-${escapeText(row.status)}${
+        expandedRow ? " is-expanded" : ""
+      }" data-answered-id="${escapeText(row.id)}" data-answered-status="${escapeText(row.status)}">
+        <button type="button" class="answered-list-row" data-answered-action="${action}">
+          <span class="answered-list-title">${escapeText(answeredRowTitle(row))}</span>
+          ${row.isGroup ? ANSWERED_GROUP_ICON : ""}
           ${formativeRowTag(item)}
-          ${rowOpen ? '<span class="answered-stack-row-open">Open</span>' : ""}
+          <span class="answered-list-chip">${escapeText(answeredRowChip(row))}</span>
         </button>
-        <div class="answered-stack-row-body"${expandedRow ? "" : " hidden"}></div>
-      </div>`;
+        <div class="answered-list-body"${expandedRow ? "" : " hidden"}></div>
+      </li>`;
     })
     .join("");
   if (answeredStackCardRenderer && answeredStackExpandedRowId) {
-    const item = session.find(
-      (row) => String(row?.id || "") === String(answeredStackExpandedRowId || "")
+    const item = byId.get(String(answeredStackExpandedRowId))?.item;
+    const row = answeredList.querySelector(
+      `[data-answered-id="${CSS.escape(answeredStackExpandedRowId)}"]`
     );
-    const row = answeredStackPanel.querySelector(
-      `[data-answered-stack-row="${CSS.escape(answeredStackExpandedRowId)}"]`
-    );
-    const body = row instanceof HTMLElement
-      ? row.querySelector(".answered-stack-row-body")
-      : null;
+    const body = row instanceof HTMLElement ? row.querySelector(".answered-list-body") : null;
     if (item && body instanceof HTMLElement) {
       body.hidden = false;
       body.innerHTML = answeredStackCardRenderer(item, session);
@@ -5364,7 +5487,7 @@ function paintLifecycleQuestionStack(payload) {
   if (!liveQuestionStack) return;
   if (studentCelebrateOnly(payload)) {
     liveQuestionStack.hidden = true;
-    paintAnsweredStackChrome([], false, payload);
+    paintAnsweredStackChrome([], [], payload);
     return;
   }
   // MCK-533: do not rebuild under a stroke; one paint of the latest
@@ -5434,21 +5557,22 @@ function paintLifecycleQuestionStack(payload) {
     return true;
   }).sort(compareQuestionPushOrder);
   restoreDockedQuestions(payload, all);
+  const sessionCardIds = all.map((item) => String(item?.id || "")).filter(Boolean);
+  if (shouldAutoCollapseAnsweredList(answeredStackSeenIds, sessionCardIds)) {
+    writeAnsweredStackExpanded(false, answeredListRunKey(payload));
+  }
+  answeredStackSeenIds = sessionCardIds;
   const visible = all.filter((item) => !dockedLiveCardKeys.has(liveCardDockKey(item)));
+  const dockedQuestions = all.filter((item) => dockedLiveCardKeys.has(liveCardDockKey(item)));
   const openCards = [];
   const minimizedCards = [];
   for (const item of visible) {
     const id = String(item?.id || "");
     if (item?.students_minimized && id && !studentReopenedMinimized.has(id)) {
-      const content = item?.content || item?.prompt?.payload || {};
-      if (
-        questionBoardMode(content) &&
-        String(item?.status || "") !== "closed"
-      ) {
-        openCards.push(item);
-      }
       minimizedCards.push(item);
-    } else openCards.push(item);
+    }
+    // Include minimized cards so partition can tuck them behind the list.
+    openCards.push(item);
   }
   const anchorCard = lifecycleStackAnchorCard(liveQuestionStackBody);
   const anchorKey =
@@ -5465,8 +5589,6 @@ function paintLifecycleQuestionStack(payload) {
       : anchorCard instanceof HTMLElement
         ? anchorCard.getBoundingClientRect().top
         : null;
-  paintQuestionDock(all, payload);
-  paintStudentMinimizedBars(minimizedCards, all);
   const floatingCards = new Map();
   document.querySelectorAll(".student-live-card.is-floating").forEach((card) => {
     const key = card instanceof HTMLElement ? card.dataset.liveCardKey || "" : "";
@@ -5493,36 +5615,56 @@ function paintLifecycleQuestionStack(payload) {
     hasStoredIndividualAnswer,
     studentReopenedMinimized
   );
-  let stackForPill = stackSplit.stack;
-  let stacked = stackSplit.onScreen;
-  if (liveBoardOpen) {
-    stacked = visibleOpen.filter((item) => !floatingCards.has(liveCardDockKey(item)));
-    const onScreenIds = new Set(stacked.map((item) => String(item?.id || "")));
-    stackForPill = stackForPill.filter((item) => !onScreenIds.has(String(item?.id || "")));
-  } else if (!stacked.length && stackForPill.length) {
-    const hasOpenUnanswered = stackForPill.some(
-      (item) =>
-        String(item?.status || "") !== "closed" &&
-        !hasStoredIndividualAnswer(item)
-    );
-    if (!hasOpenUnanswered) {
-      stacked = stackForPill.slice();
-      stackForPill = [];
-    } else {
-      const focusRow = stackForPill.find((item) => (Number(item.id) || 0) === focusId);
-      if (focusRow) {
-        stacked = [focusRow];
-        stackForPill = stackForPill.filter((item) => item !== focusRow);
-      } else if (
-        stackForPill.length === 1 &&
-        String(stackForPill[0]?.status || "") === "closed"
-      ) {
-        stacked = [stackForPill[0]];
-        stackForPill = [];
-      }
-    }
+  const finalized = finalizeAnsweredStack(stackSplit, {
+    liveBoardOpen,
+    visibleOpen,
+    focusId,
+    hasAnswered: hasStoredIndividualAnswer,
+    reopenedMinimized: studentReopenedMinimized,
+    keepOnScreen: (item) => {
+      const content = item?.content || item?.prompt?.payload || {};
+      const status = String(item?.status || "");
+      if (status !== "closed") return false;
+      const id = String(item?.id || "");
+      const minimized =
+        Boolean(item?.students_minimized) && !studentReopenedMinimized.has(id);
+      if (minimized) return false;
+      // Closed boards keep their ink on screen. A just-closed card that
+      // was already up stays up and inert (MCK-615) until the student
+      // minimizes it or a new open question arrives.
+      if (questionBoardMode(content)) return true;
+      return answeredStackPrevOnScreenIds.includes(id);
+    },
+  });
+  let stackForPill = finalized.stack.slice();
+  const stacked = finalized.onScreen;
+  const stackedIds = new Set(
+    [...stackForPill, ...stacked].map((item) => String(item?.id || ""))
+  );
+  for (const item of dockedQuestions) {
+    const id = String(item?.id || "");
+    if (!id || stackedIds.has(id)) continue;
+    stackForPill.push(item);
+    stackedIds.add(id);
   }
-  paintAnsweredStackChrome(stackForPill, stackSplit.openMinimizedUnanswered, payload);
+  answeredListQuestionIds = new Set(stackForPill.map((item) => String(item?.id || "")).filter(Boolean));
+  const listExpanded = readAnsweredStackExpanded(answeredListRunKey(payload));
+  paintQuestionDock(all, payload);
+  paintStudentMinimizedBars(
+    leftoverMinimizedBars(minimizedCards, stackedIds, listExpanded),
+    all
+  );
+  const leavingIds = answeredStackPrevOnScreenIds.filter(
+    (id) => id && !stacked.some((item) => String(item?.id || "") === id) && stackedIds.has(id)
+  );
+  paintAnsweredStackChrome(stackForPill, all, payload);
+  for (const id of leavingIds) {
+    const card = liveQuestionStackBody?.querySelector(
+      `[data-live-card-id="${CSS.escape(id)}"]`
+    );
+    if (card instanceof HTMLElement) cueAnsweredMinimize(card);
+  }
+  answeredStackPrevOnScreenIds = stacked.map((item) => String(item?.id || "")).filter(Boolean);
   const renderLiveCard = (item) => {
       const content = item.content || item.prompt?.payload || {};
       const status = String(item.status || "active");
@@ -5630,9 +5772,7 @@ function paintLifecycleQuestionStack(payload) {
           : status;
       const qLabel = questionPushLabel(item, all);
       const minimizeControl =
-        status === "closed"
-          ? `<button type="button" class="student-live-dismiss" data-dismiss-live-card="${escapeText(dockKey)}" aria-label="Minimize">×</button>`
-          : "";
+        `<button type="button" class="student-live-dismiss" data-dismiss-live-card="${escapeText(dockKey)}" aria-label="Minimize">×</button>`;
       const layout = questionCardLayout(item, focusId);
       return `<article class="student-live-card ${layout} is-${escapeText(shown)}" data-live-card-id="${Number(
         item.id
@@ -7962,6 +8102,7 @@ function applySurfaceShow(event) {
  * Thirty phones do not share one instant. A timer already waiting is kept.
  */
 function scheduleNewsState() {
+  studentQuiet.change();
   if (studentNewsTimer) return;
   studentNewsTimer = window.setTimeout(() => {
     studentNewsTimer = 0;
@@ -8151,7 +8292,7 @@ function scheduleStudentPoll() {
   // Healthy delays are jittered so shed tabs do not re-align (MCK-88).
   const ms = scheduledPollDelayMs(
     studentBackoffMs,
-    studentFallbackPollMs(studentNewsWire, studentSessionIsOver)
+    studentFallbackPollMs(studentNewsWire, studentSessionIsOver, Math.random(), studentQuiet.count)
   );
   studentPollTimer = window.setTimeout(() => {
     studentPollTimer = 0;
@@ -8172,6 +8313,7 @@ function reissueStudentStateOnce() {
   }
   lastStudentManualRetryAt = now;
   studentBackoffMs = 0;
+  studentQuiet.change();
   studentManualRetry = true;
   if (studentPollInFlight) {
     if (studentStateAbort) {
@@ -8301,6 +8443,9 @@ async function tick() {
       noteStudentPollBusy(retryAfterMs);
       return;
     }
+    // The state route also refreshes presence, so the heartbeat can skip a
+    // beat that a fresh /state already covered (student-live-session.js).
+    window.__llovesLastStateOkAt = Date.now();
     if (!shouldApplyLiveSnapshot(data, lastStateSeq < 0 ? 0 : lastStateSeq)) {
       noteStudentPollRtt(pollRttMs);
       markStudentLiveFrameFresh();
@@ -8308,6 +8453,7 @@ async function tick() {
       return;
     }
     if (data.unchanged) {
+      studentQuiet.quiet();
       studentNewsTries = 0;
       if (data.stamp) lastPollStamp = String(data.stamp);
       if (data.engagement_rev != null) adoptPolledEngagementRev(data);
@@ -8358,6 +8504,7 @@ async function tick() {
     if (data.tally_touch != null) lastTallyTouch = String(data.tally_touch);
     seedTallyTouchOptIn(data);
     studentNewsTries = 0;
+    studentQuiet.change();
     studentSessionIsOver = studentSessionOver(data);
     if (data.live_session_id && data.status !== "ended") {
       ensureStudentNewsWire(data.live_session_id);
@@ -8400,7 +8547,7 @@ async function tick() {
     if (data.celebrate) {
       // MCK-607: reconcile the chip from the server's final tier1 at End.
       paintMe(data);
-      paintAnsweredStackChrome([], false, data);
+      paintAnsweredStackChrome([], [], data);
       if (liveQuestionStack instanceof HTMLElement) {
         liveQuestionStack.hidden = true;
         if (liveQuestionStackBody instanceof HTMLElement) {
@@ -8814,7 +8961,7 @@ document.getElementById("live-response")?.addEventListener("click", (event) => {
   if (dismissCard instanceof HTMLButtonElement) {
     event.stopPropagation();
     const floating = dismissCard.closest(".student-live-card");
-    if (!(floating instanceof HTMLElement) || floating.dataset.liveCardStatus !== "closed") {
+    if (!(floating instanceof HTMLElement)) {
       return;
     }
     minimizeLiveQuestion(dismissCard.dataset.dismissLiveCard || "");

@@ -812,8 +812,7 @@
                   <h2 class="live-pane-title">Questions</h2>
                   <div class="live-questions-head-actions">
                     <button type="button" id="live-add-question-btn" class="secondary live-q-btn" aria-haspopup="menu" aria-expanded="false">Add New ▾</button>
-                    <button type="button" id="live-import-mc-btn" class="secondary live-q-btn">Import from bank</button>
-                    <button type="button" id="live-bank-bot-btn" class="secondary live-q-btn">Question bank</button>
+                    <button type="button" id="live-import-mc-btn" class="secondary live-q-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="bank-mc-picker-dialog">Import from bank</button>
                     <button type="button" id="live-hide-key-btn" class="secondary live-q-btn live-hide-key-btn" aria-pressed="false" aria-controls="live-questions-layout">Hide key</button>
                   </div>
                 </div>
@@ -1091,34 +1090,6 @@
         <button type="button" class="live-legacy-control" id="ap-names-back" data-track-nav="prev">← Prev</button>
       </div>
     </dialog>
-    <dialog id="live-bank-bot-dialog" class="bank-remove-dialog bank-bot-dialog" aria-labelledby="live-bank-bot-title">
-      <div class="bank-remove-card bank-bot-card">
-        <h2 id="live-bank-bot-title">Question bank</h2>
-        <p id="live-bank-bot-status" class="hint" data-bank-bot-status role="status"></p>
-        <div id="live-bank-bot-list"></div>
-        <div class="row-actions">
-          <button type="button" class="danger" id="live-bank-bot-remove">Remove</button>
-          <button type="button" id="live-bank-bot-generate">Generate ranking</button>
-          <button type="button" class="secondary" id="live-bank-bot-removed">Recently removed</button>
-        </div>
-        <div id="live-bank-bot-drafts" data-bank-bot-drafts></div>
-        <div id="live-bank-bot-removed-list"></div>
-        <div class="row-actions">
-          <button type="button" class="secondary" id="live-bank-bot-close">Close</button>
-        </div>
-      </div>
-    </dialog>
-    <dialog id="live-bank-bot-confirm" class="bank-remove-dialog" aria-labelledby="live-bank-bot-confirm-title">
-      <form method="dialog" class="bank-remove-card">
-        <h2 id="live-bank-bot-confirm-title">Remove from bank?</h2>
-        <p class="hint">You can undo this from Recently removed.</p>
-        <div class="row-actions">
-          <button type="submit" value="cancel" class="secondary">Cancel</button>
-          <button type="submit" value="ok" class="danger">Remove from bank</button>
-        </div>
-      </form>
-    </dialog>
-    <script type="module" src="/static/bank_bot.js"></script>
     <script type="module" src="/static/staff_ap.js"></script>
     <script type="module" src="/static/formative_live_board.js"></script>
     {% elif tab == 'lesson-slides' %}
@@ -1161,7 +1132,6 @@
           </tbody>
         </table>
       </div>
-      <p class="hint compact" id="ls-attendance-caveat" hidden></p>
       <p class="hint compact" id="ls-table-status" hidden></p>
     </div>
     <dialog id="ls-delete-entry-dialog" class="end-live-dialog">
