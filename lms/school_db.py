@@ -2823,6 +2823,8 @@ class LovesDB:
         self.it_email = it_email.lower().strip()
         self._lock = threading.RLock()
         self._sweep_at: dict[int, float] = {}
+        self._record_view_logged_at: dict[tuple[int, int], float] = {}
+        self._record_view_lock = threading.Lock()
         self._live_state_attendee_reuse_local = threading.local()
         self._stamp_digest_local = threading.local()
         self._stamp_digest_conns: list[sqlite3.Connection] = []
@@ -4855,39 +4857,37 @@ class LovesDB:
         return dict(row) if row else {}
 
     # Live-tab student.record.view is kept for compliance, but not written
-    # on every event-driven reload of the same class page.
+    # on every event-driven reload of the same class page. The throttle is
+    # per process and in memory, so the warm path runs no audit query. A
+    # cold process or another worker may log one extra row per window.
     STUDENT_RECORD_VIEW_AUDIT_WINDOW_S = 10 * 60
+    _RECORD_VIEW_THROTTLE_MAX = 2048
 
-    def has_recent_student_record_view(
-        self,
-        *,
-        actor_user_id: int,
-        class_id: int,
-        window_s: int | None = None,
+    def claim_student_record_view_audit(
+        self, *, actor_user_id: int, class_id: int
     ) -> bool:
-        """True when this staff user already logged a class view in the window."""
-        seconds = (
-            self.STUDENT_RECORD_VIEW_AUDIT_WINDOW_S
-            if window_s is None
-            else int(window_s)
-        )
-        cutoff = (datetime.now() - timedelta(seconds=max(0, seconds))).replace(
-            microsecond=0
-        ).isoformat()
-        row = self.conn.execute(
-            """
-            SELECT 1
-            FROM access_audit_log
-            WHERE actor_user_id = ?
-              AND action = 'student.record.view'
-              AND resource_type = 'class'
-              AND resource_id = ?
-              AND created_at >= ?
-            LIMIT 1
-            """,
-            (int(actor_user_id), str(class_id), cutoff),
-        ).fetchone()
-        return row is not None
+        """True when this staff user's live-tab open for the class should be logged.
+
+        Claims the window, so a second call inside it returns False. No DB
+        query. Entries older than the window are pruned once the dict is
+        large, so it stays bounded.
+        """
+        window = float(self.STUDENT_RECORD_VIEW_AUDIT_WINDOW_S)
+        key = (int(actor_user_id), int(class_id))
+        now = time.monotonic()
+        with self._record_view_lock:
+            last = self._record_view_logged_at.get(key)
+            if last is not None and now - last < window:
+                return False
+            if len(self._record_view_logged_at) >= self._RECORD_VIEW_THROTTLE_MAX:
+                for old in [
+                    k for k, v in self._record_view_logged_at.items() if now - v >= window
+                ]:
+                    del self._record_view_logged_at[old]
+                if len(self._record_view_logged_at) >= self._RECORD_VIEW_THROTTLE_MAX:
+                    self._record_view_logged_at.clear()
+            self._record_view_logged_at[key] = now
+            return True
 
     def record_access_event(
         self,

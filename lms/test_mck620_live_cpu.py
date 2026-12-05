@@ -232,6 +232,38 @@ class Mck620LiveCpuTests(unittest.TestCase):
         self.assertEqual(ap.status_code, 200)
         self.assertGreater(self._class_view_audit_count(), before + 1)
 
+    def test_live_tab_warm_path_runs_no_audit_query(self) -> None:
+        """After the first open, a live-tab reload neither selects from nor writes the audit table."""
+        self.assertEqual(self.staff.get(f"/staff/class/{self.class_id}").status_code, 200)
+        seen: list[str] = []
+        conn = self.school.conn
+        conn.set_trace_callback(lambda sql: seen.append(" ".join(sql.split())))
+        try:
+            warm = self.staff.get(f"/staff/class/{self.class_id}")
+        finally:
+            conn.set_trace_callback(None)
+        self.assertEqual(warm.status_code, 200)
+        touched = [s for s in seen if "access_audit_log" in s]
+        self.assertEqual(touched, [])
+
+    def test_live_tab_logs_again_after_the_window(self) -> None:
+        """Once the window has passed, the next live-tab open logs a new row."""
+        self.assertEqual(self.staff.get(f"/staff/class/{self.class_id}").status_code, 200)
+        before = self._class_view_audit_count()
+        self.school.STUDENT_RECORD_VIEW_AUDIT_WINDOW_S = 0
+        try:
+            self.assertEqual(self.staff.get(f"/staff/class/{self.class_id}").status_code, 200)
+        finally:
+            del self.school.STUDENT_RECORD_VIEW_AUDIT_WINDOW_S
+        self.assertEqual(self._class_view_audit_count(), before + 1)
+
+    def test_record_view_throttle_dict_stays_bounded(self) -> None:
+        """The in-memory throttle never grows past its cap."""
+        cap = self.school._RECORD_VIEW_THROTTLE_MAX
+        for cid in range(cap + 50):
+            self.school.claim_student_record_view_audit(actor_user_id=1, class_id=cid)
+        self.assertLessEqual(len(self.school._record_view_logged_at), cap)
+
     def test_live_tab_logs_audit_when_no_live_session(self) -> None:
         """A live-tab open still logs student.record.view with no live session."""
         ended = self.school.end_live_class_session(
