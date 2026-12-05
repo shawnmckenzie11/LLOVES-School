@@ -59,6 +59,8 @@ let modalRoot = null;
  * @type {{destroy: () => void} | null}
  */
 let activeTypeChips = null;
+/** @type {(() => void) | null} */
+let modalCleanup = null;
 
 /** Tear down the current picker's Type chips, if any. */
 function destroyTypeChips() {

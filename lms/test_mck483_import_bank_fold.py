@@ -114,6 +114,7 @@ class ImportBankFoldTests(unittest.TestCase):
         self.assertIn("lloves:hide-key", picker)
         self.assertIn("/api/staff/class/${classId}/question-bank/bulk", picker)
         self.assertIn("/static/bank_bot.js", picker)
+        self.assertIn("let modalCleanup", picker)
         self.assertNotIn("function bootLiveBankBot", picker)
         bot = (LMS_DIR / "static" / "bank_bot.js").read_text(encoding="utf-8")
         self.assertNotIn("function bootLiveBankBot", bot)
