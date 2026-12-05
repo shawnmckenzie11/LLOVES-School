@@ -6,8 +6,9 @@ Game state is keyed by ``(class_id, game_id)``; the open-game slot never aliases
 a cached ended game.
 
 Per-worker LRU: class-wide slices (media, teacher chrome, allow-listed groups,
-metadata, boards) keyed by poll stamp, session status, and ``(game_id,
-game_status)``. Never caches per-student fields or gamification.
+metadata, boards) and the class question rows (MCK-628 ``class_items``) keyed
+by poll stamp, session status, and ``(game_id, game_status)``. Never caches
+per-student fields or gamification.
 """
 
 from __future__ import annotations
@@ -51,7 +52,12 @@ def _bump_memo_gen() -> int:
         return _MEMO_GEN
 
 
-SHARED_CACHE_MAX = 8
+#: Entries per worker. MCK-628: sized for 10 classes; one class can hold a
+#: few keys inside the TTL while its stamp moves (>= 2 x classes + margin).
+SHARED_CACHE_MAX = 32
+#: JSON-byte cap per worker. Thawed entries sit at about 2.4x this, so 6 MiB
+#: is about 14 MiB resident (~43 MiB across 3 workers on the 1 GB VM).
+SHARED_CACHE_MAX_BYTES = 6 * 1024 * 1024
 SHARED_CACHE_TTL_S = 1.0
 
 _cache_lock = threading.Lock()
@@ -67,6 +73,8 @@ _SHARED_KEYS = frozenset(
         "groups",
         "group_controls",
         "live_metadata",
+        # MCK-628: built by ``SchoolDB.student_class_items`` (no student args).
+        "class_items",
     }
 )
 
@@ -349,6 +357,38 @@ def _active_frame() -> dict[str, Any] | None:
     return stack[-1] if stack else None
 
 
+def allow_build_frame_shared_bundle() -> None:
+    """Let this ``/state`` build share one class bundle (MCK-628)."""
+    frame = _active_frame()
+    if frame is not None:
+        frame["shared_ok"] = True
+
+
+def build_frame_class_id(session_id: int) -> int | None:
+    """Class id of the active ``/state`` build for this session, if it may share."""
+    frame = _active_frame()
+    if frame is None or not frame.get("shared_ok"):
+        return None
+    if int(frame["session_id"]) != int(session_id):
+        return None
+    return int(frame["class_id"])
+
+
+def build_frame_shared_bundle(session_id: int) -> dict[str, Any] | None:
+    """The class bundle this build already loaded for ``session_id``."""
+    frame = _active_frame()
+    if frame is None or int(frame["session_id"]) != int(session_id):
+        return None
+    return frame.get("shared_bundle")
+
+
+def set_build_frame_shared_bundle(bundle: dict[str, Any]) -> None:
+    """Keep the loaded class bundle for the rest of this build."""
+    frame = _active_frame()
+    if frame is not None:
+        frame["shared_bundle"] = bundle
+
+
 def mark_student_shared_cache_dirty() -> None:
     """Flag the active student build so a shared LRU hit is bypassed."""
     frame = _active_frame()
@@ -605,7 +645,10 @@ def put_student_shared_slices(
         _prune_expired_locked(now)
         _shared_cache[key] = (now, frozen, entry_bytes)
         _shared_cache.move_to_end(key)
-        while len(_shared_cache) > SHARED_CACHE_MAX:
+        while len(_shared_cache) > SHARED_CACHE_MAX or (
+            len(_shared_cache) > 1
+            and sum(row[2] for row in _shared_cache.values()) > SHARED_CACHE_MAX_BYTES
+        ):
             _shared_cache.popitem(last=False)
     return entry_bytes
 

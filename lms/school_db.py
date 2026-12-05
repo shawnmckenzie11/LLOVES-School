@@ -89,7 +89,10 @@ from serve_capacity import (  # noqa: E402
 
 try:
     from student_live_build_cache import (
+        allow_build_frame_shared_bundle,
         begin_student_live_build,
+        build_frame_class_id,
+        build_frame_shared_bundle,
         clear_live_attendee_list_memo,
         clear_live_session_row_memo,
         current_session_memo_gen,
@@ -103,13 +106,17 @@ try:
         memoized_teacher_state,
         note_student_shared_cache_write,
         put_student_shared_slices,
+        set_build_frame_shared_bundle,
         shared_cache_dirty_for_active_build,
         store_memoized_attendee_list,
         store_memoized_live_session_row,
     )
 except ImportError:
     from lms.student_live_build_cache import (
+        allow_build_frame_shared_bundle,
         begin_student_live_build,
+        build_frame_class_id,
+        build_frame_shared_bundle,
         clear_live_attendee_list_memo,
         clear_live_session_row_memo,
         current_session_memo_gen,
@@ -123,6 +130,7 @@ except ImportError:
         memoized_teacher_state,
         note_student_shared_cache_write,
         put_student_shared_slices,
+        set_build_frame_shared_bundle,
         shared_cache_dirty_for_active_build,
         store_memoized_attendee_list,
         store_memoized_live_session_row,
@@ -16276,6 +16284,8 @@ class SchoolDB(LovesDB):
                     (int(row["id"]),),
                 )
             self.conn.commit()
+        if pending_rows:
+            self._note_class_build_write(class_id=int(class_id))
         if postgres_ink:
             boards = getattr(self, "boards", None)
             if boards is not None:
@@ -17709,6 +17719,8 @@ class SchoolDB(LovesDB):
                     (prompt_id,),
                 )
             self.conn.commit()
+        if drop_ids:
+            self._note_class_build_write(session_id=int(session_id))
         self.clear_active_live_prompt(session_id)
 
     def _require_deck_copy_sibling(
@@ -18892,6 +18904,7 @@ class SchoolDB(LovesDB):
                     (now, int(item["id"])),
                 )
                 self.conn.commit()
+        self._note_class_build_write(class_id=int(class_id))
         self._sync_playlist_change(int(class_id), str(module or ""), str(slot or ""))
 
     def _apply_moved_playlist_item_to_session(
@@ -24491,6 +24504,7 @@ class SchoolDB(LovesDB):
                 "DELETE FROM live_session_items WHERE id = ?",
                 (int(loser["id"]),),
             )
+            self._note_class_build_write(session_id=int(saved["live_session_id"]))
             loser_key = str(loser["placement_key"] or "")
             loser_item = str(loser["item_id"] or "")
             mapped_key = existing_by_key.get(loser_key)
@@ -25753,7 +25767,8 @@ class SchoolDB(LovesDB):
         """Drop the publish-race marker once the item is active."""
         with self._rank_order_txn():
             row = self.conn.execute(
-                "SELECT item_json FROM live_session_items WHERE id = ? AND status = 'active'",
+                "SELECT live_session_id, item_json FROM live_session_items"
+                " WHERE id = ? AND status = 'active'",
                 (int(live_item_id),),
             ).fetchone()
             raw = str(row["item_json"] or "") if row is not None else ""
@@ -25770,6 +25785,8 @@ class SchoolDB(LovesDB):
                 "UPDATE live_session_items SET item_json = ? WHERE id = ?",
                 (json.dumps(question), int(live_item_id)),
             )
+        # No updated_at moves here, so the class build needs the hook.
+        self._note_class_build_write(session_id=int(row["live_session_id"]))
 
     def _keep_stored_rank_order_unlocked(
         self, session_id: int, placement_key: str, question: dict[str, Any]
@@ -26660,6 +26677,10 @@ class SchoolDB(LovesDB):
                 tuple(params),
             )
             self.conn.commit()
+        # These flags are not all in the poll stamp; updated_at has 1 s
+        # resolution, so a same-second write would otherwise stay cached
+        # until the TTL (MCK-628 / QA PR #608).
+        self._note_class_build_write(session_id=int(session_id))
         if (
             stored_publish is not None
             and str(item.get("kind") or "") == "whiteboard"
@@ -27017,6 +27038,19 @@ class SchoolDB(LovesDB):
         now = _now()
         live_item_id = int(item["id"])
         with self._lock:
+            # MCK-628: a teammate already on the row writes nothing, so a
+            # steady poll keeps the class build cached.
+            on_row = self.conn.execute(
+                """
+                SELECT 1 FROM live_group_members AS m
+                JOIN live_group_responses AS r
+                  ON r.live_item_id = m.live_item_id AND r.team_id = m.team_id
+                WHERE m.live_item_id = ? AND m.team_id = ? AND m.student_id = ?
+                """,
+                (live_item_id, int(team_id), int(student_id)),
+            ).fetchone()
+            if on_row is not None:
+                return
             self.conn.execute(
                 """
                 INSERT INTO live_group_responses (
@@ -33037,6 +33071,10 @@ class SchoolDB(LovesDB):
     ) -> dict[str, Any]:
         """Return ordered active questions and closed final-result cards.
 
+        The class-wide rows come from :meth:`student_class_items` (shared by
+        every student of the class inside one ``/state`` build key, MCK-628);
+        this adds only the asking student's overlay.
+
         Args:
             session_id: ``live_class_sessions.id``.
             student_id: Optional roster id.
@@ -33049,11 +33087,207 @@ class SchoolDB(LovesDB):
                 "closed_results": [],
                 "live_items": [],
             }
+        shared = self._class_items_for_build(int(session_id))
+        return self._student_items_overlay(
+            int(session_id),
+            session_row,
+            shared,
+            student_id,
+            participant_uuid=participant_uuid,
+        )
+
+    def _class_items_for_build(self, session_id: int) -> dict[str, Any]:
+        """Class rows from this build's shared bundle, else a fresh build.
+
+        Only a student ``/state`` build reads the shared cache. Any other
+        caller (catch-up, tests, the page shell) builds the rows itself.
+        """
+        if not shared_cache_dirty_for_active_build():
+            bundle = self._student_shared_bundle_for_build(int(session_id))
+            if bundle is not None and "class_items" in bundle:
+                return bundle["class_items"]
+        return self.student_class_items(int(session_id))
+
+    def student_class_items(self, session_id: int) -> dict[str, Any]:
+        """Class-wide student question rows (MCK-628, ELC 9).
+
+        Takes no student or participant argument on purpose: nothing here
+        may depend on who is asking. Rows hold the public card
+        (``_student_public_item_payload``), deck gating, and results that
+        are the same for the whole class. Group reveal rows carry no
+        ``correct``; ``reveal_correct`` keeps it per team so the overlay can
+        put back only the asker's own team. The ``include_results`` gate
+        stays in the overlay.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+
+        Returns:
+            ``stage``, ``current_page``, ``published_here`` and ``rows``.
+        """
+        session_row = self.get_live_session(session_id)
+        if session_row is None or session_row.get("status") != "active":
+            return {"stage": "", "current_page": None, "published_here": [], "rows": []}
         teacher = self.live_session_teacher_state_payload(session_id)
         stage = str(teacher.get("stage") or "").strip().lower()
         current_page = self._current_student_page_number(session_id)
         # MCK-531: published on this slide and stage, so live even if bound elsewhere.
         published_here = set(clean_published_here(teacher.get(PUBLISHED_HERE_KEY)))
+        items = self._student_listed_live_items(session_id)
+        figure_module = str(teacher.get("live_module") or "")
+        figure_course = self._section_code_for_class(int(session_row["class_id"]))
+        prompts_by_id, _none = self._preload_student_prompt_reads(
+            items, None, "", session_id=session_id
+        )
+        rows: list[dict[str, Any]] = []
+        for item in items:
+            prompt = self._linked_prompt(item, prompts_by_id)
+            raw_payload = self._student_item_raw_payload(item, prompt)
+            status = str(item["status"])
+            item_stage = str(item.get("stage") or "").strip().lower()
+            stage_matches = not item_stage or not stage or item_stage == stage
+            raw_page = item.get("page_number")
+            if current_page is not None and raw_page not in (None, ""):
+                try:
+                    if int(raw_page) == int(current_page):
+                        stage_matches = True
+                except (TypeError, ValueError):
+                    pass
+            if int(item["id"]) in published_here:
+                stage_matches = True
+            results_kind = ""
+            results = None
+            reveal_correct: dict[str, bool] = {}
+            answer_kind = self._question_answer_kind(item)
+            show_rank = status == "closed" and bool(item["show_live_results"])
+            if (
+                answer_kind == "rank"
+                and item["response_mode"] == "group_submit"
+                and self._rank_race_on(item)
+            ):
+                # MCK-171: a Team challenge's results ride the student's own
+                # card (group_submit.race.results); no other team's order.
+                results_kind = "class"
+                if show_rank:
+                    results = {"phase": "final", "kind": "rank", "race": True}
+            elif answer_kind == "rank" and item["response_mode"] == "group_submit":
+                results_kind = "class"
+                if show_rank:
+                    results = {
+                        "reveal": self.group_submit_reveal_rows(
+                            session_id, int(item["id"])
+                        ),
+                        "phase": "final",
+                        "kind": "rank",
+                        "rank": self._rank_group_collate(session_id, item),
+                    }
+            elif answer_kind == "rank" and item["response_mode"] == "individual":
+                results_kind = "class"
+                if show_rank and prompt is not None:
+                    results = self._tally_for_prompt(session_id, prompt, teacher)
+            elif status == "closed" and item["response_mode"] == "group_submit":
+                # MCK-155 S3: students see right/wrong only after Close,
+                # only with results on, and only on their own group's row.
+                results_kind = "reveal"
+                reveal_rows = self.group_submit_reveal_rows(session_id, int(item["id"]))
+                for reveal_row in reveal_rows:
+                    correct = reveal_row.pop("correct", None)
+                    if bool(item["show_live_results"]) and correct is not None:
+                        reveal_correct[str(int(reveal_row["team_id"]))] = correct
+                results = {"reveal": reveal_rows, "phase": "final"}
+            elif item["response_mode"] == "individual" and prompt is not None:
+                # The correct bar follows Show answer, including after Close.
+                results_kind = "tally"
+                if status == "closed" or bool(item["show_live_results"]):
+                    results = self.student_safe_tally(
+                        session_id,
+                        prompt,
+                        self._tally_for_prompt(session_id, prompt, teacher),
+                        teacher,
+                    )
+            elif item["response_mode"] == "group_consensus":
+                results_kind = "consensus"
+            public_content = self._student_public_item_payload(
+                raw_payload,
+                class_id=session_row.get("class_id"),
+                module=figure_module,
+                course_code=figure_course,
+            )
+            public_content = self._enrich_live_card_image_figures(
+                public_content,
+                class_id=int(session_row["class_id"])
+                if session_row and session_row.get("class_id") not in (None, "")
+                else None,
+            )
+            row = {
+                "id": int(item["id"]),
+                "placement_key": item["placement_key"],
+                "item_id": item["item_id"],
+                "stage": item["stage"],
+                "page_number": item["page_number"],
+                "order": item["sort_order"],
+                "status": status,
+                "publish_mode": item["publish_mode"],
+                "response_mode": item["response_mode"],
+                "show_live_results": bool(item["show_live_results"]),
+                "show_answer": bool(item.get("show_answer")),
+                "students_minimized": bool(item.get("students_minimized")),
+                "results_order": (
+                    "ranked"
+                    if str(item.get("results_order") or "") == "ranked"
+                    else "default"
+                ),
+                "published_at": item.get("published_at"),
+                # MCK-522: same stamp as epoch ms (one-second resolution)
+                # so the phone can time publish-to-paint on a /state paint.
+                "published_ms": _local_iso_to_epoch_ms(item.get("published_at")),
+                "closed_at": item.get("closed_at"),
+                # MCK-571: close-to-paint uses the same epoch-ms shape.
+                "closed_ms": _local_iso_to_epoch_ms(item.get("closed_at")),
+                # MCK-571: minimize-to-paint on a /state-only path.
+                "settings_ms": _local_iso_to_epoch_ms(item.get("updated_at")),
+                "content": public_content,
+                "prompt": (
+                    {
+                        "id": int(prompt["id"]),
+                        "slide_index": int(prompt["slide_index"]),
+                        "kind": str(prompt["kind"]),
+                        "payload": public_content,
+                    }
+                    if prompt is not None
+                    else None
+                ),
+            }
+            if str(item.get("kind") or "") == "whiteboard":
+                # MCK-174: tells a tab that saw this board before Close
+                # which cue line to show after Reopen. No ink rides here.
+                marker = (item.get("item") or {}).get(WHITEBOARD_REOPEN_KEY)
+                if isinstance(marker, dict) and marker.get("start") in (
+                    WHITEBOARD_REOPEN_STARTS
+                ):
+                    row[WHITEBOARD_REOPEN_KEY] = {
+                        "start": str(marker["start"]),
+                        "n": int(marker.get("n") or 0),
+                    }
+            rows.append(
+                {
+                    # MCK-176: students only ever see option aliases.
+                    "row": self._alias_for_student(item, row),
+                    "stage_matches": stage_matches,
+                    "results_kind": results_kind,
+                    "results": results,
+                    "reveal_correct": reveal_correct,
+                }
+            )
+        return {
+            "stage": stage,
+            "current_page": current_page,
+            "published_here": sorted(published_here),
+            "rows": rows,
+        }
+
+    def _student_listed_live_items(self, session_id: int) -> list[dict[str, Any]]:
+        """Published or closed lifecycle rows that belong to the deck, in order."""
         deck_ids: list[str] = []
         for row in (
             self.live_class_metadata_for_session(session_id).get("questions") or []
@@ -33074,11 +33308,8 @@ class SchoolDB(LovesDB):
             short_id = self._playlist_row_item_id(row)
             if short_id:
                 deck_ids.append(short_id)
-        listed = list(self.list_live_session_items(session_id))
-        figure_module = str(teacher.get("live_module") or "")
-        figure_course = self._section_code_for_class(int(session_row["class_id"]))
         items = []
-        for row in listed:
+        for row in self.list_live_session_items(session_id):
             status = str(row.get("status") or "")
             if status not in {"active", "closed"} and not row.get("published_at"):
                 continue
@@ -33109,39 +33340,86 @@ class SchoolDB(LovesDB):
             if self._session_playlist_item_removed(session_id, item_id_raw):
                 continue
             items.append(row)
-        public_items: list[dict[str, Any]] = []
+        return items
+
+    @staticmethod
+    def _linked_prompt(
+        item: dict[str, Any], prompts_by_id: dict[int, dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """The prompt row a lifecycle row points at, if loaded."""
+        raw_prompt_id = item.get("prompt_id")
+        try:
+            return (
+                prompts_by_id.get(int(raw_prompt_id))
+                if raw_prompt_id not in (None, "")
+                else None
+            )
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _student_item_raw_payload(
+        item: dict[str, Any], prompt: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """The question JSON behind one card: the prompt's, else the item's."""
+        if prompt is not None and isinstance(prompt.get("payload"), dict):
+            return prompt["payload"]
+        return item.get("item") if isinstance(item.get("item"), dict) else {}
+
+    def _student_items_overlay(
+        self,
+        session_id: int,
+        session_row: dict[str, Any],
+        shared: dict[str, Any],
+        student_id: int | None,
+        *,
+        participant_uuid: str = "",
+    ) -> dict[str, Any]:
+        """Add one student's own fields to the class rows (MCK-628, ELC 10).
+
+        Per request only: ``my_response`` / ``awarded_points``,
+        ``can_submit``, ``group_consensus`` / ``group_submit``, the
+        ``include_results`` gate, the own team's ``correct``,
+        ``board_feedback``, ``formative``, ``group_q_ready``, and parked or
+        orphan answers.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            session_row: Active session row.
+            shared: :meth:`student_class_items` output (thawed copy).
+            student_id: Roster id, or ``None`` for a guest.
+            participant_uuid: Live-session person key.
+        """
+        teacher = self.live_session_teacher_state_payload(session_id)
+        stage = str(shared.get("stage") or "")
+        current_page = shared.get("current_page")
+        published_here = {int(x) for x in shared.get("published_here") or []}
+        items_by_id = {
+            int(row["id"]): row for row in self.list_live_session_items(session_id)
+        }
+        entries = [
+            (entry, items_by_id.get(int(entry["row"]["id"])))
+            for entry in shared.get("rows") or []
+        ]
+        # A row deleted since the class build is dropped, never guessed.
+        entries = [(entry, item) for entry, item in entries if item is not None]
         prompts_by_id, responses_by_prompt = self._preload_student_prompt_reads(
-            items,
+            [item for _entry, item in entries],
             student_id,
             participant_uuid,
             session_id=session_id,
         )
-        for item in items:
-            raw_prompt_id = item.get("prompt_id")
-            try:
-                prompt = prompts_by_id.get(int(raw_prompt_id)) if raw_prompt_id not in (None, "") else None
-            except (TypeError, ValueError):
-                prompt = None
-            raw_payload = (
-                prompt.get("payload")
-                if prompt is not None
-                and isinstance(prompt.get("payload"), dict)
-                else item.get("item")
-                if isinstance(item.get("item"), dict)
-                else {}
-            )
-            prior = None
+        public_items: list[dict[str, Any]] = []
+        for entry, item in entries:
+            prompt = self._linked_prompt(item, prompts_by_id)
+            raw_payload = self._student_item_raw_payload(item, prompt)
             my_response = None
             group_state = None
             group_submit_state = None
             if item["response_mode"] == "group_consensus":
-                group_state = self.student_group_consensus_state(
-                    item, student_id
-                )
+                group_state = self.student_group_consensus_state(item, student_id)
             elif item["response_mode"] == "group_submit":
-                group_submit_state = self.student_group_submit_state(
-                    item, student_id
-                )
+                group_submit_state = self.student_group_submit_state(item, student_id)
             elif item["response_mode"] == "team_draw":
                 group_submit_state = self.student_team_draw_state(item, student_id)
             elif prompt is not None:
@@ -33153,40 +33431,10 @@ class SchoolDB(LovesDB):
                         "updated_at": prior.get("updated_at"),
                     }
                 elif is_meet_team_payload(raw_payload):
-                    meet_state = public_meet_chain(teacher.get("meet_chain"))
-                    if meet_state is not None:
-                        token = meet_participant_key(
-                            participant_uuid=participant_uuid,
-                            student_id=student_id,
-                        )
-                        step = str(raw_payload.get("step") or "A")
-                        bag_key = {
-                            "A": "a_picks",
-                            "C": "c_reacts",
-                            "B": "b_picks",
-                        }.get(step, "a_picks")
-                        choice = str(
-                            (meet_state.get(bag_key) or {}).get(token) or ""
-                        ).strip()
-                        if choice:
-                            my_response = {
-                                "response": {"choice": choice},
-                                "awarded_points": None,
-                                "updated_at": None,
-                                "ephemeral": True,
-                            }
+                    my_response = self._meet_pick_response(
+                        teacher, raw_payload, student_id, participant_uuid
+                    )
             status = str(item["status"])
-            item_stage = str(item.get("stage") or "").strip().lower()
-            stage_matches = not item_stage or not stage or item_stage == stage
-            raw_page = item.get("page_number")
-            if current_page is not None and raw_page not in (None, ""):
-                try:
-                    if int(raw_page) == int(current_page):
-                        stage_matches = True
-                except (TypeError, ValueError):
-                    pass
-            if int(item["id"]) in published_here:
-                stage_matches = True
             include_results = status == "closed" or (
                 bool(item["show_live_results"])
                 and (
@@ -33194,186 +33442,28 @@ class SchoolDB(LovesDB):
                     or bool(group_state and group_state.get("has_voted"))
                 )
             )
-            results = None
-            answer_kind = self._question_answer_kind(item)
-            show_rank = status == "closed" and bool(item["show_live_results"])
-            if (
-                answer_kind == "rank"
-                and item["response_mode"] == "group_submit"
-                and self._rank_race_on(item)
-            ):
-                # MCK-171: a Team challenge's results ride the student's own
-                # card (group_submit.race.results); no other team's order.
-                if show_rank:
-                    results = {"phase": "final", "kind": "rank", "race": True}
-            elif answer_kind == "rank" and item["response_mode"] == "group_submit":
-                if show_rank:
-                    results = {
-                        "reveal": self.group_submit_reveal_rows(
-                            session_id, int(item["id"])
-                        ),
-                        "phase": "final",
-                        "kind": "rank",
-                        "rank": self._rank_group_collate(session_id, item),
-                    }
-            elif answer_kind == "rank" and item["response_mode"] == "individual":
-                if show_rank and prompt is not None:
-                    results = self._tally_for_prompt(session_id, prompt, teacher)
-            elif status == "closed" and item["response_mode"] == "group_submit":
-                reveal_rows = self.group_submit_reveal_rows(
-                    session_id, int(item["id"])
-                )
-                # MCK-155 S3: students see right/wrong only after Close,
-                # only with results on, and only on their own group's row.
-                own_team = (
-                    (self.student_group_submit_state(item, student_id) or {}).get(
-                        "team_id"
-                    )
-                    if student_id is not None
-                    else None
-                )
-                for reveal_row in reveal_rows:
-                    own_row = own_team not in (None, "") and int(
-                        reveal_row["team_id"]
-                    ) == int(own_team)
-                    if not (bool(item["show_live_results"]) and own_row):
-                        reveal_row.pop("correct", None)
-                results = {
-                    "reveal": reveal_rows,
-                    "phase": "final",
-                }
-            elif (
-                include_results
+            results = self._student_item_results(
+                session_id,
+                item,
+                entry,
+                include_results=include_results,
+                group_state=group_state,
+                group_submit_state=group_submit_state,
+            )
+            own: dict[str, Any] = {
+                "my_response": my_response,
+                "group_consensus": group_state,
+                "group_submit": group_submit_state,
+                "can_submit": prompt is not None
+                and status == "active"
+                and bool(entry["stage_matches"])
                 and item["response_mode"] == "individual"
-                and prompt is not None
-            ):
-                # The correct bar follows Show answer, including after Close.
-                results = self.student_safe_tally(
-                    session_id,
-                    prompt,
-                    self._tally_for_prompt(session_id, prompt, teacher),
-                    teacher,
-                )
-            elif include_results and group_state is not None:
-                team_summaries = self.teacher_group_consensus_summary(
-                    session_id, int(item["id"])
-                )["teams"]
-                own_team_id = group_state.get("team_id")
-                class_counts: dict[str, dict[str, Any]] = {}
-                team_answers: list[dict[str, Any]] = []
-                for team in team_summaries:
-                    is_own = (
-                        own_team_id not in (None, "")
-                        and int(team["team_id"]) == int(own_team_id)
-                    )
-                    if status != "closed" and not is_own:
-                        continue
-                    final_answer = team.get("final_answer")
-                    team_answers.append(
-                        {
-                            "team_id": int(team["team_id"]),
-                            "team_name": str(team.get("team_name") or ""),
-                            "status": str(team.get("status") or ""),
-                            "final_answer": final_answer,
-                        }
-                    )
-                    if status != "closed" or not isinstance(final_answer, dict):
-                        continue
-                    key = json.dumps(
-                        final_answer, sort_keys=True, separators=(",", ":")
-                    )
-                    if key not in class_counts:
-                        class_counts[key] = {
-                            "answer": final_answer,
-                            "count": 0,
-                        }
-                    class_counts[key]["count"] += 1
-                results = {
-                    "team_id": group_state.get("team_id"),
-                    "vote_summary": group_state.get("vote_summary") or [],
-                    "final_answer": group_state.get("final_answer"),
-                    "member_answers": group_state.get("member_answers") or [],
-                    "team_answers": team_answers,
-                    "class_distribution": (
-                        sorted(
-                            class_counts.values(),
-                            key=lambda row: (
-                                -int(row["count"]),
-                                json.dumps(row["answer"], sort_keys=True),
-                            ),
-                        )
-                        if status == "closed"
-                        else []
-                    ),
-                    "phase": "final" if status == "closed" else "live",
-                }
-            public_content = self._student_public_item_payload(
-                raw_payload,
-                class_id=session_row.get("class_id"),
-                module=figure_module,
-                course_code=figure_course,
-            )
-            public_content = self._enrich_live_card_image_figures(
-                public_content,
-                class_id=int(session_row["class_id"])
-                if session_row and session_row.get("class_id") not in (None, "")
+                and my_response is None,
+                "results": results,
+                "results_phase": ("final" if status == "closed" else "live")
+                if results is not None
                 else None,
-            )
-            public_items.append(
-                {
-                    "id": int(item["id"]),
-                    "placement_key": item["placement_key"],
-                    "item_id": item["item_id"],
-                    "stage": item["stage"],
-                    "page_number": item["page_number"],
-                    "order": item["sort_order"],
-                    "status": status,
-                    "publish_mode": item["publish_mode"],
-                    "response_mode": item["response_mode"],
-                    "show_live_results": bool(item["show_live_results"]),
-                    "show_answer": bool(item.get("show_answer")),
-                    "students_minimized": bool(item.get("students_minimized")),
-                    "results_order": (
-                        "ranked"
-                        if str(item.get("results_order") or "") == "ranked"
-                        else "default"
-                    ),
-                    "published_at": item.get("published_at"),
-                    # MCK-522: same stamp as epoch ms (one-second resolution)
-                    # so the phone can time publish-to-paint on a /state paint.
-                    "published_ms": _local_iso_to_epoch_ms(item.get("published_at")),
-                    "closed_at": item.get("closed_at"),
-                    # MCK-571: close-to-paint uses the same epoch-ms shape.
-                    "closed_ms": _local_iso_to_epoch_ms(item.get("closed_at")),
-                    # MCK-571: minimize-to-paint on a /state-only path.
-                    "settings_ms": _local_iso_to_epoch_ms(item.get("updated_at")),
-                    "content": public_content,
-                    "prompt": (
-                        {
-                            "id": int(prompt["id"]),
-                            "slide_index": int(prompt["slide_index"]),
-                            "kind": str(prompt["kind"]),
-                            "payload": public_content,
-                        }
-                        if prompt is not None
-                        else None
-                    ),
-                    "my_response": my_response,
-                    "group_consensus": group_state,
-                    "group_submit": group_submit_state,
-                    "can_submit": prompt is not None
-                    and status == "active"
-                    and stage_matches
-                    and item["response_mode"] == "individual"
-                    and my_response is None,
-                    "results": results,
-                    "results_phase": (
-                        "final" if status == "closed" else "live"
-                    )
-                    if results is not None
-                    else None,
-                }
-            )
+            }
             if student_id not in (None, "") and prompt is not None:
                 try:
                     from question_board import student_live_feedback, uses_board
@@ -33381,37 +33471,25 @@ class SchoolDB(LovesDB):
                     from lms.question_board import student_live_feedback, uses_board
 
                 if uses_board(raw_payload):
-                    note = student_live_feedback(
+                    own["board_feedback"] = student_live_feedback(
                         self, int(session_id), int(prompt["id"]), int(student_id)
                     )
-                    public_items[-1]["board_feedback"] = note
                     formative = self._student_live_formative_state(
                         int(session_id), item, raw_payload, int(student_id)
                     )
                     if formative is not None:
-                        public_items[-1]["formative"] = formative
-            if str(item.get("kind") or "") == "whiteboard":
-                # MCK-174: tells a tab that saw this board before Close
-                # which cue line to show after Reopen. No ink rides here.
-                marker = (item.get("item") or {}).get(WHITEBOARD_REOPEN_KEY)
-                if isinstance(marker, dict) and marker.get("start") in (
-                    WHITEBOARD_REOPEN_STARTS
-                ):
-                    public_items[-1][WHITEBOARD_REOPEN_KEY] = {
-                        "start": str(marker["start"]),
-                        "n": int(marker.get("n") or 0),
-                    }
+                        own["formative"] = formative
             if (
                 is_artifact_payload(raw_payload)
                 and student_id not in (None, "")
                 and prompt is not None
             ):
-                status_q = self.artifact_group_q_status(
+                own["group_q_ready"] = self.artifact_group_q_status(
                     session_id, int(student_id), prompt
-                )
-                public_items[-1]["group_q_ready"] = status_q["ready"]
-            # MCK-176: students only ever see option aliases.
-            public_items[-1] = self._alias_for_student(item, public_items[-1])
+                )["ready"]
+            # MCK-176: students only ever see option aliases (the class part
+            # is aliased already; ``tree`` rewrites per key).
+            public_items.append({**entry["row"], **self._alias_for_student(item, own)})
         public_items = self._one_card_per_catalogue_question(
             public_items, current_page=current_page
         )
@@ -33463,6 +33541,135 @@ class SchoolDB(LovesDB):
             ],
             "saved_cards": saved_cards,
             "live_items": public_items,
+        }
+
+    @staticmethod
+    def _meet_pick_response(
+        teacher: dict[str, Any],
+        raw_payload: dict[str, Any],
+        student_id: int | None,
+        participant_uuid: str,
+    ) -> dict[str, Any] | None:
+        """This person's Meet pick as an ephemeral ``my_response``, if any."""
+        meet_state = public_meet_chain(teacher.get("meet_chain"))
+        if meet_state is None:
+            return None
+        token = meet_participant_key(
+            participant_uuid=participant_uuid,
+            student_id=student_id,
+        )
+        step = str(raw_payload.get("step") or "A")
+        bag_key = {"A": "a_picks", "C": "c_reacts", "B": "b_picks"}.get(step, "a_picks")
+        choice = str((meet_state.get(bag_key) or {}).get(token) or "").strip()
+        if not choice:
+            return None
+        return {
+            "response": {"choice": choice},
+            "awarded_points": None,
+            "updated_at": None,
+            "ephemeral": True,
+        }
+
+    def _student_item_results(
+        self,
+        session_id: int,
+        item: dict[str, Any],
+        entry: dict[str, Any],
+        *,
+        include_results: bool,
+        group_state: dict[str, Any] | None,
+        group_submit_state: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """One card's ``results`` for this student, from the class row.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            item: Lifecycle row.
+            entry: Class row from :meth:`student_class_items`.
+            include_results: Closed, or results on and this student answered.
+            group_state: This student's consensus card, if any.
+            group_submit_state: This student's group-submit card, if any.
+        """
+        kind = entry.get("results_kind")
+        results = entry.get("results")
+        if kind == "class":
+            return results
+        if kind == "tally":
+            return results if include_results else None
+        if kind == "reveal":
+            own_team = (group_submit_state or {}).get("team_id")
+            correct = entry.get("reveal_correct") or {}
+            for reveal_row in results["reveal"]:
+                own_row = own_team not in (None, "") and int(
+                    reveal_row["team_id"]
+                ) == int(own_team)
+                key = str(int(reveal_row["team_id"]))
+                if own_row and key in correct:
+                    reveal_row["correct"] = correct[key]
+            return results
+        if kind == "consensus" and include_results and group_state is not None:
+            return self._consensus_results(session_id, item, group_state)
+        return None
+
+    def _consensus_results(
+        self,
+        session_id: int,
+        item: dict[str, Any],
+        group_state: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Group consensus results for one student's team (live or final)."""
+        status = str(item["status"])
+        team_summaries = self.teacher_group_consensus_summary(
+            session_id, int(item["id"])
+        )["teams"]
+        own_team_id = group_state.get("team_id")
+        class_counts: dict[str, dict[str, Any]] = {}
+        team_answers: list[dict[str, Any]] = []
+        for team in team_summaries:
+            is_own = (
+                own_team_id not in (None, "")
+                and int(team["team_id"]) == int(own_team_id)
+            )
+            if status != "closed" and not is_own:
+                continue
+            final_answer = team.get("final_answer")
+            team_answers.append(
+                {
+                    "team_id": int(team["team_id"]),
+                    "team_name": str(team.get("team_name") or ""),
+                    "status": str(team.get("status") or ""),
+                    "final_answer": final_answer,
+                }
+            )
+            if status != "closed" or not isinstance(final_answer, dict):
+                continue
+            key = json.dumps(
+                final_answer, sort_keys=True, separators=(",", ":")
+            )
+            if key not in class_counts:
+                class_counts[key] = {
+                    "answer": final_answer,
+                    "count": 0,
+                }
+            class_counts[key]["count"] += 1
+        return {
+            "team_id": group_state.get("team_id"),
+            "vote_summary": group_state.get("vote_summary") or [],
+            "final_answer": group_state.get("final_answer"),
+            "member_answers": group_state.get("member_answers") or [],
+            "team_answers": team_answers,
+            "class_distribution": (
+                sorted(
+                    class_counts.values(),
+                    key=lambda row: (
+                        -int(row["count"]),
+                        json.dumps(row["answer"], sort_keys=True),
+                    ),
+                )
+                if status == "closed"
+                else []
+            ),
+            "phase": "final" if status == "closed" else "live",
         }
 
     def get_active_live_prompt(
@@ -53593,6 +53800,7 @@ class SchoolDB(LovesDB):
         Args:
             session_id: ``live_class_sessions.id``.
         """
+        self._note_class_build_write(session_id=int(session_id))
         with self._lock:  # re-entrant; the caller already holds it
             self._delete_live_board_feedback(int(session_id))
             item_rows = self.conn.execute(
@@ -56088,6 +56296,7 @@ class SchoolDB(LovesDB):
             logger.exception("live class %s team lock restore failed", class_id)
             return False
         if restored is not None:
+            self._note_class_build_write(class_id=int(class_id))
             active = self.get_active_live_session_for_class(int(class_id))
             if active is not None:
                 try:
@@ -60222,6 +60431,16 @@ class SchoolDB(LovesDB):
             mark_dirty=False,
         )
 
+    def _note_class_build_write(
+        self, *, class_id: int | None = None, session_id: int | None = None
+    ) -> None:
+        """Drop this worker's class build after a write that moves no stamp field.
+
+        MCK-628 (ELC 11): hooks are the fast path; other workers see the
+        write through the DB-derived key or within the 1 s TTL.
+        """
+        note_student_shared_cache_write(class_id=class_id, session_id=session_id)
+
     def _note_student_shared_cache_write(self, session_id: int) -> None:
         """Drop shared LRU rows after a poll-path side effect (MCK-594)."""
         session_row = self.get_live_session(int(session_id))
@@ -60340,6 +60559,8 @@ class SchoolDB(LovesDB):
         live_session_id: int,
         class_id: int,
         session_row: dict[str, Any] | None,
+        *,
+        with_items: bool = True,
     ) -> dict[str, Any]:
         """Build class-wide student ``/state`` slices (post allow-list groups).
 
@@ -60394,7 +60615,7 @@ class SchoolDB(LovesDB):
             live_metadata = self.student_live_class_metadata_for_session(
                 int(live_session_id)
             )
-        return {
+        slices = {
             "active_media": media,
             "teacher_state": teacher_state,
             "google_slide": google_slide,
@@ -60402,6 +60623,106 @@ class SchoolDB(LovesDB):
             "group_controls": group_controls,
             "live_metadata": live_metadata,
         }
+        if with_items:
+            ensure_poll_budget()
+            with _live_span("live.state", "live.state.build.class_items"):
+                slices["class_items"] = self.student_class_items(int(live_session_id))
+        return slices
+
+    def _student_shared_bundle_for_build(
+        self, live_session_id: int
+    ) -> dict[str, Any] | None:
+        """This build's class bundle: loaded once, then reused (MCK-628).
+
+        The first caller (the question rows, else ``_fill``) loads it from
+        the per-worker LRU or builds it. Returns ``None`` outside a sharing
+        ``/state`` build.
+        """
+        bundle = build_frame_shared_bundle(int(live_session_id))
+        if bundle is not None:
+            return bundle
+        class_id = build_frame_class_id(int(live_session_id))
+        if class_id is None:
+            return None
+        bundle = self._load_student_shared_bundle(int(live_session_id), class_id)
+        set_build_frame_shared_bundle(bundle)
+        return bundle
+
+    def _load_student_shared_bundle(
+        self, live_session_id: int, class_id: int
+    ) -> dict[str, Any]:
+        """LRU get, or build and store, of one class bundle (MCK-594 key)."""
+        session_row = self.get_live_session(int(live_session_id))
+        class_poll_stamp = self.live_student_poll_stamp(
+            int(live_session_id), int(class_id), student_id=None
+        )
+        try:
+            state_seq = int(str(class_poll_stamp).split(":", 1)[0])
+        except (TypeError, ValueError, IndexError):
+            state_seq = int(
+                self.live_session_teacher_state_payload(int(live_session_id)).get(
+                    "state_seq"
+                )
+                or 0
+            )
+        status = str(
+            (session_row or {}).get("status")
+            if isinstance(session_row, dict)
+            else ""
+        )
+        game_id, game_status = self._student_shared_game_key(int(class_id))
+        shared_slice_rev = self._student_shared_slice_revision(int(live_session_id))
+        cache_key = make_shared_cache_key(
+            class_id=int(class_id),
+            session_id=int(live_session_id),
+            class_poll_stamp=class_poll_stamp,
+            state_seq=state_seq,
+            status=status,
+            run_key=self._student_shared_run_key(
+                session_row if isinstance(session_row, dict) else None
+            ),
+            game_id=game_id,
+            game_status=game_status,
+            shared_slice_rev=shared_slice_rev,
+        )
+        shared, _cached_bytes = get_student_shared_slices(cache_key)
+        if shared is not None and shared_cache_dirty_for_active_build():
+            shared = None
+        if shared is not None and self._student_shared_slice_revision(
+            int(live_session_id)
+        ) != shared_slice_rev:
+            shared = None
+        if shared is None:
+            with _live_span("live.state", "live.state.build.media_teacher"):
+                shared = self._build_student_shared_live_slices(
+                    int(live_session_id),
+                    int(class_id),
+                    session_row if isinstance(session_row, dict) else None,
+                )
+            stamp_after = self.live_student_poll_stamp(
+                int(live_session_id), int(class_id), student_id=None
+            )
+            slice_rev_after = self._student_shared_slice_revision(int(live_session_id))
+            if slice_rev_after != shared_slice_rev:
+                shared = self._build_student_shared_live_slices(
+                    int(live_session_id),
+                    int(class_id),
+                    session_row if isinstance(session_row, dict) else None,
+                )
+                slice_rev_after = self._student_shared_slice_revision(int(live_session_id))
+            if (
+                stamp_after == class_poll_stamp
+                and slice_rev_after == shared_slice_rev
+                and not shared_cache_dirty_for_active_build()
+            ):
+                put_student_shared_slices(cache_key, shared)
+        if self._student_shared_slice_revision(int(live_session_id)) != shared_slice_rev:
+            shared = self._build_student_shared_live_slices(
+                int(live_session_id),
+                int(class_id),
+                session_row if isinstance(session_row, dict) else None,
+            )
+        return shared
 
     def _apply_student_shared_live_slices(
         self,
@@ -60497,6 +60818,8 @@ class SchoolDB(LovesDB):
             else:
                 payload = self.game.student_live_payload(int(class_id), sid)
         ensure_poll_budget()
+        if not shell_only:
+            allow_build_frame_shared_bundle()
         # MCK-522: the question cards (active items, results, my answers).
         with _live_span("live.state", "live.state.build.card"):
             payload.update(
@@ -60522,75 +60845,16 @@ class SchoolDB(LovesDB):
             self._stamp_student_run_key(payload, session_row)
             return payload
         ensure_poll_budget()
-        class_poll_stamp = self.live_student_poll_stamp(
-            int(live_session_id), int(class_id), student_id=None
-        )
-        try:
-            state_seq = int(str(class_poll_stamp).split(":", 1)[0])
-        except (TypeError, ValueError, IndexError):
-            state_seq = int(
-                self.live_session_teacher_state_payload(int(live_session_id)).get(
-                    "state_seq"
-                )
-                or 0
-            )
-        status = str(
-            (session_row or {}).get("status")
-            if isinstance(session_row, dict)
-            else ""
-        )
-        game_id, game_status = self._student_shared_game_key(int(class_id))
-        shared_slice_rev = self._student_shared_slice_revision(int(live_session_id))
-        cache_key = make_shared_cache_key(
-            class_id=int(class_id),
-            session_id=int(live_session_id),
-            class_poll_stamp=class_poll_stamp,
-            state_seq=state_seq,
-            status=status,
-            run_key=self._student_shared_run_key(
-                session_row if isinstance(session_row, dict) else None
-            ),
-            game_id=game_id,
-            game_status=game_status,
-            shared_slice_rev=shared_slice_rev,
-        )
-        shared, _cached_bytes = get_student_shared_slices(cache_key)
-        if shared is not None and shared_cache_dirty_for_active_build():
-            shared = None
-        if shared is not None and self._student_shared_slice_revision(
-            int(live_session_id)
-        ) != shared_slice_rev:
-            shared = None
-        if shared is None:
-            with _live_span("live.state", "live.state.build.media_teacher"):
-                shared = self._build_student_shared_live_slices(
-                    int(live_session_id),
-                    int(class_id),
-                    session_row if isinstance(session_row, dict) else None,
-                )
-            stamp_after = self.live_student_poll_stamp(
-                int(live_session_id), int(class_id), student_id=None
-            )
-            slice_rev_after = self._student_shared_slice_revision(int(live_session_id))
-            if slice_rev_after != shared_slice_rev:
-                shared = self._build_student_shared_live_slices(
-                    int(live_session_id),
-                    int(class_id),
-                    session_row if isinstance(session_row, dict) else None,
-                )
-                slice_rev_after = self._student_shared_slice_revision(int(live_session_id))
-            if (
-                stamp_after == class_poll_stamp
-                and slice_rev_after == shared_slice_rev
-                and not shared_cache_dirty_for_active_build()
-            ):
-                put_student_shared_slices(cache_key, shared)
-        if self._student_shared_slice_revision(int(live_session_id)) != shared_slice_rev:
+        if shared_cache_dirty_for_active_build():
+            # A write during this build moved class state: build, never share.
             shared = self._build_student_shared_live_slices(
                 int(live_session_id),
                 int(class_id),
                 session_row if isinstance(session_row, dict) else None,
+                with_items=False,
             )
+        else:
+            shared = self._student_shared_bundle_for_build(int(live_session_id))
         with _live_span("live.state", "live.state.build.shared_merge"):
             self._apply_student_shared_live_slices(
                 payload,
