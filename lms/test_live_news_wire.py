@@ -807,7 +807,7 @@ console.log(JSON.stringify(out));
             "function "
         )[0]
         self.assertIn(
-            "studentFallbackPollMs(studentNewsWire, studentSessionIsOver)", schedule
+            "studentFallbackPollMs(studentNewsWire, studentSessionIsOver,", schedule
         )
         wire = (static / "live_news_wire.js").read_text(encoding="utf-8")
         helper = wire.split("export function studentFallbackPollMs(")[1]

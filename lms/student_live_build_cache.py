@@ -126,8 +126,28 @@ def _session_row_memo() -> dict[int, Any] | None:
     return _ensure_thread_session_rows()
 
 
+_JSON_ATOMS = (str, int, float, bool, type(None))
+
+
+def _copy_row(value: Any) -> Any:
+    """Copy a JSON-shaped session row. Anything else falls back to deepcopy.
+
+    A parsed session row is dicts, lists and scalars. A recursive comprehension
+    copies that several times faster than ``copy.deepcopy`` and still gives the
+    caller private containers.
+    """
+    kind = type(value)
+    if kind is dict:
+        return {k: _copy_row(v) for k, v in value.items()}
+    if kind is list:
+        return [_copy_row(v) for v in value]
+    if kind in _JSON_ATOMS:
+        return value
+    return copy.deepcopy(value)
+
+
 def get_memoized_live_session_row(session_id: int) -> dict[str, Any] | None:
-    """Return a deep copy of a memoized session row, or ``None`` on miss."""
+    """Return a private copy of a memoized session row, or ``None`` on miss."""
     memo = _session_row_memo()
     if memo is None:
         return None
@@ -138,8 +158,7 @@ def get_memoized_live_session_row(session_id: int) -> dict[str, Any] | None:
     if gen != _memo_gen():
         memo.pop(int(session_id), None)
         return None
-    return copy.deepcopy(row)
-
+    return _copy_row(row)
 
 
 def store_memoized_live_session_row(
@@ -159,7 +178,7 @@ def store_memoized_live_session_row(
     memo = _session_row_memo()
     if memo is None:
         return False
-    memo[int(session_id)] = (current, copy.deepcopy(row))
+    memo[int(session_id)] = (current, _copy_row(row))
     return True
 
 
