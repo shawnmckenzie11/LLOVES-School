@@ -799,7 +799,7 @@ class LiveShellTests(unittest.TestCase):
         self.assertNotIn("--live-left-min: 140px", css)
         self.assertNotIn("minmax(var(--live-left-min), 15%)", css)
         self.assertNotIn("body.staff-shell #team-assign-pane {\n  grid-column: 1 / -1;", css)
-        self.assertIn("repeat(var(--ap-q-n, 0), 1.35rem)", css)
+        self.assertIn("repeat(var(--ap-q-n, 0), 1.15rem)", css)
 
     def test_beat1_geometry_locks_three_rows_and_stretch(self) -> None:
         """Beat 1: header / height-capped OptionsStrip / Left|Right stretch."""
