@@ -39,6 +39,17 @@ import {
   rankPreview,
   sortRankRows,
 } from "/static/bank_rank_rows.js";
+import {
+  errorText,
+  generateRanking,
+  loadRemoved,
+  paintDrafts,
+  selectionBody,
+} from "/static/bank_bot.js";
+import {
+  bankPickerAnswerMeta,
+  bankPickerHideKeyOn,
+} from "/static/bank_picker_meta.js";
 
 /** @type {HTMLElement | null} */
 let modalRoot = null;
@@ -56,12 +67,26 @@ function destroyTypeChips() {
 }
 
 /**
+ * Mark the live Import from bank button as open or closed.
+ * @param {boolean} open
+ */
+function setImportTriggerOpen(open) {
+  const btn = document.getElementById("live-import-mc-btn");
+  if (!(btn instanceof HTMLButtonElement)) return;
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+  btn.classList.toggle("is-open", open);
+}
+
+/**
  * Remove the picker modal from the document.
  */
 function closePickerModal() {
+  modalCleanup?.();
+  modalCleanup = null;
   destroyTypeChips();
   modalRoot?.remove();
   modalRoot = null;
+  setImportTriggerOpen(false);
 }
 
 /**
@@ -251,6 +276,7 @@ export async function mountBankMcPicker(opts) {
     typeof opts.contentQuestions.onImport === "function"
       ? opts.contentQuestions
       : null;
+  const showBotTools = mode === "import" && !(opts.mount instanceof HTMLElement);
 
   const shell = document.createElement("div");
   shell.className = contentOpts ? "bank-mc-picker has-content-questions" : "bank-mc-picker";
@@ -290,7 +316,31 @@ export async function mountBankMcPicker(opts) {
     <p class="hint compact bank-mc-picker-count" data-bank-mc-count></p>
     <p class="hint compact bank-mc-rank-hint" data-bank-mc-rank-hint hidden></p>
     <p class="hint compact" data-bank-mc-status hidden></p>
+    ${
+      showBotTools
+        ? `<div class="bank-mc-picker-tools" data-bank-mc-tools>
+            <span class="bank-mc-picker-selected" data-bank-mc-selected>0 selected</span>
+            <button type="button" data-bank-mc-generate>Generate ranking</button>
+            <button type="button" class="danger" data-bank-mc-remove disabled title="Select questions to remove">Remove</button>
+            <button type="button" class="secondary" data-bank-mc-removed-btn>Recently removed</button>
+            <button type="button" class="secondary" data-bank-mc-clear>Clear</button>
+          </div>`
+        : ""
+    }
     <ul class="bank-mc-picker-list" data-bank-mc-list></ul>
+    ${
+      showBotTools
+        ? `<section class="bank-mc-picker-drafts" data-bank-mc-drafts-panel hidden>
+            <h4>Ranking drafts</h4>
+            <p class="hint" data-bank-bot-status role="status"></p>
+            <div data-bank-bot-drafts></div>
+          </section>
+          <section class="bank-mc-picker-removed" data-bank-mc-removed-panel hidden>
+            <h4>Recently removed</h4>
+            <div data-bank-bot-removed></div>
+          </section>`
+        : ""
+    }
   `;
 
   const mountTarget = opts.mount instanceof HTMLElement ? opts.mount : null;
@@ -303,17 +353,38 @@ export async function mountBankMcPicker(opts) {
     modalRoot.className = "bank-mc-picker-modal";
     modalRoot.innerHTML = `
       <div class="bank-mc-picker-backdrop" data-bank-mc-close></div>
-      <div class="bank-mc-picker-dialog card" role="dialog" aria-label="${mode === "import" ? "Import from bank" : "Module bank MCs"}">
+      <div class="bank-mc-picker-dialog card" id="bank-mc-picker-dialog" role="dialog" aria-modal="true" aria-labelledby="bank-mc-picker-title">
         <header class="bank-mc-picker-titlebar">
-          <h3>${mode === "import" ? "Import from bank" : "Module bank MCs"}</h3>
+          <h3 id="bank-mc-picker-title">${mode === "import" ? "Import from bank" : "Module bank MCs"}</h3>
           <button type="button" class="secondary compact" data-bank-mc-close aria-label="Close">Close</button>
         </header>
+        ${
+          showBotTools
+            ? `<div class="bank-mc-picker-confirm" data-bank-mc-confirm hidden>
+                <div class="bank-mc-picker-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="bank-mc-picker-confirm-title">
+                  <h2 id="bank-mc-picker-confirm-title">Remove from bank?</h2>
+                  <p class="hint">You can undo this from Recently removed.</p>
+                  <div class="row-actions">
+                    <button type="button" class="secondary" data-bank-mc-confirm-cancel>Cancel</button>
+                    <button type="button" class="danger" data-bank-mc-confirm-ok>Remove from bank</button>
+                  </div>
+                </div>
+              </div>`
+            : ""
+        }
       </div>
     `;
     modalRoot.querySelector(".bank-mc-picker-dialog")?.appendChild(shell);
     document.body.appendChild(modalRoot);
+    setImportTriggerOpen(true);
     modalRoot.querySelectorAll("[data-bank-mc-close]").forEach((node) => {
-      node.addEventListener("click", closePickerModal);
+      node.addEventListener("click", () => {
+        if (confirmIsOpen()) {
+          setConfirmOpen(false);
+          return;
+        }
+        closePickerModal();
+      });
     });
   }
 
@@ -338,6 +409,98 @@ export async function mountBankMcPicker(opts) {
       : null;
   activeTypeChips = typeChips;
   const contentSection = shell.querySelector("[data-bank-mc-content]");
+  const toolsEl = shell.querySelector("[data-bank-mc-tools]");
+  const draftsPanel = shell.querySelector("[data-bank-mc-drafts-panel]");
+  const removedPanel = shell.querySelector("[data-bank-mc-removed-panel]");
+  const selectedEl = shell.querySelector("[data-bank-mc-selected]");
+  const removeBtn = shell.querySelector("[data-bank-mc-remove]");
+  const confirmEl = modalRoot?.querySelector("[data-bank-mc-confirm]");
+  /** @type {Record<string, unknown>[]} */
+  let lastPaintedItems = [];
+
+  /**
+   * @returns {boolean}
+   */
+  function confirmIsOpen() {
+    return confirmEl instanceof HTMLElement && !confirmEl.hidden;
+  }
+
+  /**
+   * @param {boolean} open
+   */
+  function setConfirmOpen(open) {
+    if (!(confirmEl instanceof HTMLElement)) return;
+    confirmEl.hidden = !open;
+    if (open) {
+      const ok = confirmEl.querySelector("[data-bank-mc-confirm-ok]");
+      if (ok instanceof HTMLElement) ok.focus();
+    }
+  }
+
+  /**
+   * Checked bank rows in the current list.
+   * @returns {{bank_id: number, question_id: number}[]}
+   */
+  function checkedRows() {
+    if (!(listEl instanceof HTMLElement)) return [];
+    return [...listEl.querySelectorAll("[data-bank-mc-check]")].flatMap((node) => {
+      if (!(node instanceof HTMLInputElement) || !node.checked) return [];
+      const bankId = Number(node.dataset.bankId || 0);
+      const questionId = Number(node.dataset.questionId || 0);
+      if (!bankId || !questionId) return [];
+      return [{ bank_id: bankId, question_id: questionId }];
+    });
+  }
+
+  /**
+   * Update the selection count, Remove enabled state, and row highlight.
+   */
+  function updateSelectionBar() {
+    const n = checkedRows().length;
+    if (selectedEl) selectedEl.textContent = `${n} selected`;
+    if (removeBtn instanceof HTMLButtonElement) {
+      removeBtn.disabled = n === 0;
+      if (n === 0) removeBtn.title = "Select questions to remove";
+      else removeBtn.removeAttribute("title");
+    }
+    if (listEl instanceof HTMLElement) {
+      listEl.querySelectorAll(".bank-mc-picker-row").forEach((row) => {
+        const check = row.querySelector("[data-bank-mc-check]");
+        row.classList.toggle("is-checked", check instanceof HTMLInputElement && check.checked);
+      });
+    }
+  }
+
+  /**
+   * Rewrite MC meta lines when Hide key changes, without clearing checkboxes.
+   */
+  function applyHideKeyToList() {
+    if (!showBotTools || !(listEl instanceof HTMLElement)) return;
+    const hideKey = bankPickerHideKeyOn();
+    listEl.querySelectorAll("[data-bank-mc-meta]").forEach((node) => {
+      if (!(node instanceof HTMLElement)) return;
+      const qid = Number(node.dataset.bankMcQid || 0);
+      const item = lastPaintedItems.find((row) => Number(row.question_id) === qid);
+      if (!item) return;
+      const warmup = String(item.kind || "") === "warmup";
+      const openPrompt = Boolean(item.curriculum_open) || String(item.type || "") === "poll";
+      const rank = String(item.type || "") === "rank";
+      if (rank || warmup || (openPrompt && !String(item.correct_answer || "").trim())) return;
+      node.textContent = bankPickerAnswerMeta(item, hideKey);
+    });
+  }
+
+  /**
+   * Status line in the picker (and the drafts panel, when present).
+   * @param {string} text
+   */
+  function showPickerMessage(text) {
+    if (statusEl instanceof HTMLElement) {
+      statusEl.hidden = !text;
+      statusEl.textContent = text || "";
+    }
+  }
+
   /** MCK-175: Kind is "Contest Questions" and the block is showing. */
   let contestShown = false;
 
@@ -356,8 +519,15 @@ export async function mountBankMcPicker(opts) {
     shell.classList.toggle("is-contest-view", view.contest);
     if (typeHost instanceof HTMLElement) typeHost.hidden = !view.chips;
     if (view.contest && rankHintEl instanceof HTMLElement) rankHintEl.hidden = true;
-    [countEl, listEl].forEach((node) => {
-      if (node instanceof HTMLElement) node.hidden = !view.list;
+    [countEl, listEl, toolsEl, draftsPanel, removedPanel].forEach((node) => {
+      if (node instanceof HTMLElement) {
+        if (node === toolsEl || node === draftsPanel || node === removedPanel) {
+          if (!view.list) node.hidden = true;
+          else if (node === toolsEl) node.hidden = false;
+        } else {
+          node.hidden = !view.list;
+        }
+      }
     });
     if (view.contest && statusEl instanceof HTMLElement) {
       statusEl.hidden = true;
@@ -421,11 +591,14 @@ export async function mountBankMcPicker(opts) {
    */
   function paintList(items, noneKeyed = "") {
     if (!(listEl instanceof HTMLElement)) return;
+    lastPaintedItems = Array.isArray(items) ? items : [];
+    const hideKey = showBotTools && bankPickerHideKeyOn();
     const noneKeyedRow = noneKeyed
       ? `<li class="hint bank-mc-rank-none-keyed">${escapeHtml(noneKeyed)}</li>`
       : "";
     if (!items.length && noneKeyedRow) {
       listEl.innerHTML = noneKeyedRow;
+      updateSelectionBar();
       return;
     }
     if (!items.length) {
@@ -433,16 +606,19 @@ export async function mountBankMcPicker(opts) {
         moduleNumber === "course"
           ? `<li class="hint">No Course Wide questions match.</li>`
           : `<li class="hint">No MCs found. Confirm module banks first.</li>`;
+      updateSelectionBar();
       return;
     }
     listEl.innerHTML = noneKeyedRow + items
-      .map((item) => {
+      .map((item, index) => {
         const qid = Number(item.question_id || 0);
+        const bankId = Number(item.bank_id || item.source_bank_id || 0);
         const title = String(item.question_title || "").trim();
         const stemLabel =
           questionFieldHtml(item, "text") || formatQuestionHtml(itemPreview(item));
         const warmup = String(item.kind || "") === "warmup";
         const openPrompt = Boolean(item.curriculum_open) || String(item.type || "") === "poll";
+        const stemId = `bank-mc-stem-${qid || "row"}-${index}`;
         const label =
           warmup && title
             ? `<span class="bank-mc-picker-title">${escapeHtml(title)}</span>${stemLabel}`
@@ -458,7 +634,7 @@ export async function mountBankMcPicker(opts) {
               }`
             : openPrompt && !String(item.correct_answer || "").trim()
               ? "Open prompt"
-              : `Answer ${String(item.correct_answer || "?")} · ${Number(item.points || 1)} pt`
+              : bankPickerAnswerMeta(item, hideKey)
           );
         const preview = rank ? rankPreviewHtml(item) : "";
         // MCK-169: rank rows are read-only (no Edit control); Import still works.
@@ -469,18 +645,23 @@ export async function mountBankMcPicker(opts) {
               ? `<span class="hint compact">Read-only</span>`
               : `<button type="button" data-bank-mc-select="${qid}">Edit</button>`;
         const thumb = questionImageHtml(item, { variant: "thumb" });
+        const check = showBotTools
+          ? `<input type="checkbox" data-bank-mc-check data-bank-id="${bankId}" data-question-id="${qid}" aria-labelledby="${stemId}">`
+          : "";
         return `<li class="bank-mc-picker-row" data-bank-mc-title="${escapeHtml(title)}">
+          ${check}
           <div class="bank-mc-picker-row-main">
             ${thumb}
-            <div class="bank-mc-picker-text live-question-html">${label}</div>
+            <div id="${stemId}" class="bank-mc-picker-text live-question-html">${label}</div>
             ${preview}
-            <p class="hint compact">${meta}</p>
+            <p class="hint compact" data-bank-mc-meta data-bank-mc-qid="${qid}">${meta}</p>
           </div>
           ${action}
         </li>`;
       })
       .join("");
     void renderLiveQuestionMath(listEl);
+    updateSelectionBar();
   }
 
   /**
@@ -682,6 +863,134 @@ export async function mountBankMcPicker(opts) {
       btn.removeAttribute("disabled");
     }
   });
+  listEl?.addEventListener("change", (event) => {
+    if (event.target instanceof Element && event.target.closest("[data-bank-mc-check]")) {
+      updateSelectionBar();
+    }
+  });
+
+  const botHosts = {
+    panel: draftsPanel instanceof HTMLElement ? draftsPanel : null,
+    removedHosts: removedPanel ? removedPanel.querySelectorAll("[data-bank-bot-removed]") : [],
+  };
+  shell.querySelector("[data-bank-mc-generate]")?.addEventListener("click", () => {
+    const picked = checkedRows();
+    const body = selectionBody({
+      getScope: () => moduleNumber,
+      getType: () => (typeChips ? typeChips.value() : ""),
+      getKind: () => (kindEl instanceof HTMLSelectElement ? kindEl.value : kindFilter),
+      getSelection: () => ({ any: picked.length > 0, ids: picked.map((row) => row.question_id) }),
+      showMessage: showPickerMessage,
+    });
+    if (draftsPanel instanceof HTMLElement) draftsPanel.hidden = false;
+    generateRanking(classId, body, showPickerMessage, () => {
+      refreshSearch().catch(() => {});
+    }, botHosts).catch((error) => showPickerMessage(errorText(error)));
+  });
+  shell.querySelector("[data-bank-mc-clear]")?.addEventListener("click", () => {
+    listEl?.querySelectorAll("[data-bank-mc-check]").forEach((node) => {
+      if (node instanceof HTMLInputElement) node.checked = false;
+    });
+    updateSelectionBar();
+  });
+  shell.querySelector("[data-bank-mc-removed-btn]")?.addEventListener("click", () => {
+    if (!(removedPanel instanceof HTMLElement)) return;
+    removedPanel.hidden = false;
+    const host = removedPanel.querySelector("[data-bank-bot-removed]");
+    loadRemoved(classId, host instanceof HTMLElement ? host : null, showPickerMessage, () => {
+      refreshSearch().catch(() => {});
+    }).catch((error) => showPickerMessage(errorText(error)));
+  });
+  shell.querySelector("[data-bank-mc-remove]")?.addEventListener("click", () => {
+    if (!checkedRows().length) {
+      showPickerMessage("Select questions to remove.");
+      return;
+    }
+    setConfirmOpen(true);
+  });
+  confirmEl?.querySelector("[data-bank-mc-confirm-cancel]")?.addEventListener("click", () => {
+    setConfirmOpen(false);
+  });
+  confirmEl?.querySelector("[data-bank-mc-confirm-ok]")?.addEventListener("click", () => {
+    const questions = checkedRows();
+    setConfirmOpen(false);
+    if (!questions.length) {
+      showPickerMessage("Select questions to remove.");
+      return;
+    }
+    api(`/api/staff/class/${classId}/question-bank/bulk`, {
+      method: "POST",
+      body: JSON.stringify({ action: "remove", questions }),
+    })
+      .then(() => {
+        showPickerMessage("Removed from bank. Undo is under Recently removed.");
+        if (removedPanel instanceof HTMLElement) {
+          removedPanel.hidden = false;
+          const host = removedPanel.querySelector("[data-bank-bot-removed]");
+          return loadRemoved(classId, host instanceof HTMLElement ? host : null, showPickerMessage, () => {
+            refreshSearch().catch(() => {});
+          });
+        }
+        return refreshSearch();
+      })
+      .catch((error) => showPickerMessage(errorText(error)));
+  });
+
+  const onHideKey = () => applyHideKeyToList();
+  document.addEventListener("lloves:hide-key", onHideKey);
+
+  const dialogEl = modalRoot?.querySelector(".bank-mc-picker-dialog");
+  /**
+   * Focusable controls in the open dialog, or in the confirm if that is up.
+   * @returns {HTMLElement[]}
+   */
+  function focusableInDialog() {
+    const root = confirmIsOpen() && confirmEl instanceof HTMLElement ? confirmEl : dialogEl;
+    if (!(root instanceof HTMLElement)) return [];
+    return [...root.querySelectorAll("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])")].filter(
+      (node) => node instanceof HTMLElement && !node.disabled && !node.closest("[hidden]")
+    );
+  }
+  /**
+   * @param {KeyboardEvent} event
+   */
+  function onPickerKeydown(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (confirmIsOpen()) {
+        setConfirmOpen(false);
+        return;
+      }
+      closePickerModal();
+      return;
+    }
+    if (event.key !== "Tab" || !(dialogEl instanceof HTMLElement)) return;
+    const nodes = focusableInDialog();
+    if (!nodes.length) return;
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    } else if (!dialogEl.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+  if (!mountTarget) {
+    document.addEventListener("keydown", onPickerKeydown);
+  }
+  const previousCleanup = modalCleanup;
+  modalCleanup = () => {
+    previousCleanup?.();
+    document.removeEventListener("lloves:hide-key", onHideKey);
+    document.removeEventListener("keydown", onPickerKeydown);
+  };
 
   // MCK-175: the first search runs the module's usual bank auto-confirm.
   // Contest Questions wait until Kind is "Contest Questions" (they never
