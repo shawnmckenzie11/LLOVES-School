@@ -9980,7 +9980,7 @@ class LovesDB:
         try:
             tape = log_for(data_dir)
             for session_id in session_ids:
-                tape.purge_session(int(session_id))
+                tape.purge_session(int(session_id), forget_floor=True)
                 purged += 1
         except Exception as exc:
             pending = [int(session_id) for session_id in session_ids[purged:]]

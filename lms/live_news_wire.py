@@ -1266,7 +1266,7 @@ class LiveNewsLog:
             self._conn.commit()
         return int(row["top"] or 0) if row is not None else 0
 
-    def purge_session(self, session_id: int) -> int:
+    def purge_session(self, session_id: int, *, forget_floor: bool = False) -> int:
         """Delete postcards and ink windows for one session id.
 
         ``id`` is AUTOINCREMENT, so a tab holding an old ``Last-Event-ID``
@@ -1275,6 +1275,8 @@ class LiveNewsLog:
 
         Args:
             session_id: ``live_class_sessions.id``.
+            forget_floor: Also drop the ring-floor row. An account delete
+                passes True: the session is gone, so no tab can resume it.
 
         Returns:
             Postcard rows deleted.
@@ -1295,6 +1297,11 @@ class LiveNewsLog:
                 "DELETE FROM board_ink_coalesce WHERE session_id = ?",
                 (int(session_id),),
             )
+            if forget_floor:
+                self._conn.execute(
+                    "DELETE FROM live_news_ring_floor WHERE session_id = ?",
+                    (int(session_id),),
+                )
             self._conn.commit()
         return int(cursor.rowcount or 0)
 

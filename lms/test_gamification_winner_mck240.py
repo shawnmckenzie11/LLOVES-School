@@ -291,8 +291,8 @@ class GamificationWinnerTests(unittest.TestCase):
         self.assertNotIn("Birch", first.get_data(as_text=True))
         after = self.school.live_student_poll_stamp(self.session_id, self.class_id)
         self.assertNotEqual(before, after)
-        # Ballot count sits before active-media, placement, slides_json, presence.
-        mvp_field = lambda stamp: stamp.split(":")[-5]
+        # Ballot count sits before media, placement, slides_json, student_view, presence.
+        mvp_field = lambda stamp: stamp.split(":")[-6]
         self.assertEqual(mvp_field(before), "0")
         self.assertEqual(mvp_field(after), "1")
         with self.assertRaises(ValueError):
