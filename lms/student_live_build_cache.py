@@ -134,25 +134,12 @@ def get_memoized_live_session_row(session_id: int) -> dict[str, Any] | None:
     hit = memo.get(int(session_id))
     if hit is None:
         return None
-    gen, _stamp, row = hit
+    gen, row = hit
     if gen != _memo_gen():
         memo.pop(int(session_id), None)
         return None
     return copy.deepcopy(row)
 
-
-def memoized_live_session_stamp(session_id: int) -> tuple[Any, ...] | None:
-    """Return the sqlite stamp stored with a memoized session row."""
-    memo = _session_row_memo()
-    if memo is None:
-        return None
-    hit = memo.get(int(session_id))
-    if hit is None:
-        return None
-    gen, stamp, _row = hit
-    if gen != _memo_gen():
-        return None
-    return stamp
 
 
 def store_memoized_live_session_row(
@@ -160,7 +147,6 @@ def store_memoized_live_session_row(
     row: dict[str, Any],
     *,
     gen: int | None = None,
-    stamp: tuple[Any, ...] | None = None,
 ) -> bool:
     """Keep one parsed session row if no write has landed since ``gen``.
 
@@ -173,7 +159,7 @@ def store_memoized_live_session_row(
     memo = _session_row_memo()
     if memo is None:
         return False
-    memo[int(session_id)] = (current, stamp, copy.deepcopy(row))
+    memo[int(session_id)] = (current, copy.deepcopy(row))
     return True
 
 
