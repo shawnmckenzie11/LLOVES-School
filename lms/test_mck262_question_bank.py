@@ -133,7 +133,6 @@ class QuestionBankGapTests(unittest.TestCase):
         self.assertIn("bankLiveStart(item,", paint)
         self.assertIn("card.response_mode = start.response_mode", paint)
         self.assertIn("card.show_live_results = start.show_live_results", paint)
-        self.assertIn("start.live_points", paint)
 
     def test_bulk_remove_is_one_request(self) -> None:
         """Remove deletes every checked question, and a bad row deletes none."""

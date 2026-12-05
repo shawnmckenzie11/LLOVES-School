@@ -22,7 +22,8 @@ export const MASK = "—";
 /** Elements whose whole text is a points number or total. */
 export const POINTS_SELECTOR = [
   ".ap-att-course", // Class List COURSE
-  ".ap-att-game", // Class List GAME
+  ".ap-att-part", // Class List PARTICIPATION
+  ".ap-att-score", // Class List SCORE
   ".live-response-points",
   ".ap-oq-pts",
   ".ap-oq-col-pts",
@@ -92,8 +93,9 @@ export function storeStudentView(on, store = globalThis.localStorage) {
 }
 
 /**
- * Stable numbers: the roster sorted by student id, 1-based. The same
- * roster gives the same numbers on every screen and every reload.
+ * Stable numbers across the whole class: the roster sorted by student
+ * id, 1-based. Teams do not restart the sequence. The same roster
+ * gives the same numbers on every screen and every reload.
  * @param {any[]} rows
  * @returns {Map<number, number>}
  */
@@ -175,7 +177,9 @@ export class GuestBook {
 /**
  * Masked form of one name string. Rostered names → "Student N"; any other
  * name (guests, late joiners not yet in the roster) → "Guest N", so an
- * unknown name never leaks. Labels already masked stay as they are.
+ * unknown name never leaks. A rostered name that already reads "Student N"
+ * still takes its class-wide number, so two students never share a label.
+ * Labels already masked, and not in the roster map, stay as they are.
  * @param {string} text
  * @param {Map<string, string>} pairs
  * @param {GuestBook | null} guests ``null`` until the roster has loaded:
@@ -188,8 +192,13 @@ export function maskName(text, pairs, guests) {
   const rest = raw.slice(prefix.length);
   const name = rest.trim();
   if (!name || !/\p{L}/u.test(name)) return raw;
+  const mapped = pairs.get(name);
+  if (mapped) {
+    const tail = rest.slice(rest.indexOf(name) + name.length);
+    return `${prefix}${mapped}${tail}`;
+  }
   if (/^(Student|Guest) \d+$/.test(name)) return raw;
-  const label = pairs.get(name) || (guests ? guests.label(name) : MASK);
+  const label = guests ? guests.label(name) : MASK;
   const tail = rest.slice(rest.indexOf(name) + name.length);
   return `${prefix}${label}${tail}`;
 }
@@ -364,6 +373,31 @@ export function applyMask(root, pairs, guests) {
     }
   }
   mutePlusChips(root, true);
+  maskQuestionMarks(root);
+}
+
+/** Class List per-question marks. Neutral dots, same as Hide key. */
+const MARK_SELECTOR = ".ap-att-q";
+const MARK_DOT = "•";
+
+/**
+ * Turn ✓ / ✗ into a neutral dot and drop is-right / is-wrong, so a shared
+ * screen never shows who was correct. Missed marks (–) stay as they are.
+ * @param {ParentNode | null | undefined} root
+ */
+function maskQuestionMarks(root) {
+  if (!root?.querySelectorAll) return;
+  for (const el of root.querySelectorAll(MARK_SELECTOR)) {
+    if (el.closest("[data-student-view-keep]")) continue;
+    const cls = el.getAttribute("class") || "";
+    if (!/\bis-(right|wrong)\b/.test(cls)) continue;
+    const text = el.textContent || "";
+    const nextClass = cls.replace(/\bis-(right|wrong)\b/g, "is-in").replace(/\s+/g, " ").trim();
+    remember(el, null, text, MARK_DOT);
+    remember(el, "class", cls, nextClass);
+    el.textContent = MARK_DOT;
+    el.setAttribute("class", nextClass);
+  }
 }
 
 /** Put back every masked text still on the page. */

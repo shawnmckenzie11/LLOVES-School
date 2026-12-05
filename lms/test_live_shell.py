@@ -526,7 +526,6 @@ class LiveShellTests(unittest.TestCase):
             "live-teams-start",
             "live-redo-groups",
             "live-hide-absent",
-            "live-responses-dialog",
             "ap-teams-rename",
             "ap-teams-next",
             "ap-meet-start",
@@ -566,14 +565,14 @@ class LiveShellTests(unittest.TestCase):
         self.assertIn(">Close<", html)
         self.assertIn(">Whiteboard<", html)
         self.assertNotIn(">Canvas<", html)
-        self.assertIn('data-response-select="answered"', html)
-        self.assertIn('data-response-select="correct"', html)
-        self.assertIn("data-response-commit", html)
-        self.assertIn(">Award Points<", html)
+        self.assertNotIn('data-response-select="answered"', html)
+        self.assertNotIn('data-response-select="correct"', html)
+        self.assertNotIn("data-response-commit", html)
+        self.assertNotIn(">Award Points<", html)
         self.assertNotIn("data-response-award", html)
         js = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
-        self.assertIn("function applyQuestionResponseSelection(", js)
-        self.assertIn("button[data-response-commit]", js)
+        self.assertNotIn("function applyQuestionResponseSelection(", js)
+        self.assertNotIn("button[data-response-commit]", js)
         self.assertIn("replace: true", js)
         for field in (
             "groups_configured",
@@ -705,24 +704,16 @@ class LiveShellTests(unittest.TestCase):
         self.assertIn("publish_mode: publishMode", publish_fn)
         self.assertNotIn("show_live_results", publish_fn)
 
-    def test_keyed_numeric_enables_select_correct(self) -> None:
-        """Staff JS enables Select correct when a numeric card has a singular key."""
+    def test_keyed_numeric_has_singular_key_helper(self) -> None:
+        """Staff JS still knows when a numeric card has a singular key."""
 
         js = (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8")
         self.assertIn("function liveQuestionHasSingularKey(", js)
-        self.assertIn("data-has-answer-key", js)
-        self.assertIn("hasAnswerKey", js)
-        self.assertNotIn('correct.disabled = questionType !== "mc"', js)
-        open_fn = js.split("async function openQuestionResponses(")[1].split(
-            "function paintQuestionArtifact("
-        )[0]
-        self.assertIn("Boolean(hasAnswerKey)", open_fn)
-        self.assertIn("questionType === \"mc\"", open_fn)
-        self.assertIn("row.correct != null", open_fn)
+        self.assertNotIn("async function openQuestionResponses(", js)
         helper = js.split("function liveQuestionHasSingularKey(")[0].rsplit(
             "/**", 1
         )[-1] + js.split("function liveQuestionHasSingularKey(")[1].split(
-            "async function openQuestionResponses("
+            "function paintQuestionArtifact("
         )[0]
         self.assertIn("correct_answer", helper)
         self.assertIn("keyless numeric", helper)
@@ -802,10 +793,7 @@ class LiveShellTests(unittest.TestCase):
         self.assertNotIn("--live-left-min: 140px", css)
         self.assertNotIn("minmax(var(--live-left-min), 15%)", css)
         self.assertNotIn("body.staff-shell #team-assign-pane {\n  grid-column: 1 / -1;", css)
-        self.assertIn(
-            "grid-template-columns: 1.25rem minmax(4.5rem, 1fr) 2.4rem 2.2rem auto",
-            css,
-        )
+        self.assertIn("repeat(var(--ap-q-n, 0), var(--ap-q-col))", css)
 
     def test_beat1_geometry_locks_three_rows_and_stretch(self) -> None:
         """Beat 1: header / height-capped OptionsStrip / Left|Right stretch."""
@@ -1753,21 +1741,16 @@ class LiveShellTests(unittest.TestCase):
         self.assertIn("paintRoundStrip();", js.split("function paintTeamsStripEnabled()")[1].split("function paintRoundStrip()")[0])
         strip_enabled = js.split("function paintTeamsStripEnabled()")[1].split("function paintRoundStrip()")[0]
         self.assertIn("closeTeamsPops({ keepRename: true })", strip_enabled)
-        self.assertIn("const pointsButton =", js)
-        self.assertIn("closed", js.split("const pointsButton =")[1].split("function individualLifecycleResultsHtml")[0])
-        self.assertIn("function liveGroupMcKeepsResponsePoints(", js)
-        points_gate = js.split("const pointsButton =")[1].split("const playlistItemId")[0]
-        self.assertIn("liveGroupMcKeepsResponsePoints", points_gate)
-        self.assertIn("group_consensus", points_gate)
-        self.assertIn("groupChrome", points_gate)
+        # MCK-610: no manual +1 or Responses & points on the question card.
+        self.assertNotIn("const pointsButton =", js)
+        self.assertNotIn("data-view-responses", js)
         self.assertNotIn('data-save-to-card="', js)
         self.assertIn("data-close-live-item", js)
         self.assertIn("data-end-voting", js)
         consensus = js.split("function groupConsensusResultsHtml(")[1].split(
             "\nfunction "
         )[0]
-        self.assertIn("keyedMc", consensus)
-        self.assertIn("data-award-consensus", consensus)
+        self.assertNotIn("data-award-consensus", consensus)
         self.assertIn("body.staff-shell .live-round-strip {", css)
         self.assertIn("max-height: var(--live-options-max-h)", css)
         self.assertIn(
@@ -2059,12 +2042,17 @@ class LiveShellTests(unittest.TestCase):
         css = (LMS_DIR / "static" / "staff-shell.css").read_text(encoding="utf-8")
         self.assertIn('id="ap-att-cols"', html)
         self.assertIn(">Course<", html)
-        self.assertIn(">Game<", html)
+        self.assertIn("Course points since day 1", html)
+        self.assertIn(">Part.<", html)
+        self.assertIn("Participation this class", html)
+        self.assertIn(">Score<", html)
+        self.assertNotIn(">Game<", html)
         self.assertNotIn(">Team<", html)
         self.assertIn("ap-att-team-sep-name", js)
         self.assertIn('data-kind="team"', js)
         self.assertIn("ap-att-course", js)
-        self.assertIn("ap-att-game", js)
+        self.assertIn("ap-att-part", js)
+        self.assertNotIn("ap-att-game", js)
         self.assertIn("function studentTeamLabel(", js)
         self.assertIn("body.staff-shell #class-list-pane .ap-att-cols", css)
         self.assertIn('classListVisibleStudents', js)
@@ -2499,7 +2487,7 @@ class LiveShellTests(unittest.TestCase):
         self.assertIn('id="live-pack-strip"', html)
         self.assertNotIn('id="ap-validate-apply"', html)
         self.assertNotIn('id="ap-validate-cancel"', html)
-        self.assertIn("ap-att-plus", (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8"))
+        self.assertNotIn("ap-att-plus", (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8"))
         self.assertIn("bindWhiteboard", (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8"))
         self.assertIn("setupPhase", (LMS_DIR / "static" / "staff_ap.js").read_text(encoding="utf-8"))
         self.assertIn('id="live-module-select"', html)

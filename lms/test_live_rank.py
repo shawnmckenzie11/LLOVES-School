@@ -972,7 +972,7 @@ if (JSON.stringify(teammate) !== JSON.stringify(["o2", "o1", "o3"])) {
         self.assertIn("data-rank-shared", student)
         self.assertIn("tap: id", student)
         self.assertIn("Change team order", student)
-        self.assertIn("Responses &amp; points", staff)
+        self.assertNotIn("Responses &amp; points", staff)
         adopt = staff.split("function adoptLifecycleResponseCounts(")[1].split(
             "let openResponsePromptId"
         )[0]
