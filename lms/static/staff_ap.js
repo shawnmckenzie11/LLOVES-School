@@ -1957,7 +1957,9 @@ function applyHideKey() {
   $("live-question-list")?.classList.toggle("is-key-hidden", on);
   const btn = $("live-hide-key-btn");
   if (btn) btn.setAttribute("aria-pressed", on ? "true" : "false");
-  document.dispatchEvent(new CustomEvent("lloves:hide-key", { detail: { on } }));
+  if (typeof document.dispatchEvent === "function") {
+    document.dispatchEvent(new CustomEvent("lloves:hide-key", { detail: { on } }));
+  }
 }
 
 $("live-hide-key-btn")?.addEventListener("click", () => {
