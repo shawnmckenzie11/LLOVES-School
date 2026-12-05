@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import engagement_report as ER  # noqa: E402
 import engagement_report_data as ERD  # noqa: E402
 import test_engagement_report_mck65 as base  # noqa: E402
 from features import PLAN_BASIC, set_feature_override  # noqa: E402
@@ -35,6 +36,25 @@ class _Capture(logging.Handler):
 
 class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
     """Owner, plan and roster behaviour of ``/staff/classes/<id>/weekly-report``."""
+
+    # Monday after the fixture week, so Nov 30–Dec 6 is the latest completed
+    # week and ?week=2026-11-30 is served instead of clamped.
+
+    def setUp(self) -> None:
+        super().setUp()
+        from datetime import datetime
+
+        frozen = datetime(2026, 12, 7, 12, 0, tzinfo=ER.TORONTO)
+        real = ER.week_window
+
+        def wrapped(anchor=None, *, now=None):
+            if anchor is None and now is None:
+                now = frozen
+            return real(anchor, now=now)
+
+        self._week_clock = patch.object(ER, "week_window", side_effect=wrapped)
+        self._week_clock.start()
+        self.addCleanup(self._week_clock.stop)
 
     def url(self, week: str | None = "2026-11-30", cid: int | None = None) -> str:
         """Report URL for the seeded class."""
@@ -183,8 +203,27 @@ class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
     def test_any_day_in_the_week_shows_the_toronto_monday_week(self) -> None:
         html = self.client.get(self.url("2026-12-06")).get_data(as_text=True)
         self.assertIn("Nov 30 – Dec 6, 2026", html)
-        html = self.client.get(self.url("2026-12-07")).get_data(as_text=True)
-        self.assertIn("Dec 7–13, 2026", html)
+        html = self.client.get(self.url("2026-11-29")).get_data(as_text=True)
+        self.assertIn("Nov 23–29, 2026", html)
+
+    def test_in_progress_or_future_week_clamps_to_the_latest_completed_week(self) -> None:
+        """An unfinished or future ?week= redirects to the latest completed week."""
+        from datetime import timedelta
+
+        latest = (ER.week_window(None).start - timedelta(days=7)).date()
+        in_progress = ER.week_window(None).start.date().isoformat()
+        later_in_week = (ER.week_window(None).start.date() + timedelta(days=3)).isoformat()
+        future = (ER.week_window(None).start.date() + timedelta(days=21)).isoformat()
+        target = f"week={latest.isoformat()}"
+        for raw in (in_progress, later_in_week, future):
+            res = self.client.get(self.url(raw))
+            self.assertEqual(res.status_code, 302, raw)
+            self.assertIn(target, res.headers.get("Location") or "")
+        stayed = self.client.get(self.url(latest.isoformat()), follow_redirects=False)
+        self.assertEqual(stayed.status_code, 200)
+        html = stayed.get_data(as_text=True)
+        self.assertIn(ER.week_window(latest).label, html)
+        self.assertNotIn("Next week →", html)
 
     def test_default_week_is_the_latest_completed_toronto_week(self) -> None:
         """No ?week= opens last week, and Next week is disabled there."""

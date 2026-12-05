@@ -5018,6 +5018,16 @@ def register_teacher(app, school, shared):
         latest = _latest_completed_week_start()
         if week is None:
             week = latest.isoformat()
+        elif week_window(week).start.date() > latest:
+            # In-progress and future weeks would look empty; send the
+            # teacher to the latest completed week instead.
+            return redirect(
+                url_for(
+                    "staff_weekly_report_page",
+                    class_id=class_id,
+                    week=latest.isoformat(),
+                )
+            )
         try:
             reports = weekly_report_for_class(school, class_id, week=week)
         except WeeklyReportUnavailable:
