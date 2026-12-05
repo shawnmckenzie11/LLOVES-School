@@ -1957,6 +1957,9 @@ function applyHideKey() {
   $("live-question-list")?.classList.toggle("is-key-hidden", on);
   const btn = $("live-hide-key-btn");
   if (btn) btn.setAttribute("aria-pressed", on ? "true" : "false");
+  if (typeof document.dispatchEvent === "function") {
+    document.dispatchEvent(new CustomEvent("lloves:hide-key", { detail: { on } }));
+  }
 }
 
 $("live-hide-key-btn")?.addEventListener("click", () => {
@@ -5814,6 +5817,21 @@ function settleTeacherDeckFollowUp(payload) {
  * POST one module-bank MC import and paint the content panel at once.
  * @param {Record<string, unknown>} item
  */
+/**
+ * After Import from bank closes, move focus to the new question card.
+ * @param {any} payload
+ */
+function focusImportedQuestionCard(payload) {
+  const token = String(payload?.placement?.item?.id || payload?.placement?.item_id || "").trim();
+  if (!token) return;
+  const host = $("live-question-list");
+  const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(token) : token;
+  const card = host?.querySelector(`.live-question-card[data-question-id="${escaped}"]`);
+  if (!(card instanceof HTMLElement)) return;
+  if (!card.hasAttribute("tabindex")) card.tabIndex = -1;
+  card.focus();
+}
+
 async function importLiveMcFromBank(item) {
   const module = String(teacherState.live_module || "M1").toUpperCase();
   const slot = String(teacherState.live_slot || "C1").toUpperCase();
@@ -5837,6 +5855,11 @@ async function importLiveMcFromBank(item) {
   paintLiveQuestionCards();
   paintQuestionArtifact();
   settleTeacherDeckFollowUp(payload);
+  if (typeof queueMicrotask === "function") {
+    queueMicrotask(() => focusImportedQuestionCard(payload));
+  } else if (typeof setTimeout === "function") {
+    setTimeout(() => focusImportedQuestionCard(payload), 0);
+  }
 }
 
 /**
