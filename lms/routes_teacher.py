@@ -6203,6 +6203,8 @@ def register_teacher(app, school, shared):
             school.delete_student_live_result_snapshots(class_id, [student_id])
             school.delete_avatar_reward_grants(class_id, [student_id])
             school.delete_celebration_period_winners(class_id, [student_id])
+            # MCK-627: team picks on the push tape go with the student.
+            school.purge_group_state_news(class_id)
             # MCK-116 MED-2: a reused id must not inherit the Shoutout.
             forget_featured_students(school, class_id, [student_id])
             dash["class"] = school.enrich_class(dash["class"])

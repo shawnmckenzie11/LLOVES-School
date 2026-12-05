@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 from routes_common import LaneBlueprint
 from app import (
+    stamp_parts_text,
     BoardOpRejected,
     BoardSessionClosed,
     C2_TRANSFORM_MEDIA_URL,
@@ -73,6 +74,7 @@ from app import (
     emit_answer_landed,
     emit_session_news,
     epoch_ms,
+    emit_group_tap_news,
     events_for_teacher_patch,
     explicit_visit_token_from_request,
     flag_work_event,
@@ -2504,6 +2506,7 @@ def register_live(app, school, shared):
                     poll_student,
                     request.args.get("tally_touch"),
                     request.args.get("engagement_rev"),
+                    parts=request.args.get("parts"),
                 )
             if unchanged is not None:
                 if unchanged.get("status") == "ended" and not unchanged.get(
@@ -2541,15 +2544,19 @@ def register_live(app, school, shared):
                     }
                 )
                 return reply
+            # MCK-627: newest postcard id, read before the build. The phone
+            # skips replayed postcards at or below it.
+            news_tip = _news_tip(live_session_id) if poll_student is not None else 0
             # MCK-155 gate MED-4: take the stamp BEFORE the build. A write
             # that lands while the payload is being built then leaves the
             # client holding an older stamp, so its next poll rebuilds
             # (one extra build at worst) instead of matching a newer stamp
             # on a stale payload and answering ``unchanged`` for ~20 s.
             with live_trace_span("live.state", "live.state.stamp"):
-                stamp = school.live_student_poll_stamp(
+                segments = school.live_student_poll_stamp_segments(
                     live_session_id, int(class_id), poll_student
                 )
+                stamp = segments.combined
             with live_trace_span("live.state", "live.state.build"):
                 payload = school.assemble_student_live_payload(
                     live_session_id,
@@ -2566,6 +2573,11 @@ def register_live(app, school, shared):
                 )
             payload["display_time"] = school.live_session_display_time(int(class_id))
             payload["stamp"] = stamp
+            if poll_student is not None:
+                # MCK-627: this student's own parts. A guest would get the
+                # class-wide group and self tokens, which never leave.
+                payload["stamp_parts"] = stamp_parts_text(segments)
+                payload["news_tip"] = news_tip
             payload["state_seq"] = int(
                 (payload.get("teacher_state") or {}).get("state_seq") or 0
             )
@@ -3146,6 +3158,42 @@ def register_live(app, school, shared):
         body = school.alias_student_prompt_reply(prompt_id, body)
         return jsonify(body)
 
+    def _individual_item(session_id: int, live_item_id: int) -> bool:
+        """MCK-627: whether one lifecycle row is an individual question."""
+        try:
+            row = school.get_live_session_item(int(session_id), int(live_item_id), sync="skip")
+        except (KeyError, ValueError):
+            return False
+        return str((row or {}).get("response_mode") or "individual") == "individual"
+
+    def _class_chain_if(session_row: Any, enabled: bool):
+        """``class_push_chain`` for this session, or a no-op."""
+        from contextlib import nullcontext
+
+        from live_push_state import class_push_chain
+
+        if not enabled or not isinstance(session_row, dict) or not session_row.get("class_id"):
+            return nullcontext()
+        return class_push_chain(school, int(session_row["id"]), int(session_row["class_id"]))
+
+    def _news_tip(live_session_id: int) -> int:
+        """Newest postcard id for this session; 0 when the tape is unreadable."""
+        from live_news_wire import log_for
+
+        try:
+            return log_for(school.data_dir).tip(int(live_session_id))
+        except Exception:  # noqa: BLE001 - the phone then trusts no replay
+            return 0
+
+    def _group_part_before_tap(ctx: dict[str, Any], student_id: int) -> str:
+        """MCK-627: the tapper's stamp group part before a team write."""
+        try:
+            return school.live_student_poll_stamp_segments(
+                int(ctx["live_session_id"]), int(ctx["class_id"]), int(student_id)
+            ).group_part
+        except Exception:  # noqa: BLE001 - no chain; phones rebuild instead
+            return ""
+
     @bp.route(
         "/api/student/live-items/<int:live_item_id>/vote",
         methods=["POST"],
@@ -3333,6 +3381,7 @@ def register_live(app, school, shared):
         if ident is None or ctx is None or ident[2] in (None, ""):
             return jsonify({"ok": False, "error": "Roster student required"}), 403
         body = request.get_json(silent=True) or {}
+        prev_group = _group_part_before_tap(ctx, int(ident[2]))
         try:
             card = school.submit_group_mc_pick(
                 int(ctx["live_session_id"]),
@@ -3342,14 +3391,16 @@ def register_live(app, school, shared):
             )
         except (KeyError, ValueError) as exc:
             return _json_error(exc)
-        emit_answer_landed(
+        extras = emit_group_tap_news(
             school,
             int(ctx["live_session_id"]),
+            class_id=int(ctx["class_id"]),
+            item_id=int(live_item_id),
             student_id=int(ident[2]),
             team_id=card.get("team_id") if isinstance(card, dict) else None,
-            scope="group",
+            prev_group=prev_group,
         )
-        return jsonify({"ok": True, "ack": True, "group_submit": card})
+        return jsonify({"ok": True, "ack": True, "group_submit": card, **extras})
 
     @bp.route(
         "/api/student/live-items/<int:live_item_id>/rank-turn",
@@ -3367,6 +3418,7 @@ def register_live(app, school, shared):
         if ident is None or ctx is None or ident[2] in (None, ""):
             return jsonify({"ok": False, "error": "Roster student required"}), 403
         body = request.get_json(silent=True) or {}
+        prev_group = _group_part_before_tap(ctx, int(ident[2]))
         try:
             card = school.rank_turn_place(
                 int(ctx["live_session_id"]),
@@ -3381,14 +3433,16 @@ def register_live(app, school, shared):
             ), 409
         except (KeyError, ValueError) as exc:
             return _json_error(exc)
-        emit_answer_landed(
+        extras = emit_group_tap_news(
             school,
             int(ctx["live_session_id"]),
+            class_id=int(ctx["class_id"]),
+            item_id=int(live_item_id),
             student_id=int(ident[2]),
             team_id=card.get("team_id") if isinstance(card, dict) else None,
-            scope="group",
+            prev_group=prev_group,
         )
-        return jsonify({"ok": True, "ack": True, "group_submit": card})
+        return jsonify({"ok": True, "ack": True, "group_submit": card, **extras})
 
     @bp.route(
         "/api/student/live-items/<int:live_item_id>/rank-check",
@@ -4820,20 +4874,29 @@ def register_live(app, school, shared):
             before_state = school.live_session_teacher_state_payload(session_id)
         except KeyError:
             before_state = None
-        try:
-            state = school.set_live_session_teacher_state(session_id, **kwargs)
-        except SavedClassReplaceNotConfirmed as exc:
-            return (
-                jsonify({"ok": False, "error": str(exc), "needs_confirm": True}),
-                409,
-            )
-        except (KeyError, ValueError) as exc:
-            return _json_error(exc)
-        emit_session_news(
-            school,
-            session_id,
-            events_for_teacher_patch(before_state, state),
+        # MCK-627: a whole-surface show/hide alone paints in place, so its
+        # postcard carries the class stamp part and phones skip a rebuild.
+        surface_only = (
+            set(kwargs) == {"student_view"}
+            and isinstance(kwargs["student_view"], dict)
+            and bool(kwargs["student_view"])
+            and set(kwargs["student_view"]) <= {"questions", "canvas"}
         )
+        with _class_chain_if(session_row, surface_only):
+            try:
+                state = school.set_live_session_teacher_state(session_id, **kwargs)
+            except SavedClassReplaceNotConfirmed as exc:
+                return (
+                    jsonify({"ok": False, "error": str(exc), "needs_confirm": True}),
+                    409,
+                )
+            except (KeyError, ValueError) as exc:
+                return _json_error(exc)
+            emit_session_news(
+                school,
+                session_id,
+                events_for_teacher_patch(before_state, state),
+            )
         payload = {
             "ok": True,
             "teacher_state": school.staff_teacher_state_view(session_id),
@@ -5175,6 +5238,42 @@ def register_live(app, school, shared):
                     ),
                 }
             ), 400
+        # MCK-627: only Minimize paints exactly what /state would. Close,
+        # Show answer and order can bring results the phone does not hold,
+        # so those postcards carry no class part and phones rebuild.
+        minimize_only = has_minimized and not (
+            has_results
+            or has_publish
+            or has_response
+            or has_rank_mode
+            or has_race
+            or has_show_answer
+            or has_results_order
+        )
+        with _class_chain_if(_row, minimize_only and _individual_item(session_id, live_item_id)):
+            return _live_item_settings_write(
+                session_id, live_item_id, body,
+                has_results=has_results, has_publish=has_publish,
+                has_response=has_response, has_rank_mode=has_rank_mode,
+                has_race=has_race, has_show_answer=has_show_answer,
+                has_results_order=has_results_order, has_minimized=has_minimized,
+            )
+
+    def _live_item_settings_write(
+        session_id: int,
+        live_item_id: int,
+        body: dict[str, Any],
+        *,
+        has_results: bool,
+        has_publish: bool,
+        has_response: bool,
+        has_rank_mode: bool,
+        has_race: bool,
+        has_show_answer: bool,
+        has_results_order: bool,
+        has_minimized: bool,
+    ):
+        """Write one item's settings and push the class-wide view postcard."""
         try:
             item = school.update_live_session_item_settings(
                 session_id,

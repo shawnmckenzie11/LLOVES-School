@@ -623,6 +623,12 @@ _PHONE_LIGHT = frozenset(
 )
 
 
+#: MCK-627: kinds a /state snapshot covers (live_push_apply.js SNAPSHOT_KINDS).
+_SNAPSHOT_KINDS = frozenset(_PHONE_LIGHT - {"flag_work"} | {"group_state", "results_view", "surface_show"})
+#: The phone's PUSH_VALVE_MS: a phone that only swapped parts rebuilds once.
+PUSH_VALVE_S = 180.0
+
+
 def _group_postcard(raw: str) -> bool:
     """True for a group ``response_landed`` that names one team.
 
@@ -999,8 +1005,13 @@ def start_phone_threads(
         params: dict[str, Any] = {}
         if st.get("seq") is not None:
             params["seq"] = st["seq"]
-        if st.get("stamp"):
+        valve = bool(st.get("swapped")) and time.monotonic() - float(st.get("full_at") or 0) >= PUSH_VALVE_S
+        if st.get("stamp") and not valve:
             params["stamp"] = st["stamp"]
+            if st.get("parts"):
+                params["parts"] = ".".join(st["parts"])
+        if valve:
+            rec.add("student_valve", 200, 0.0, scope=str(sid))
         prior_ch = str(st.get("prefetch_ch") or "").strip()
         if prior_ch:
             params["prefetch_ch"] = prior_ch
@@ -1022,6 +1033,9 @@ def start_phone_threads(
         if not isinstance(body, dict):
             rec.add("student_state_error", rv.status_code, ms)
             return
+        st["news_tip"] = max(int(st.get("news_tip") or 0), int(body.get("news_tip") or 0))
+        if body.get("stamp_parts"):
+            st["parts"] = str(body["stamp_parts"]).split(".")
         if body.get("unchanged"):
             rec.add("student_state_unchanged", rv.status_code, ms)
             st["quiet"] = int(st.get("quiet", 0)) + 1
@@ -1031,6 +1045,8 @@ def start_phone_threads(
             rec.add("student_state_shed", rv.status_code, ms)
             return
         rec.add("student_state_build", rv.status_code, ms, scope=str(sid))
+        st["swapped"] = False
+        st["full_at"] = time.monotonic()
         st["quiet"] = 0
         st["state_ok_at"] = time.monotonic()
         if st.get("cause") == "team":
@@ -1086,6 +1102,41 @@ def start_phone_threads(
                     )
                     return
 
+    def _swap(st: dict[str, Any], part: int, pair: Any) -> bool:
+        """Swap one stamp part from a push, as live_push_apply.js does.
+
+        Returns:
+            False only for a gap (the phone missed a postcard).
+        """
+        parts = st.get("parts")
+        if not isinstance(pair, dict) or not parts:
+            return True
+        if parts[part] == pair.get("next"):
+            return True
+        if parts[part] != pair.get("prev"):
+            return False
+        parts[part] = str(pair.get("next"))
+        st["swapped"] = True
+        return True
+
+    def _apply_push(st: dict[str, Any], etype: str, raw: str) -> None:
+        """Paint a postcard without /state; one jittered /state on a gap."""
+        try:
+            body = json.loads(raw)
+        except (TypeError, ValueError):
+            body = {}
+        if etype == "group_state":
+            started = (state.get("tap_at") or {}).get(int(st.get("team") or 0))
+            if started:
+                rec.add("push_to_screen", 200, (time.monotonic() - started) * 1000, scope=str(sid))
+            ok = _swap(st, 1, body.get("stamp_group"))
+        else:
+            ok = _swap(st, 0, body.get("stamp_class"))
+        if not ok and not st.get("want"):
+            rec.add("student_push_gap", 200, 0.0, scope=str(sid))
+            st["want"] = True
+            st["want_at"] = time.monotonic() + 0.04
+
     def phone_stream(st: dict[str, Any]) -> None:
         """Hold SSE and arm a debounced ``/state`` on each light postcard."""
         sess = student_session(st)
@@ -1123,8 +1174,15 @@ def start_phone_threads(
                             # stay inside this loop; a handler after the
                             # read never sees the event, and every phone
                             # then falls back together.
-                            if etype == "google_slide" and data:
+                            if etype in _SNAPSHOT_KINDS and last and int(last) <= int(st.get("news_tip") or 0):
+                                pass  # MCK-627: a replay this phone's /state holds
+                            elif etype == "google_slide" and data:
                                 _fetch_slide_image(sess, data)
+                            elif etype in ("group_state", "results_view", "surface_show"):
+                                _apply_push(st, etype, data)
+                            elif etype == "hello" and '"resync": 1' in data.replace('"resync":1', '"resync": 1'):
+                                st["want"] = True
+                                st["want_at"] = time.monotonic() + 0.04
                             elif etype in _PHONE_LIGHT:
                                 if etype != "response_landed" or not _group_postcard(data):
                                     st["want_class"] = True
@@ -1260,6 +1318,7 @@ def start_phone_threads(
                 chosen = members[cursor % len(members)]
                 cursor += 1
             opt = random.choice(item["options"])
+            state.setdefault("tap_at", {})[team_index] = time.monotonic()
             rv = call(
                 student_session(chosen),
                 "rank_turn",
@@ -1268,7 +1327,14 @@ def start_phone_threads(
                 json={"option_id": opt},
             )
             if rv is not None and rv.status_code == 200:
-                chosen["resync_at"] = time.monotonic() + 1.2
+                # MCK-627: the reply carries the team's stamp part; a phone
+                # that holds the part it replaces needs no resync.
+                try:
+                    reply = rv.json()
+                except ValueError:
+                    reply = {}
+                if not _swap(chosen, 1, reply.get("stamp_group")):
+                    chosen["resync_at"] = time.monotonic() + 1.2
 
     def _fetch_slide_image(sess: Any, raw: str) -> None:
         """GET one shared slide image. A slide postcard does not fetch ``/state``."""
@@ -1767,6 +1833,20 @@ def summarize(
         summary["static_p95_ms"] = round(pct(static_ms, 95), 1)
         summary["staff_class_p95_ms"] = (kinds.get("staff_class_page") or {}).get("p95_ms", 0)
         summary["group_pick_200"] = int((kinds.get("group_pick", {}).get("status") or {}).get("200") or 0)
+        # MCK-627: full builds per student or teacher action, and how often
+        # each phone talks to the server.
+        actions = taps + summary["group_pick_200"] + sum(
+            int((kinds.get(k, {}).get("status") or {}).get("200") or 0)
+            for k in ("publish", "close_item", "teacher_state")
+        )
+        summary["builds_per_interaction"] = None if not actions else round(builds / actions, 2)
+        summary["valve_builds"] = int(kinds.get("student_valve", {}).get("n") or 0)
+        summary["group_state_applied"] = int(kinds.get("push_to_screen", {}).get("n") or 0)
+        students = int((meta or {}).get("students_total") or 0)
+        phone_kinds = {k for k in kinds if k.startswith(("student_", "sse", "heartbeat", "rank_turn", "group_"))}
+        phone_reqs = sum(int(kinds[k]["n"]) for k in phone_kinds)
+        if students and minutes:
+            summary["req_per_phone_min"] = round(phone_reqs / students / float(minutes), 2)
     if meta:
         summary.update(meta)
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -1793,6 +1873,10 @@ def summarize(
         "static_p95_ms",
         "staff_class_p95_ms",
         "group_pick_200",
+        "builds_per_interaction",
+        "req_per_phone_min",
+        "valve_builds",
+        "group_state_applied",
         "cpu_quota",
         "code_root",
     ):

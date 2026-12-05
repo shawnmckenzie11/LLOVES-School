@@ -186,11 +186,17 @@ class ClosePushTests(unittest.TestCase):
         handler = portal.split('event.type === "results_view"')[1].split(
             'event.type === "surface_show"'
         )[0]
-        self.assertIn("applyResultsView(event)", handler)
+        self.assertIn("applyResultsViewPush(event)", handler)
         self.assertIn("return;", handler)
         self.assertIn("promoteStudentItemToClosed", portal)
         self.assertNotIn("void tick()", handler)
         self.assertNotIn("scheduleNewsState()", handler)
+        # MCK-627: the close paints first. Only a reveal of this phone's own
+        # score waits for one /state (the server scores, never the phone).
+        push = portal.split("function applyResultsViewPush(event)")[1].split("\nfunction ")[0]
+        waits = push.split("revealWaitsForServerScore(row, event)")[1].split("return;")[0]
+        self.assertLess(waits.index("applyResultsView("), waits.index("scheduleNewsState()"))
+        self.assertIn("applyResultsView(event)", push)
 
 
 if __name__ == "__main__":

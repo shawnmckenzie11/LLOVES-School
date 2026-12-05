@@ -42,7 +42,7 @@ def _old_stamp(f: dict[str, Any]) -> str:
         f"{f['mvp']}:"
         f"{f['media']}:"
         f"{f['placement']}:"
-        f"{f['slides_json']}:{f['presence']}"
+        f"{f['slides_json']}:{f['student_view']}:{f['presence']}"
     )
 
 
@@ -58,7 +58,9 @@ class StampFieldLayoutTests(unittest.TestCase):
         ]
         self.assertEqual(sorted(named), sorted(_POLL_STAMP_FIELDS))
         self.assertEqual(len(named), len(set(named)))
-        self.assertEqual(len(_POLL_STAMP_FIELDS), 25)
+        self.assertEqual(len(_POLL_STAMP_FIELDS), 26)
+        # MCK-627: show/hide is class-wide, so a hide rebuilds every phone.
+        self.assertIn("student_view", _POLL_STAMP_CLASS_FIELDS)
 
     def test_end_and_celebrate_are_class_wide(self) -> None:
         for name in ("seq", "status", "celebrate"):

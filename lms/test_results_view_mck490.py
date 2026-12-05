@@ -376,10 +376,13 @@ class ResultsViewTests(unittest.TestCase):
         handler = portal.split('event.type === "results_view"')[1].split(
             'event.type === "surface_show"'
         )[0]
-        self.assertIn("applyResultsView(event)", handler)
+        # MCK-627: the branch hands off to applyResultsViewPush, which
+        # paints in place (a reveal of the phone's own score waits for /state).
+        self.assertIn("applyResultsViewPush(event)", handler)
         self.assertIn("return;", handler)
         self.assertNotIn("void tick()", handler)
         self.assertNotIn("scheduleNewsState()", handler)
+        self.assertIn("applyResultsView(event)", portal.split("function applyResultsViewPush(event)")[1])
 
     def test_teacher_bars_move_before_close(self) -> None:
         """The light poll carries bar counts while the question is still open."""

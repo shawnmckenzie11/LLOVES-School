@@ -178,6 +178,7 @@ const LIGHT_TYPES = new Set([
   "results_view",
   "google_slide",
   "engagement_self",
+  "group_state",
 ]);
 
 /**
@@ -228,7 +229,8 @@ export function newsPaintsImmediately(event) {
     type === "google_slide" ||
     type === "surface_show" ||
     type === "results_view" ||
-    type === "engagement_self"
+    type === "engagement_self" ||
+    type === "group_state"
   ) {
     return true;
   }
@@ -327,6 +329,9 @@ export function connectLiveNewsWire(sessionId, handlers) {
       return;
     }
     if (!event || typeof event !== "object") return;
+    // MCK-627: the SSE id, so a phone can skip a replay its /state holds.
+    const newsId = Number(message.lastEventId) || 0;
+    if (newsId && event.type !== "hello" && event.type !== "ping") event.news_id = newsId;
     if (newsSkipsReload(event)) {
       pending = null;
       if (debounce) window.clearTimeout(debounce);
@@ -377,6 +382,7 @@ export function connectLiveNewsWire(sessionId, handlers) {
       "results_view",
       "google_slide",
       "engagement_self",
+      "group_state",
       "busy",
       "ping",
     ];
