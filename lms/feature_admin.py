@@ -32,6 +32,7 @@ ROW_PLAN_DIFF_KEYS: tuple[str, ...] = (
     "group_draw",
     "portfolio_gdoc",
     "news_wire_extras",
+    "weekly_engagement_report",
 )
 
 # Admin-facing labels (Plans tab + chips). Wonder-final where noted in MCK-540.
@@ -54,6 +55,7 @@ ADMIN_FEATURE_LABELS: dict[str, str] = {
     "group_draw": "Group draw",
     "portfolio_gdoc": "Portfolio to Google Doc",
     "news_wire_extras": "News wire extras",
+    "weekly_engagement_report": "Weekly engagement report",
 }
 
 

@@ -692,6 +692,59 @@ def run_graded_cell_participation_delta(
     return delta
 
 
+def official_run_participation(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    student_id: int,
+    *,
+    cells: dict[tuple[int, str], dict[str, Any]] | None = None,
+    questions: list[dict[str, Any]] | None = None,
+) -> tuple[float, int]:
+    """Official participation (earned, offered) for one student on one run.
+
+    This is the same number Explore shows: the in-class chip when a live
+    session exists, otherwise the weekly-report totals, plus teacher cell
+    edits from :func:`read_run_cells`. Vote and win bonuses are in earned.
+    The offered denominator is not increased by a bonus.
+
+    Args:
+        school: Open school database.
+        class_id: Game-show ``classes.id``.
+        run_key: Participation run key.
+        student_id: Roster id.
+        cells: ``read_run_cells`` output, when the caller already has it.
+        questions: ``run_questions`` output, when the caller already has it.
+
+    Returns:
+        ``(earned, offered)``. Earned is never negative.
+    """
+    qs = questions if questions is not None else run_questions(school, class_id, run_key)
+    sid = int(student_id)
+    if cells is None:
+        cells = read_run_cells(
+            school, class_id, run_key, student_ids=[sid], questions=qs
+        )
+    cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
+    chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
+    if chip_totals is not None:
+        earned, offered = chip_totals
+        return max(0.0, float(earned) + cell_delta), int(offered)
+    report = run_report_participation_totals(school, class_id, run_key, sid)
+    if report is not None:
+        return max(0.0, float(report[0]) + cell_delta), int(report[1])
+    part_n = 0.0
+    part_of = 0
+    for q in qs:
+        if int(q.get("weight") or 0) <= 0:
+            continue
+        part_of += int(q["weight"])
+        cell = cells.get((sid, str(q.get("question_key") or "")))
+        if cell is not None:
+            part_n += int(q["weight"]) * int(cell["adjusted"]["participated"])
+    return max(0.0, float(part_n)), int(part_of)
+
+
 def run_students(school: Any, class_id: int, run_key: str) -> list[dict[str, Any]]:
     """Students in the grid: present or answered, minus test students, sorted by name."""
     from participation_real_students import exclude_participation_answer_student_ids
@@ -763,28 +816,12 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                     "board_key": board,
                 }
             )
-        cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
-        chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
-        if chip_totals is not None:
-            earned, offered = chip_totals
-            # Explore = chip at End (in-class board credit included)
-            # + teacher cell edits. Post-class board credit stays on
-            # the course column and is not added here.
-            part_n = float(earned) + cell_delta
-            part_of = int(offered)
-        else:
-            report = run_report_participation_totals(school, class_id, run_key, sid)
-            if report is not None:
-                part_n = float(report[0]) + cell_delta
-                part_of = int(report[1])
-            else:
-                part_n = part_of = 0.0
-                for q in qs:
-                    cell = cells[(sid, q["question_key"])]
-                    if q["weight"] > 0:
-                        part_of += q["weight"]
-                        part_n += q["weight"] * int(cell["adjusted"]["participated"])
-        part_n = max(0.0, float(part_n))
+        # Explore = official_run_participation (chip or report totals
+        # + teacher cell edits). Post-class board credit stays on the
+        # course column and is not added here.
+        part_n, part_of = official_run_participation(
+            school, class_id, run_key, sid, cells=cells, questions=qs
+        )
         rows.append(
             {
                 **student,
