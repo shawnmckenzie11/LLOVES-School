@@ -359,18 +359,25 @@ class Mck628InvalidationTests(Mck628Base):
         after = self._state(self.student_ids[0])
         row = next(r for r in after["live_items"] if int(r["id"]) == int(published["id"]))
         self.assertEqual(row["status"], "closed")
+        old_key = tuple(before[0]["key"])
         keys = {tuple(s["key"]) for s in shared_cache_stats()}
-        self.assertNotIn(tuple(before[0]["key"]), keys - {tuple(before[0]["key"])})
+        self.assertIn(old_key, keys, "peer write left this worker's old entry")
         self.assertEqual(len(keys), 2, "new key, not a reused one")
 
     def test_class_items_byte_identical_across_worker_objects(self) -> None:
+        """Two worker objects store and thaw the same class_items bytes."""
         self._class()
         self._publish("q-one", "individual")
         self._publish("q-two", "group_submit")
         peer = self._peer_worker()
-        mine = self.school.student_class_items(self.session_id)
-        theirs = peer.student_class_items(self.session_id)
-        self.assertEqual(_canonical(mine), _canonical(theirs))
+        self._state(self.student_ids[0])
+        mine = _canonical(self._cached_class_items())
+        clear_student_shared_cache()
+        peer.assemble_student_live_payload(
+            self.session_id, self.class_id, int(self.student_ids[0])
+        )
+        theirs = _canonical(self._cached_class_items())
+        self.assertEqual(mine, theirs)
 
     def test_close_after_a_cached_build_reaches_the_next_build(self) -> None:
         """Sibling of MCK-594's close test: a close never serves the pre-close rows."""
@@ -594,10 +601,19 @@ class Mck628TenClassCacheTests(unittest.TestCase):
 
     def test_ten_classes_do_not_thrash_the_shared_cache(self) -> None:
         """Round-robin over 10 classes, two live keys each inside the TTL: all hit."""
-        bundle = {"class_items": {"rows": [{"row": {"id": 1}}]}}
+        # Sized like a real 2-question class_items entry (~5 KiB), not a stub.
+        bundle = {
+            "class_items": {
+                "rows": [{"row": {"id": i, "stem": "x" * 2000}} for i in range(2)]
+            }
+        }
         keys = [self._key(c, v) for v in (1, 2) for c in range(10)]
         for key in keys:
             put_student_shared_slices(key, bundle)
+        stats = shared_cache_stats()
+        self.assertEqual(len(stats), 20)
+        total = sum(s["entry_bytes"] for s in stats)
+        self.assertLessEqual(total, cache.SHARED_CACHE_MAX_BYTES, total)
         for _round in range(3):
             for key in keys:
                 self.assertIsNotNone(get_student_shared_slices(key)[0], key)

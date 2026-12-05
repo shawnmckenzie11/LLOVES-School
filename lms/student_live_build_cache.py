@@ -55,8 +55,9 @@ def _bump_memo_gen() -> int:
 #: Entries per worker. MCK-628: sized for 10 classes; one class can hold a
 #: few keys inside the TTL while its stamp moves (>= 2 x classes + margin).
 SHARED_CACHE_MAX = 32
-#: Byte cap per worker (json size of the entries), for the 1 GB machine.
-SHARED_CACHE_MAX_BYTES = 16 * 1024 * 1024
+#: JSON-byte cap per worker. Thawed entries sit at about 2.4x this, so 6 MiB
+#: is about 14 MiB resident (~43 MiB across 3 workers on the 1 GB VM).
+SHARED_CACHE_MAX_BYTES = 6 * 1024 * 1024
 SHARED_CACHE_TTL_S = 1.0
 
 _cache_lock = threading.Lock()
