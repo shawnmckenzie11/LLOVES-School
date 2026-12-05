@@ -148,12 +148,12 @@ class GroupMcFooterTests(unittest.TestCase):
         self.assertIn(">Reveal</button>", reveal)
 
     def test_student_minimize_label_matches_individual_mc(self) -> None:
-        """Closed group MC cards keep the student × with aria-label Minimize."""
+        """Open and closed cards keep the student × with aria-label Minimize."""
 
         portal = (LMS_DIR / "static" / "student-portal.js").read_text(encoding="utf-8")
         card = portal.split("const minimizeControl =")[1].split("const layout =")[0]
         self.assertIn('aria-label="Minimize"', card)
-        self.assertIn('status === "closed"', card)
+        self.assertNotIn('status === "closed"', card)
         self.assertNotIn("groupSubmit", card)
 
     def test_group_mc_close_and_minimize_match_individual_lifecycle(self) -> None:

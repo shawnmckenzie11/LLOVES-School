@@ -312,7 +312,7 @@ class AlwaysSavedQuestionTests(unittest.TestCase):
     "node + Chrome + playwright-core are required",
 )
 class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
-    """Closing each question type with × parks a right-panel card."""
+    """Closing each question type with × tucks it into the Answered questions list."""
 
     def test_each_question_type_stays_after_close_and_leaving_the_page(self) -> None:
         """Server coverage lives on the non-browser class."""
@@ -327,7 +327,7 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
         self.skipTest("covered by AlwaysSavedQuestionTests")
 
     def test_x_minimizes_each_question_type_and_keeps_the_card(self) -> None:
-        """Each published card docks, and popping one back still shows it."""
+        """Each published card tucks into the answered list, and a still-open row restores it."""
         from werkzeug.serving import make_server
 
         stems = []
@@ -338,12 +338,6 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
             if case["label"] == "team_draw":
                 stem = "Draw your team"
             stems.append(stem[:18])
-            if case["answer"]:
-                prompt = self.school._prompt_for_live_item(row)
-                self.school.submit_live_prompt_response(
-                    int(prompt["id"]), self.student_id, case["answer"]
-                )
-            self.school.close_live_session_item(self.session_id, int(row["id"]))
         live = self.school.get_live_session(self.session_id)
         with self.school._lock:
             self.school.conn.execute(
@@ -405,22 +399,17 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
         self.assertEqual(out["saveControl"], 0)
         self.assertEqual(out["missing"], [], out.get("stems"))
         self.assertEqual(out["opened"], len(stems))
-        self.assertEqual(out["chips"], len(stems))
+        self.assertEqual(out["stillOpen"], len(stems))
         self.assertEqual(out["openAfter"], 0)
-        self.assertEqual(str(out["badge"]).lower(), "results")
+        self.assertEqual(str(out["badge"]).lower(), "active")
         self.assertTrue(out["keptStem"])
 
     def test_minimized_question_stays_docked_after_reload(self) -> None:
-        """A minimized question stays a chip after reload, and pop keeps the score."""
+        """A minimized still-open question stays in the list after reload, and tapping restores it."""
         from werkzeug.serving import make_server
 
         case = QUESTION_CASES[0]
-        row = self._add(case["body"])
-        prompt = self.school._prompt_for_live_item(row)
-        self.school.submit_live_prompt_response(
-            int(prompt["id"]), self.student_id, case["answer"]
-        )
-        self.school.close_live_session_item(self.session_id, int(row["id"]))
+        self._add(case["body"])
         live = self.school.get_live_session(self.session_id)
         with self.school._lock:
             self.school.conn.execute(
@@ -479,10 +468,9 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
         self.assertTrue(lines, proc.stderr[-1500:])
         out = json.loads(lines[-1])
         self.assertEqual(out["errors"], [], out)
-        self.assertGreaterEqual(out["chipsAfterReload"], 1)
+        self.assertGreaterEqual(out["stillOpenAfterReload"], 1)
         self.assertEqual(out["openAfterReload"], 0)
-        self.assertTrue(out["showsAnswer"], out)
-        self.assertTrue(out["showsScore"], out)
+        self.assertTrue(out["showsChoice"], out)
 
     def _join_browser(self, student_id: int, label: str):
         """Sign a roster student in and return the client plus home path.
@@ -551,12 +539,7 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
         from werkzeug.serving import make_server
 
         case = QUESTION_CASES[0]
-        row = self._add(case["body"])
-        prompt = self.school._prompt_for_live_item(row)
-        self.school.submit_live_prompt_response(
-            int(prompt["id"]), self.student_id, case["answer"]
-        )
-        self.school.close_live_session_item(self.session_id, int(row["id"]))
+        self._add(case["body"])
         second_id = self.school.game._insert_student_row(
             self.class_id, last_display="", first_name="S2", codename="S2"
         )
@@ -582,7 +565,8 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
         self.assertGreaterEqual(out["firstStored"], 1)
         self.assertTrue(out["firstScoped"])
         self.assertGreaterEqual(out["openForSecond"], 1)
-        self.assertEqual(out["chipsForSecond"], 0)
+        self.assertEqual(out["stillOpenForSecond"], 0)
+        self.assertTrue(out["toggleHiddenForSecond"], out)
         self.assertGreaterEqual(out["keptStored"], 1)
         self.assertEqual(out["afterLogout"], 0)
 
@@ -594,11 +578,6 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
         row = self._add(case["body"])
         first_item = int(row["id"])
         first_session = int(self.session_id)
-        prompt = self.school._prompt_for_live_item(row)
-        self.school.submit_live_prompt_response(
-            int(prompt["id"]), self.student_id, case["answer"]
-        )
-        self.school.close_live_session_item(self.session_id, int(row["id"]))
         student, path = self._join_browser(self.student_id, "S1")
         handoff = Path(self.tmp.name) / "quit-handoff.json"
         self.server = make_server("127.0.0.1", 0, self.app, threaded=True)
@@ -675,11 +654,6 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
                 )
             self.assertIsNotNone(again)
             self.assertEqual(int(again["id"]), first_item)
-            prompt = self.school._prompt_for_live_item(again)
-            self.school.submit_live_prompt_response(
-                int(prompt["id"]), self.student_id, case["answer"]
-            )
-            self.school.close_live_session_item(self.session_id, int(again["id"]))
             _student, next_path = self._join_browser(self.student_id, "S1")
             handoff.write_text(
                 json.dumps({"phase": "ready", "path": next_path}),
@@ -697,7 +671,8 @@ class MinimizeQuestionBrowserTests(AlwaysSavedQuestionTests):
         self.assertGreaterEqual(checked["parkedStored"], 1)
         self.assertTrue(checked["parkedScoped"])
         self.assertGreaterEqual(checked["openCards"], 1)
-        self.assertEqual(checked["chips"], 0)
+        self.assertEqual(checked["stillOpen"], 0)
+        self.assertTrue(checked["toggleHidden"], checked)
         self.assertGreaterEqual(checked["stored"], 1)
 
 

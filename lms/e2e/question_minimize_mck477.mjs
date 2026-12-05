@@ -1,5 +1,5 @@
 /**
- * Click × on every open question card and expect a right-panel chip.
+ * Click × on every open question card and expect a still-open row in the Answered questions list.
  * mode "reload" minimizes one card, reloads, and checks it stays docked.
  * The config path is local and is not printed.
  */
@@ -75,36 +75,57 @@ async function closeDialogs(target) {
   });
 }
 
+const LIVE_CARD = ".student-live-card:not(.answered-minimize-fly)";
+
+async function expandAnsweredList(target) {
+  const toggle = target.locator("#answered-toggle");
+  await toggle.waitFor({ state: "visible", timeout: 5000 });
+  const expanded = await toggle.getAttribute("aria-expanded");
+  if (expanded !== "true") {
+    await toggle.click();
+  }
+  await target.locator("#answered-list").waitFor({ state: "visible", timeout: 5000 });
+}
+
+async function stillOpenRowCount(target) {
+  return target.locator("#answered-list .answered-list-item.is-open").count();
+}
+
+async function restoreFirstStillOpen(target) {
+  await expandAnsweredList(target);
+  await target.locator("#answered-list .answered-list-item.is-open .answered-list-row").first().click();
+  await target.locator(LIVE_CARD).first().waitFor({ timeout: 5000 });
+}
+
 await page.goto(`${cfg.base}${cfg.path}`, { waitUntil: "domcontentloaded" });
-await page.locator(".student-live-card").first().waitFor({ timeout: 15000 });
+await page.locator(LIVE_CARD).first().waitFor({ timeout: 15000 });
 await closeDialogs(page);
 
 if (cfg.mode === "reload") {
-  const card = page.locator(".student-live-card").first();
+  const card = page.locator(LIVE_CARD).first();
   await card.locator('[aria-label="Minimize"]').evaluate((button) => button.click());
-  await page.locator(".student-question-dock-chip.is-question").first().waitFor({ timeout: 5000 });
+  await page.locator("#answered-toggle").waitFor({ state: "visible", timeout: 5000 });
   await page.reload({ waitUntil: "domcontentloaded" });
   await closeDialogs(page);
-  await page.locator(".student-question-dock-chip.is-question").first().waitFor({ timeout: 15000 });
-  const openAfterReload = await page.locator(".student-live-card").count();
-  const chipsAfterReload = await page.locator(".student-question-dock-chip.is-question").count();
-  await page.locator(".student-question-dock-chip.is-question [data-undock-live-card]").first().evaluate((button) => button.click());
-  await page.locator(".student-live-card").first().waitFor({ timeout: 5000 });
-  const text = (await page.locator(".student-live-card").first().innerText()).replace(/\s+/g, " ");
+  await page.locator("#answered-toggle").waitFor({ state: "visible", timeout: 15000 });
+  const openAfterReload = await page.locator(LIVE_CARD).count();
+  await expandAnsweredList(page);
+  const stillOpenAfterReload = await stillOpenRowCount(page);
+  await restoreFirstStillOpen(page);
+  const text = (await page.locator(LIVE_CARD).first().innerText()).replace(/\s+/g, " ");
   await browser.close();
   console.log(JSON.stringify({
     errors,
     openAfterReload,
-    chipsAfterReload,
-    showsAnswer: text.includes("Red"),
-    showsScore: text.includes("100%"),
+    stillOpenAfterReload,
+    showsChoice: text.includes("Red"),
   }));
   process.exit(0);
 }
 
 if (cfg.mode === "second") {
   await page.locator('[aria-label="Minimize"]').first().evaluate((button) => button.click());
-  await page.locator(".student-question-dock-chip.is-question").first().waitFor({ timeout: 5000 });
+  await page.locator("#answered-toggle").waitFor({ state: "visible", timeout: 5000 });
   const first = await dockState(page);
   await context.clearCookies();
   const nextCookies = Object.entries(cfg.cookiesB).map(([name, value]) => ({
@@ -114,10 +135,15 @@ if (cfg.mode === "second") {
   }));
   await context.addCookies(nextCookies);
   await page.goto(`${cfg.base}${cfg.pathB}`, { waitUntil: "domcontentloaded" });
-  await page.locator(".student-live-card").first().waitFor({ timeout: 15000 });
+  await page.locator(LIVE_CARD).first().waitFor({ timeout: 15000 });
   await closeDialogs(page);
-  const openForSecond = await page.locator(".student-live-card").count();
-  const chipsForSecond = await page.locator(".student-question-dock-chip.is-question").count();
+  const openForSecond = await page.locator(LIVE_CARD).count();
+  const stillOpenForSecond = await stillOpenRowCount(page);
+  const toggleHiddenForSecond = await page.locator("#answered-toggle").evaluate((el) => {
+    if (!(el instanceof HTMLElement)) return true;
+    const host = el.closest("#me-answered-stack");
+    return Boolean(el.hidden || (host instanceof HTMLElement && host.hidden));
+  }).catch(() => true);
   const kept = await dockState(page);
   await page.goto(`${cfg.base}/logout`, { waitUntil: "domcontentloaded" });
   const afterLogout = await dockState(page);
@@ -127,7 +153,8 @@ if (cfg.mode === "second") {
     firstStored: first.stored,
     firstScoped: first.scoped,
     openForSecond,
-    chipsForSecond,
+    stillOpenForSecond,
+    toggleHiddenForSecond,
     keptStored: kept.stored,
     afterLogout: afterLogout.stored,
   }));
@@ -136,7 +163,7 @@ if (cfg.mode === "second") {
 
 if (cfg.mode === "quit-rerun") {
   await page.locator('[aria-label="Minimize"]').first().evaluate((button) => button.click());
-  await page.locator(".student-question-dock-chip.is-question").first().waitFor({ timeout: 5000 });
+  await page.locator("#answered-toggle").waitFor({ state: "visible", timeout: 5000 });
   const parked = await dockState(page);
   await page.goto(`${cfg.base}/static/lloves.css`, { waitUntil: "domcontentloaded" });
   writeFileSync(cfg.handoff, JSON.stringify({ phase: "parked" }));
@@ -151,11 +178,16 @@ if (cfg.mode === "quit-rerun") {
   }
   if (!nextPath) throw new Error("new run was not ready");
   await page.goto(`${cfg.base}${nextPath}`, { waitUntil: "domcontentloaded" });
-  await page.locator(".student-live-card").first().waitFor({ timeout: 15000 });
+  await page.locator(LIVE_CARD).first().waitFor({ timeout: 15000 });
   await closeDialogs(page);
   const after = await dockState(page);
-  const openCards = await page.locator(".student-live-card").count();
-  const chips = await page.locator(".student-question-dock-chip.is-question").count();
+  const openCards = await page.locator(LIVE_CARD).count();
+  const stillOpen = await stillOpenRowCount(page);
+  const toggleHidden = await page.locator("#answered-toggle").evaluate((el) => {
+    if (!(el instanceof HTMLElement)) return true;
+    const host = el.closest("#me-answered-stack");
+    return Boolean(el.hidden || (host instanceof HTMLElement && host.hidden));
+  }).catch(() => true);
   await browser.close();
   console.log(JSON.stringify({
     errors,
@@ -163,26 +195,28 @@ if (cfg.mode === "quit-rerun") {
     parkedScoped: parked.scoped,
     stored: after.stored,
     openCards,
-    chips,
+    stillOpen,
+    toggleHidden,
   }));
   process.exit(0);
 }
 
 const saveControl = await page.getByText("Save to card", { exact: true }).count();
-const opened = await page.locator(".student-live-card").count();
+const opened = await page.locator(LIVE_CARD).count();
 const stems = [];
 for (let i = 0; i < opened; i += 1) {
-  const card = page.locator(".student-live-card").first();
+  const card = page.locator(LIVE_CARD).first();
   const stem = (await card.locator("h2").innerText()).replace(/\s+/g, " ").trim();
   stems.push(stem.slice(0, 24));
   await card.locator('[aria-label="Minimize"]').evaluate((button) => button.click());
-  await page.locator(".student-question-dock-chip.is-question").nth(i).waitFor({ timeout: 5000 });
+  await page.locator("#answered-toggle").waitFor({ state: "visible", timeout: 5000 });
+  await expandAnsweredList(page);
+  await page.locator("#answered-list .answered-list-item.is-open").nth(i).waitFor({ timeout: 5000 });
 }
-const chips = await page.locator(".student-question-dock-chip.is-question").count();
-const openAfter = await page.locator(".student-live-card").count();
-await page.locator(".student-question-dock-chip.is-question [data-undock-live-card]").first().evaluate((button) => button.click());
-await page.locator(".student-live-card").first().waitFor({ timeout: 5000 });
-const restored = page.locator(".student-live-card").first();
+const stillOpen = await stillOpenRowCount(page);
+const openAfter = await page.locator(LIVE_CARD).count();
+await restoreFirstStillOpen(page);
+const restored = page.locator(LIVE_CARD).first();
 const badge = (await restored.locator(".student-live-card-status").innerText()).trim();
 const keptStem = (await restored.locator("h2").innerText()).replace(/\s+/g, " ").trim();
 await browser.close();
@@ -193,7 +227,7 @@ console.log(JSON.stringify({
   errors,
   saveControl,
   opened,
-  chips,
+  stillOpen,
   openAfter,
   badge,
   keptStem: keptStem.slice(0, 24),
