@@ -52,6 +52,7 @@ export function questionBoardTextPost(label) {
     const token = String(label.size).trim().toUpperCase();
     row.size = token === "S" || token === "M" || token === "L" ? token : Number(label.size) || 2;
   }
+  if (Array.isArray(label?.runs) && label.runs.length > 1) row.runs = label.runs;
   return row;
 }
 
@@ -131,18 +132,27 @@ function boardUrls(kind, id, token) {
 /**
  * Student board tools: Pen, Line, Text, and Equation in one left column.
  * Undo and Clear sit in a short corner row at phone width (MCK-532).
+ * @param {{includePicture?: boolean}} opts Solo boards show Insert image; team boards do not (MCK-611).
  * @returns {HTMLElement}
  */
-function toolBar() {
+export function buildQuestionBoardToolbarForTests(opts = {}) {
+  return toolBar(opts);
+}
+
+function toolBar(opts = {}) {
+  const includePicture = opts.includePicture !== false;
   const tools = document.createElement("div");
   tools.className = "live-canvas-toolbar-cluster";
+  const pictureBtn = includePicture
+    ? `<button type="button" data-tool="picture" class="wb-tool-picture" aria-pressed="false" aria-label="Insert image" title="Insert image">${WHITEBOARD_TOOL_SVG.picture}</button>`
+    : "";
   tools.innerHTML = [
     `<div class="live-canvas-toolbar live-canvas-toolbar-vertical" role="toolbar" aria-label="Whiteboard tools">`,
     `<button type="button" data-tool="pen" class="is-on" aria-pressed="true" aria-label="Pen" title="Pen">${WHITEBOARD_TOOL_SVG.pen}</button>`,
     `<button type="button" data-tool="line" aria-pressed="false" aria-label="Line" title="Line">${WHITEBOARD_TOOL_SVG.line}</button>`,
     `<button type="button" data-tool="text" aria-pressed="false" aria-label="Text" title="Text">${WHITEBOARD_TOOL_SVG.text}</button>`,
     `<button type="button" data-tool="equation" class="wb-tool-eq" aria-pressed="false" aria-label="Equation" title="Equation">${WHITEBOARD_TOOL_SVG.equation}</button>`,
-    `<button type="button" data-tool="picture" class="wb-tool-picture" aria-pressed="false" aria-label="Insert image" title="Insert image">${WHITEBOARD_TOOL_SVG.picture}</button>`,
+    pictureBtn,
     `</div>`,
     `<div class="live-canvas-toolbar live-canvas-toolbar-corner" role="toolbar" aria-label="Board actions">`,
     `<button type="button" data-tool="undo" aria-label="Undo" title="Undo" disabled>${WHITEBOARD_TOOL_SVG.undo}</button>`,
@@ -162,7 +172,12 @@ function wirePhonePictureOverflow(tools) {
   const vertical = tools.querySelector(".live-canvas-toolbar-vertical");
   const corner = tools.querySelector(".live-canvas-toolbar-corner");
   const picture = tools.querySelector('[data-tool="picture"]');
-  if (!(vertical instanceof HTMLElement) || !(corner instanceof HTMLElement) || !(picture instanceof HTMLButtonElement)) {
+  if (!(vertical instanceof HTMLElement) || !(corner instanceof HTMLElement)) {
+    return;
+  }
+  if (!(picture instanceof HTMLButtonElement)) {
+    const more = corner.querySelector('[data-tool="more"]');
+    if (more instanceof HTMLElement) more.hidden = true;
     return;
   }
   let more = corner.querySelector('[data-tool="more"]');
@@ -460,7 +475,7 @@ async function ensurePhoneBoard(slot, key, urls, options) {
   canvas.className = "student-canvas";
   canvas.setAttribute("aria-label", "Whiteboard");
   applyCanvasBoardBackground(canvas, slot.getAttribute("data-qboard-image") || "");
-  const tools = toolBar();
+  const tools = toolBar({ includePicture: !options.team });
   wirePhonePictureOverflow(tools);
   const busyOverlay = document.createElement("div");
   busyOverlay.className = "wb-board-busy";
@@ -625,6 +640,12 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         })
       ).then(async (res) => {
         const data = await res.json().catch(() => ({}));
+        const refusedPicture =
+          String(data.error || "") === "Pictures are not allowed on team boards.";
+        if (refusedPicture) {
+          board.setBoardImage?.(null, true);
+          showLine(root, String(data.error), "error");
+        }
         if (boardWriteRejected(res.status, data) || res.status === 409) {
           since = 0;
           ensureBoardPoll().kick(true);
@@ -916,6 +937,9 @@ async function ensurePhoneBoard(slot, key, urls, options) {
         const calm =
           message === "Your team just added a few pictures. Try again in a minute." ||
           message === "You just added a few pictures. Try again in a minute.";
+        if (message === "Pictures are not allowed on team boards.") {
+          board.setBoardImage?.(null, true);
+        }
         showLine(root, message, calm ? "notice" : "error");
         setBoardUploadBusy(true, "error");
         return;

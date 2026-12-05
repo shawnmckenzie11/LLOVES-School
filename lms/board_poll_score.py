@@ -382,14 +382,17 @@ def _credit_group_send_participation(school: Any, session_id: int, live_item_id:
         credited: list[int] = []
         for response in responses:
             team_id = int(response["team_id"])
-            members = member_ids_from_json(response["engagement_member_ids_json"])
-            if not members:
+            raw_members = response["engagement_member_ids_json"]
+            parsed_members = member_ids_from_json(raw_members)
+            if raw_members in (None, "") or not parsed_members:
                 skipped = school._skipped_ids_for_live_item(int(live_item_id))
                 members = [
                     mid
                     for mid in live_members.get(team_id, [])
                     if int(mid) not in skipped
                 ]
+            else:
+                members = parsed_members
             earned, possible = school._group_engagement_points(kind, stored, response)
             for mid in sorted({int(raw) for raw in members}):
                 cursor = school.conn.execute(
@@ -398,7 +401,12 @@ def _credit_group_send_participation(school: Any, session_id: int, live_item_id:
                         class_id, run_key, question_key, student_id,
                         earned, possible, source, recorded_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(class_id, run_key, question_key, student_id) DO NOTHING
+                    ON CONFLICT(class_id, run_key, question_key, student_id) DO UPDATE SET
+                        earned = excluded.earned,
+                        possible = excluded.possible,
+                        source = excluded.source,
+                        recorded_at = excluded.recorded_at
+                    WHERE excluded.earned > group_engagement.earned
                     """,
                     (
                         class_id,

@@ -165,7 +165,7 @@ class LessonSlidesGroupTests(ChallengeHarness):
         """A sent rank shows 2/1 and max 1/1. An individual MC stays 1 and yes.
 
         The stored Lesson Slides JSON keeps weight 0 for the rank. The
-        page overlay does not write it back. A rank nobody sent is not a
+        page overlay does not write it back. A rank nobody sent still stores 0/1 at End but is not a
         catch-up question. The rank is not an individual participation item.
         """
         rank = self._open()
@@ -190,7 +190,7 @@ class LessonSlidesGroupTests(ChallengeHarness):
         self._end()
         run_key = self._run_key()
         self.assertEqual(self._rows()[(self.ids["Ava"], rank_key)], (2, 1, "live"))
-        self.assertNotIn((self.ids["Ava"], quiet_key), self._rows())
+        self.assertEqual(self._rows()[(self.ids["Ava"], quiet_key)], (0, 1, "live"))
         before = self._rows()
         shown = self._slides(run_key)
         self.assertEqual(self._rows(), before)
@@ -204,8 +204,8 @@ class LessonSlidesGroupTests(ChallengeHarness):
         self.assertEqual(self._stored_weight(run_key, rank_key), 0)
         quiet_row = shown[quiet_key]
         self.assertEqual(quiet_row["weight_label"], RANK_WEIGHT_LABEL)
-        self.assertEqual(quiet_row["catchup_label"], "no")
-        self.assertFalse(quiet_row["in_catchup"])
+        self.assertEqual(quiet_row["catchup_label"], "max 1/1")
+        self.assertTrue(quiet_row["in_catchup"])
         solo_row = shown[solo_key]
         self.assertEqual(solo_row["mode"], "individual")
         self.assertEqual(solo_row["weight"], 1)

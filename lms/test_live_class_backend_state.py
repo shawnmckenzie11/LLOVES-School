@@ -3652,8 +3652,8 @@ class LiveBackendStateTests(unittest.TestCase):
         self.assertNotIn("data-group-agree", student_js)
         self.assertNotIn("huddle-timer", student_js)
 
-    def test_group_submit_rejects_numeric(self) -> None:
-        """Numeric items keep the consensus alias and cannot use group submit."""
+    def test_group_submit_accepts_numeric(self) -> None:
+        """Numeric items can publish on group_submit with the same pick flow as MC."""
 
         def numeric_fixture() -> dict[str, Any]:
             """Return the shared fixture plus an integer-only numeric item."""
@@ -3690,18 +3690,22 @@ class LiveBackendStateTests(unittest.TestCase):
             for row in self.school.ensure_live_session_items(self.session_id)
             if row["item_id"] == "q-numeric"
         )
-        with self.assertRaisesRegex(ValueError, "multiple choice only"):
-            self.school.publish_live_session_item(
-                self.session_id,
-                int(numeric_item["id"]),
-                publish_mode="group_submit",
-            )
-        with self.assertRaisesRegex(ValueError, "multiple choice only"):
-            self.school.publish_live_session_item(
-                self.session_id,
-                int(numeric_item["id"]),
-                publish_mode="group submit",
-            )
+        published = self.school.publish_live_session_item(
+            self.session_id,
+            int(numeric_item["id"]),
+            publish_mode="group_submit",
+        )
+        self.assertEqual(published.get("response_mode"), "group_submit")
+        self.assertEqual(
+            str((published.get("item") or {}).get("group_mc_flow") or ""),
+            "pick_then_agree",
+        )
+        spaced = self.school.publish_live_session_item(
+            self.session_id,
+            int(numeric_item["id"]),
+            publish_mode="group submit",
+        )
+        self.assertEqual(spaced.get("response_mode"), "group_submit")
 
     def test_group_submit_without_run_as_group_raises_and_keeps_flag_off(
         self,

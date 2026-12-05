@@ -109,6 +109,7 @@ def landing_copy() -> dict[str, str]:
         "show_older": COPY_SHOW_OLDER,
         "tier_individual": COPY_TIER_INDIVIDUAL,
         "tier_group": COPY_TIER_GROUP,
+        "tier_na": COPY_TIER_NA,
         "tier_understanding": COPY_TIER_UNDERSTANDING,
         "closed_heading": COPY_CLOSED_HEADING,
         "closed_detail": COPY_CLOSED_DETAIL,

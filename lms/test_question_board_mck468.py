@@ -6,6 +6,7 @@ Synthetic roster labels only. Assertions do not print names, emails, or join cod
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -23,6 +24,16 @@ os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
 from app import create_app  # noqa: E402
 from participation_weight import participation_fraction  # noqa: E402
+
+
+def _equation(eq_id: str = "eq-a", *, latex: str = r"a+b") -> list[dict]:
+    """One visible equation on the board.
+
+    Args:
+        eq_id: Client equation id.
+        latex: Non-empty math text.
+    """
+    return [{"type": "equation_upsert", "id": eq_id, "latex": latex, "x": 0.25, "y": 0.35}]
 
 
 def _stroke(stroke_id: str, salt: int = 0) -> list[dict]:
@@ -730,6 +741,294 @@ class QuestionBoardFollowupTests(unittest.TestCase):
         self.assertEqual(submitted.status_code, 200, submitted.get_json())
         self.assertEqual(self._fraction(self.ids[1]), "1/1")
         self.assertNotEqual(self._fraction(self.ids[0]), "0/1")
+
+    def test_group_submit_unlocks_when_teammate_added_only_equation(self) -> None:
+        """A teammate who only inserts an equation counts toward the Submit gate (MCK-611)."""
+        prompt_id, _item_id = self._add("Equation gate", group=True)
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _stroke("stroke-a")
+        )
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[1], _equation("eq-b")
+        )
+        phone = self.school.read_student_question_board(self.session_id, prompt_id, self.ids[0])
+        self.assertTrue(phone["submit_ready"])
+        sent = self.school.submit_question_board(self.session_id, prompt_id, self.ids[0], "")
+        self.assertTrue(sent["ok"])
+        earned = self.school.conn.execute(
+            """
+            SELECT earned FROM group_engagement
+            WHERE student_id = ? AND question_key != ''
+            """,
+            (self.ids[1],),
+        ).fetchall()
+        self.assertTrue(any(int(row["earned"]) == 1 for row in earned))
+
+    def test_solo_equation_ops_award_board_poll_credit(self) -> None:
+        """An equation-only solo board note counts as a contribution (MCK-611)."""
+        prompt_id, _item_id = self._add("Equation credit")
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _equation()
+        )
+        row = self.school.conn.execute(
+            """
+            SELECT completed FROM board_poll_credit
+            WHERE prompt_id = ? AND student_id = ?
+            """,
+            (prompt_id, self.ids[0]),
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(int(row["completed"]), 1)
+
+
+    def test_live_solo_submit_equation_only_no_strokes(self) -> None:
+        """Equation-only solo boards submit and keep 1/1 credit (MCK-611 QA)."""
+        prompt_id, _item_id = self._add("Equation solo submit")
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _equation()
+        )
+        sent = self.school.submit_question_board(self.session_id, prompt_id, self.ids[0], "")
+        self.assertTrue(sent["ok"])
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        self._mark_real()
+        self.assertEqual(self._fraction(self.ids[0]), "1/1")
+
+    def test_live_group_submit_equation_only_no_strokes(self) -> None:
+        """Equation-only teammate ink lets Submit succeed without strokes (MCK-611 QA)."""
+        prompt_id, _item_id = self._add("Equation group submit", group=True)
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _equation("eq-a")
+        )
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[1], _equation("eq-b", latex=r"x^2")
+        )
+        sent = self.school.submit_question_board(self.session_id, prompt_id, self.ids[0], "")
+        self.assertTrue(sent["ok"])
+        self.assertTrue(sent["group"])
+
+    def test_catchup_board_submit_equation_only_no_strokes(self) -> None:
+        """Catch-up board submit accepts equation-only ink (MCK-611 QA)."""
+        prompt_id, _item_id = self._add("Equation catchup")
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _equation()
+        )
+        self.school.submit_question_board(self.session_id, prompt_id, self.ids[0], "")
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        with self.school._lock:
+            live = self.school.conn.execute(
+                """
+                SELECT question_key FROM participation_answers
+                WHERE class_id = ? AND student_id = ? AND source = 'live'
+                """,
+                (self.class_id, self.ids[0]),
+            ).fetchone()
+            part = self.school.conn.execute(
+                """
+                SELECT id FROM participation_items
+                WHERE class_id = ? AND question_key = ?
+                """,
+                (self.class_id, live["question_key"]),
+            ).fetchone()
+            link = self.school.conn.execute(
+                "SELECT token, run_key FROM catchup_links WHERE class_id = ?",
+                (self.class_id,),
+            ).fetchone()
+            self.school.conn.execute(
+                """
+                UPDATE participation_runs
+                SET is_real = 1, discarded = 0, teacher_kind_set = 1
+                WHERE class_id = ? AND run_key = ?
+                """,
+                (self.class_id, str(link["run_key"])),
+            )
+            self.school.conn.commit()
+        run_key = f"{link['run_key']}~cu~q{int(part['id'])}"
+        self.school.boards.append_ops(
+            run_key,
+            f"solo:{self.ids[1]}",
+            owner=str(self.ids[1]),
+            ops=_equation("cu-eq"),
+        )
+        from catchup_session import establish_catchup_identity
+
+        phone = self.app.test_client()
+        stamp = self.school.catchup_pin_stamp(self.class_id, self.ids[1])
+        with phone.session_transaction() as sess:
+            establish_catchup_identity(sess, self.school, self.class_id, self.ids[1], stamp)
+        submitted = phone.post(
+            f"/api/catchup/{link['token']}/questions/{int(part['id'])}/board/submit",
+            json={"text": ""},
+        )
+        self.assertEqual(submitted.status_code, 200, submitted.get_json())
+        self.assertEqual(self._fraction(self.ids[1]), "1/1")
+
+
+    def test_solo_board_image_ops_do_not_award_poll_credit(self) -> None:
+        """Solo board_image_set must not count as participation ink (MCK-611 scope)."""
+        from board_contribution import op_counts_as_student_contribution
+        op = {
+            "type": "board_image_set",
+            "id": "board-image",
+            "url": "https://example.test/board/x.jpg",
+        }
+        self.assertFalse(op_counts_as_student_contribution(op, f"solo:{self.ids[0]}"))
+        prompt_id, _item_id = self._add("Image ops path")
+        self.school.append_question_board_ops(
+            self.session_id,
+            prompt_id,
+            self.ids[0],
+            [op],
+        )
+        row = self.school.conn.execute(
+            """
+            SELECT completed FROM board_poll_credit
+            WHERE prompt_id = ? AND student_id = ?
+            """,
+            (prompt_id, self.ids[0]),
+        ).fetchone()
+        self.assertIsNone(row)
+
+    def test_contributor_ids_without_board_key_ignores_pictures(self) -> None:
+        """Missing board_key must not treat solo pictures as contributions."""
+        from board_ops import fold_one_board
+        from question_board import contributor_ids
+
+        rows = [
+            {
+                "board_seq": 1,
+                "op": {
+                    "type": "board_image_set",
+                    "id": "board-image",
+                    "owner": str(self.ids[0]),
+                    "url": "/fake/image.jpg",
+                    "x": 0.1,
+                    "y": 0.1,
+                    "w": 0.2,
+                    "h": 0.2,
+                },
+            }
+        ]
+        self.assertEqual(contributor_ids(rows), set())
+        view = fold_one_board(rows, include_feedback=False)
+        from board_contribution import folded_contributor_ids
+
+        self.assertEqual(folded_contributor_ids(view, ""), set())
+
+    def test_whitespace_only_latex_does_not_count_as_contribution(self) -> None:
+        """Spaces-only equation text does not open Submit or award credit (MCK-611 QA)."""
+        from board_contribution import board_rows_meet_submit_requirements, folded_contributor_ids
+        from board_ops import fold_one_board
+
+        ops = _equation(latex="   ")
+        view = fold_one_board(
+            [{"board_seq": 1, "op": json.dumps({**ops[0], "owner": str(self.ids[0])})}],
+            include_feedback=False,
+        )
+        self.assertEqual(folded_contributor_ids(view, f"solo:{self.ids[0]}"), set())
+        rows = [{"board_seq": 1, "op": json.dumps(ops[0])}]
+        copy = {"strokes": [], "texts": []}
+        self.assertFalse(
+            board_rows_meet_submit_requirements(
+                rows,
+                f"solo:{self.ids[0]}",
+                1,
+                copy,
+                typed_text="",
+                answer_with="board",
+            )
+        )
+
+
+
+    def test_catchup_picture_only_submit_returns_empty(self) -> None:
+        """Catch-up submit ignores pictures for the empty check (main parity)."""
+        import io
+
+        from question_board import EMPTY_LINE
+        from test_mck573_574 import _tiny_jpeg
+
+        prompt_id, _item_id = self._add("Catchup picture only")
+        phone = self.app.test_client()
+        attendee = self.school.get_live_session_attendee(self.session_id, self.ids[1])
+        phone.environ_base["HTTP_X_STUDENT_VISIT_TOKEN"] = str(attendee["visit_token"])
+        uploaded = phone.post(
+            f"/api/student/question-board/{prompt_id}/image",
+            data={"image": (io.BytesIO(_tiny_jpeg()), "tiny.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.get_json())
+        url = str((uploaded.get_json() or {}).get("image_url") or "")
+        self.school.append_question_board_ops(
+            self.session_id, prompt_id, self.ids[0], _stroke("live-ink")
+        )
+        self.school.submit_question_board(self.session_id, prompt_id, self.ids[0], "")
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        with self.school._lock:
+            live = self.school.conn.execute(
+                """
+                SELECT question_key FROM participation_answers
+                WHERE class_id = ? AND student_id = ? AND source = 'live'
+                """,
+                (self.class_id, self.ids[0]),
+            ).fetchone()
+            part = self.school.conn.execute(
+                """
+                SELECT id FROM participation_items
+                WHERE class_id = ? AND question_key = ?
+                """,
+                (self.class_id, live["question_key"]),
+            ).fetchone()
+            link = self.school.conn.execute(
+                "SELECT token, run_key FROM catchup_links WHERE class_id = ?",
+                (self.class_id,),
+            ).fetchone()
+            self.school.conn.execute(
+                """
+                UPDATE participation_runs
+                SET is_real = 1, discarded = 0, teacher_kind_set = 1
+                WHERE class_id = ? AND run_key = ?
+                """,
+                (self.class_id, str(link["run_key"])),
+            )
+            self.school.conn.commit()
+        run_key = f"{link['run_key']}~cu~q{int(part['id'])}"
+        self.school.boards.append_ops(
+            run_key,
+            f"solo:{self.ids[1]}",
+            owner=str(self.ids[1]),
+            ops=[
+                {
+                    "type": "board_image_set",
+                    "id": "board-image",
+                    "url": url,
+                    "x": 0.1,
+                    "y": 0.1,
+                    "w": 0.3,
+                    "h": 0.2,
+                }
+            ],
+        )
+        from catchup_session import establish_catchup_identity
+
+        stamp = self.school.catchup_pin_stamp(self.class_id, self.ids[1])
+        with phone.session_transaction() as sess:
+            establish_catchup_identity(sess, self.school, self.class_id, self.ids[1], stamp)
+        submitted = phone.post(
+            f"/api/catchup/{link['token']}/questions/{int(part['id'])}/board/submit",
+            json={"text": ""},
+        )
+        self.assertEqual(submitted.status_code, 400, submitted.get_json())
+        self.assertEqual((submitted.get_json() or {}).get("error"), EMPTY_LINE)
+        with self.school._lock:
+            row = self.school.conn.execute(
+                """
+                SELECT id FROM participation_answers
+                WHERE class_id = ? AND student_id = ? AND source = 'catchup'
+                """,
+                (self.class_id, self.ids[1]),
+            ).fetchone()
+        self.assertIsNone(row)
+
 
 if __name__ == "__main__":
     unittest.main()

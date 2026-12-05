@@ -1111,6 +1111,15 @@ def register_live(app, school, shared):
                 correct_answer=body.get("correct_answer", body.get("correctAnswer")),
                 tolerance=body.get("tolerance"),
                 tolerance_kind=body.get("tolerance_kind", body.get("toleranceKind")),
+                integer_only=(
+                    bool(body.get("integer_only"))
+                    if "integer_only" in body
+                    else (
+                        bool(body.get("integerOnly"))
+                        if "integerOnly" in body
+                        else None
+                    )
+                ),
                 equation=body.get("equation") or body.get("equation_latex"),
                 image_url=body.get("image_url") or body.get("imageUrl"),
                 save_to_bank=save_to_bank,
@@ -2819,6 +2828,7 @@ def register_live(app, school, shared):
                     underline=bool(body.get("underline")) if "underline" in body else None,
                     script=str(body.get("script") or "").strip() or None,
                     size=body.get("size"),
+                    runs=body.get("runs") if isinstance(body.get("runs"), list) else None,
                 )
             elif equation_id:
                 school.apply_live_canvas_equation(
@@ -5679,6 +5689,7 @@ def register_live(app, school, shared):
                     underline=bool(body.get("underline")) if "underline" in body else None,
                     script=str(body.get("script") or "").strip() or None,
                     size=body.get("size"),
+                    runs=body.get("runs") if isinstance(body.get("runs"), list) else None,
                 )
             elif equation_id:
                 school.apply_live_canvas_equation(

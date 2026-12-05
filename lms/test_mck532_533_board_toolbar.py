@@ -88,10 +88,29 @@ def _playwright_ready() -> bool:
 class BoardToolbarSourceTests(unittest.TestCase):
     """Markup and CSS keep a one-column phone rail plus a corner Undo/Clear row."""
 
+    def test_team_board_toolbar_omits_insert_image(self) -> None:
+        """Group boards hide the picture tool instead of disabling it (MCK-611)."""
+        js = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
+        self.assertIn("toolBar({ includePicture: !options.team })", js)
+        self.assertIn("includePicture: !options.team", js)
+
+
+    def test_team_toolbar_dom_omits_picture_button(self) -> None:
+        """Team toolbar HTML has no picture control (MCK-611 DOM check)."""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required")
+        script = LMS_DIR / "static" / "question_board_toolbar_team.test.mjs"
+        proc = subprocess.run([node, str(script)], cwd=LMS_DIR / "static", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode() if proc.stderr else "node failed")
+
     def test_toolbar_splits_drawing_tools_from_undo_and_clear(self) -> None:
         """toolBar() keeps Pen–Equation in the column and Undo/Clear in the corner."""
         js = (LMS_DIR / "static" / "question_board_ui.js").read_text(encoding="utf-8")
-        block = js.split("function toolBar()")[1].split("export function paintBoardFeedback")[0]
+        block = js.split("function toolBar(")[1].split("export function paintBoardFeedback")[0]
         self.assertIn("live-canvas-toolbar-cluster", block)
         self.assertIn("live-canvas-toolbar-vertical", block)
         self.assertIn("live-canvas-toolbar-corner", block)

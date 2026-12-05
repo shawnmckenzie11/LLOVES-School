@@ -33,6 +33,12 @@ import {
   questionImagesReady,
   submitReadyWithImages,
 } from "/static/live_submit_readiness.js";
+import {
+  inertLiveCardInputs,
+  liveCardInputsLocked,
+  rankSubmitReadyWhenUnlocked,
+} from "/static/live_close_lock.js";
+import { shouldHideStudentWaitLine } from "/static/live_waiting_room.js";
 import { paintEyesUp } from "/static/eyes_up.js";
 import { noteBoardShow, noteBoardShowAll, syncPollFromPayload, syncShownBoards } from "/static/poll_board_show.js";
 import {
@@ -127,6 +133,8 @@ import {
   mcFlowStep,
   mcLockedHtml,
   mcMatchHtml,
+  groupSubmitCardIsStale,
+  mergeGroupSubmitState,
   turnsCardIsStale,
 } from "/static/group_flows.js";
 import {
@@ -2873,11 +2881,24 @@ function applyLayout(payload) {
     body.classList.toggle("is-reward-shut", !payload.reward_window);
   }
   const hasPrompt = Boolean(payload.prompt && payload.prompt.kind && payload.prompt.kind !== "idle");
+  const hasLifecycleQuestion =
+    Array.isArray(payload.active_questions) && payload.active_questions.length > 0;
   if (waitEl) {
-    // Waiting-room keeps Wonder's line even when the Minds-On question is showing.
+    // Hide the waiting-room line whenever a question card is on screen (Minds-On
+    // included). Keep it for idle pre-class when no question is showing.
     // MEET hides leftover scoring-wait chrome — the Question frame holds the chain.
     // TEAMS swaps the whole live-response face for the VLC welcome card.
-    if (celebrating || welcomeOn || (!waitingRoom && (hasPrompt || hasMedia)) || meetOn) {
+    if (
+      shouldHideStudentWaitLine({
+        celebrating,
+        welcomeOn,
+        hasPrompt,
+        hasLifecycleQuestion,
+        waitingRoom,
+        hasMedia,
+        meetOn,
+      })
+    ) {
       waitEl.hidden = true;
       waitEl.textContent = "";
       waitEl.innerHTML = "";
@@ -3501,6 +3522,7 @@ function rankFlowNote(itemId, group) {
  * @returns {string}
  */
 function rankInputHtml(options, order, action, opts = {}) {
+  if (opts.locked) return rankReadonlyHtml(options, order);
   const n = options.length;
   const complete = n > 0 && order.length === n;
   const prefix = action === "group" ? "Submit for team" : "Submit";
@@ -3563,6 +3585,30 @@ function rankClosedOwnOrderHtml(options, order) {
   const line = order.map((id, index) => `${index + 1} ${labels.get(id) || id}`).join(" · ");
   return `<p class="student-live-own-answer rank-closed-own">Your order: ${escapeText(line)}</p>`;
 }
+
+/**
+ * Read-only rank rows after Close (no taps, no Submit).
+ * @param {{id: string, label: string}[]} options
+ * @param {string[]} order
+ * @returns {string}
+ */
+function rankReadonlyHtml(options, order) {
+  const n = options.length;
+  return `<div class="rank-input is-locked" data-rank-input="1" data-rank-locked="1" data-rank-n="${n}" inert>
+    <div class="rank-option-list" role="list">${options
+      .map((opt) => {
+        const place = order.indexOf(opt.id);
+        const numbered = place >= 0;
+        const badge = numbered ? String(place + 1) : "";
+        return `<div class="rank-option-row is-input-locked${numbered ? " is-numbered" : ""}" role="listitem" aria-disabled="true" data-rank-id="${escapeText(opt.id)}" data-rank-place="${numbered ? place + 1 : 0}">
+          <span class="rank-badge" aria-label="${numbered ? `rank ${place + 1}` : "unranked"}">${badge}</span>
+          <span class="rank-label">${escapeText(opt.label)}</span>
+        </div>`;
+      })
+      .join("")}</div>
+  </div>`;
+}
+
 
 /**
  * Paint rank badges in authored-row order. Position in ``order`` is the rank.
@@ -3645,7 +3691,13 @@ function syncRankGate(card) {
   const submit = card.querySelector("[data-live-submit]");
   if (submit instanceof HTMLButtonElement) {
     const logicReady = order.length === n && n > 0;
-    paintSubmitDisabled(submit, submitReadyWithImages(card, logicReady));
+  paintSubmitDisabled(
+      submit,
+      submitReadyWithImages(
+        card,
+        rankSubmitReadyWhenUnlocked(card, logicReady)
+      )
+    );
   }
   const lockBtn = card.querySelector('[data-race-lock="1"]');
   if (lockBtn instanceof HTMLButtonElement) {
@@ -4569,7 +4621,30 @@ function studentGroupCardBodyHtml(item) {
  * Enable Submit only at Ready. An unchanged submit stays in Waiting.
  * @param {HTMLElement} card
  */
+
+function lifecycleCardClosedForInput(card) {
+  if (!(card instanceof HTMLElement)) return false;
+  if (liveCardInputsLocked(card)) return true;
+  const itemId = Number(card.dataset.liveCardId) || 0;
+  const pools = [
+    lastStudentPayload?.active_questions,
+    lastStudentPayload?.closed_results,
+    lastStudentPayload?.live_items,
+  ];
+  for (const pool of pools) {
+    if (!Array.isArray(pool)) continue;
+    const row = pool.find((item) => Number(item?.id) === itemId);
+    if (row && String(row.status || "") === "closed") return true;
+  }
+  return false;
+}
+
 function syncGroupSubmitGate(card) {
+  if (liveCardInputsLocked(card)) {
+    const locked = card.querySelector('[data-live-submit="group"]');
+    if (locked instanceof HTMLButtonElement) paintSubmitDisabled(locked, false);
+    return;
+  }
   const shell = card.querySelector(".student-group-card") || card;
   const choice = card.querySelector("[data-live-choice].is-selected");
   const choiceText =
@@ -4614,6 +4689,10 @@ function syncIndividualLifecycleSubmitGate(card) {
   if (!(card instanceof HTMLElement)) return;
   const submit = card.querySelector("[data-live-submit]");
   if (!(submit instanceof HTMLButtonElement)) return;
+  if (liveCardInputsLocked(card)) {
+    paintSubmitDisabled(submit, false);
+    return;
+  }
   if (card.querySelector(".qboard-slot")) {
     paintSubmitDisabled(submit, false);
     return;
@@ -4653,6 +4732,64 @@ registerLiveSubmitRefreshAfterImageGate(syncLifecycleSubmitAfterImageGate);
  */
 const groupFlowNotes = new Map();
 
+/** Locally confirmed group_submit rows that beat an older /state. */
+/** @type {Map<number, any>} */
+const groupSubmitFloors = new Map();
+
+/**
+ * Remember a submit this phone will not roll back on a stale resync.
+ * @param {number} itemId
+ * @param {any} groupSubmit
+ */
+function rememberGroupSubmitFloor(itemId, groupSubmit) {
+  const id = Number(itemId) || 0;
+  if (!id || !groupSubmit || typeof groupSubmit !== "object") return;
+  if (!groupSubmit.submitted && !groupSubmit.locked) return;
+  const prev = groupSubmitFloors.get(id);
+  groupSubmitFloors.set(id, mergeGroupSubmitState(prev, groupSubmit));
+}
+
+/**
+ * Merge one lifecycle row's group_submit against this phone's floor.
+ * @param {any} row
+ * @returns {any}
+ */
+function applyGroupSubmitFloorToRow(row) {
+  if (!row || typeof row !== "object") return row;
+  const id = Number(row.id) || 0;
+  const incoming = row.group_submit;
+  if (!id || !incoming) return row;
+  const merged = mergeGroupSubmitState(groupSubmitFloors.get(id), incoming);
+  if (merged === incoming) return row;
+  return { ...row, group_submit: merged };
+}
+
+/**
+ * Apply group_submit floors across every lifecycle pool on a payload.
+ * @param {any} payload
+ * @returns {any}
+ */
+function applyGroupSubmitFloors(payload) {
+  if (!payload || typeof payload !== "object") return payload;
+  let touched = false;
+  const touch = (rows) => {
+    if (!Array.isArray(rows)) return rows;
+    let poolTouched = false;
+    const next = rows.map((row) => {
+      const patched = applyGroupSubmitFloorToRow(row);
+      if (patched !== row) poolTouched = true;
+      return patched;
+    });
+    if (poolTouched) touched = true;
+    return poolTouched ? next : rows;
+  };
+  const active = touch(payload.active_questions);
+  const closed = touch(payload.closed_results);
+  const live = touch(payload.live_items);
+  if (!touched) return payload;
+  return { ...payload, active_questions: active, closed_results: closed, live_items: live };
+}
+
 /**
  * MCK-155 PR C: POST a pick / turn and repaint from the returned card.
  * A 409 carries the fresh card and a calm line; it is not an error toast.
@@ -4691,8 +4828,9 @@ async function postGroupFlow(card, path, body) {
         if (!Array.isArray(pool)) continue;
         const row = pool.find((row) => Number(row.id) === itemId);
         // MCK-184: a slow reply must not repaint over a newer turn.
-        if (row && !turnsCardIsStale(row.group_submit, data.group_submit)) {
-          row.group_submit = data.group_submit;
+        if (row) {
+          row.group_submit = mergeGroupSubmitState(row.group_submit, data.group_submit);
+          rememberGroupSubmitFloor(itemId, row.group_submit);
         }
       }
     }
@@ -5239,7 +5377,9 @@ function paintLifecycleQuestionStack(payload) {
     legacy &&
     !unpublishedTeamsSparkPrompt(payload) &&
     (welcomeOn || !active.length) &&
-    !active.some((item) => sameCatalogueQuestion(item, legacyPromptId, legacyAlias))
+    ![...active, ...closed, ...saved].some((item) =>
+      sameCatalogueQuestion(item, legacyPromptId, legacyAlias)
+    )
   ) {
     active = [legacy, ...active];
   }
@@ -5370,7 +5510,8 @@ function paintLifecycleQuestionStack(payload) {
                 Array.isArray(item.my_response?.response?.order)
                   ? item.my_response.response.order.map((id) => String(id))
                   : []
-              )
+              ) ||
+              rankReadonlyHtml(rankOptionsFromContent(content), [])
           : !groupMode && !groupSubmit && rankKind && item.my_response && !rankEdit
           ? rankWaitingHtml(
               rankOptionsFromContent(content),
@@ -5506,6 +5647,10 @@ function paintLifecycleQuestionStack(payload) {
   });
   // After the card HTML, so a lifted card is not replaced out from under the board.
   mountStudentQuestionBoards();
+  // Every paint of a closed card is dead to taps, so no re-render or poll can revive it.
+  document.querySelectorAll(".student-live-card").forEach((card) => {
+    if (card instanceof HTMLElement && liveCardInputsLocked(card)) inertLiveCardInputs(card);
+  });
   const lockClosedQuestionBoards = () => {
     for (const item of all) {
       if (String(item?.status || "") !== "closed") continue;
@@ -5692,7 +5837,11 @@ function mergeLifecycleSubmitResponse(payload, item, data) {
       tally && Array.isArray(tally.choices) && tally.choices.length
         ? { kind: tally.kind || "mc", choices: tally.choices }
         : row.results;
-    const groupSubmit = data.group_submit || row.group_submit;
+    const groupSubmit = mergeGroupSubmitState(
+      row.group_submit,
+      data.group_submit || row.group_submit
+    );
+    rememberGroupSubmitFloor(rowItemId, groupSubmit);
     return {
       ...row,
       my_response: myResponse || row.my_response,
@@ -5721,6 +5870,12 @@ async function submitLifecycleAnswer(card, action) {
   const flightKey = `${itemId}:${action}`;
   if (liveSubmitInFlight.has(flightKey)) return;
   liveSubmitInFlight.add(flightKey);
+  if (lifecycleCardClosedForInput(card)) {
+    liveSubmitInFlight.delete(flightKey);
+    const lockedSubmit = card.querySelector("[data-live-submit]");
+    if (lockedSubmit instanceof HTMLButtonElement) paintSubmitDisabled(lockedSubmit, false);
+    return;
+  }
   const promptIdFromCard = Number(card.dataset.livePromptId) || 0;
   const pools = [
     lastStudentPayload?.active_questions,
@@ -7708,6 +7863,15 @@ function applyResultsView(event) {
       if (isClosed) {
         item.status = "closed";
         item.can_submit = false;
+        const closedId = Number(item.id) || 0;
+        if (closedId) {
+          rankEditing.delete(closedId);
+          rankLocalDrafts.delete(closedId);
+          liveCardDrafts.delete(`${closedId}:individual`);
+          liveCardDrafts.delete(`${closedId}:group`);
+          liveCardDrafts.delete(`${closedId}:group-pick`);
+          groupSubmitFloors.delete(closedId);
+        }
       }
       applyResultsViewToTally(item.results, reveal, answer);
     }
@@ -8195,8 +8359,8 @@ async function tick() {
     if (data.live_session_id) {
       document.documentElement.dataset.liveSessionId = String(data.live_session_id);
     }
-    lastStudentPayload = data;
-    applyTeacherProjection(data);
+    lastStudentPayload = applyGroupSubmitFloors(data);
+    applyTeacherProjection(lastStudentPayload);
     studentNewsWire?.noteSeq(lastStateSeq);
     applyLayout(data);
     paintCelebrate(data);
@@ -8429,7 +8593,7 @@ document.getElementById("live-response")?.addEventListener("click", (event) => {
   const rankChange = event.target.closest("[data-rank-change]");
   if (rankChange instanceof HTMLButtonElement) {
     const card = rankChange.closest("[data-live-card-id]");
-    if (card instanceof HTMLElement) {
+    if (card instanceof HTMLElement && !lifecycleCardClosedForInput(card)) {
       const itemId = Number(card.dataset.liveCardId) || 0;
       rankEditing.add(itemId);
       if (itemId && !rankLocalDrafts.has(itemId)) {
@@ -8524,7 +8688,7 @@ document.getElementById("live-response")?.addEventListener("click", (event) => {
   const rankClear = event.target.closest("[data-rank-clear]");
   if (rankClear instanceof HTMLButtonElement) {
     const card = rankClear.closest("[data-live-card-id]");
-    if (card instanceof HTMLElement) {
+    if (card instanceof HTMLElement && !lifecycleCardClosedForInput(card)) {
       card.querySelectorAll("[data-rank-id]").forEach((row) => {
         row.classList.remove("is-numbered");
         row.setAttribute("aria-pressed", "false");
@@ -8547,7 +8711,7 @@ document.getElementById("live-response")?.addEventListener("click", (event) => {
   const rankRow = event.target.closest("[data-rank-id]");
   if (rankRow instanceof HTMLElement && !event.target.closest("[data-rank-clear], [data-live-submit]")) {
     const card = rankRow.closest("[data-live-card-id]");
-    if (card instanceof HTMLElement) {
+    if (card instanceof HTMLElement && !lifecycleCardClosedForInput(card)) {
       const id = rankRow.getAttribute("data-rank-id") || "";
       const order = toggleRankIds(rankOrderFromCard(card), id);
       paintRankOrder(card, order);
@@ -8571,6 +8735,10 @@ document.getElementById("live-response")?.addEventListener("click", (event) => {
   const choice = event.target.closest("[data-live-choice]");
   if (choice instanceof HTMLButtonElement) {
     const controls = choice.closest(".student-live-answer-controls");
+    const choiceCard = choice.closest("[data-live-card-id]");
+    if (choiceCard instanceof HTMLElement && lifecycleCardClosedForInput(choiceCard)) {
+      return;
+    }
     controls?.querySelectorAll("[data-live-choice]").forEach((button) => {
       button.classList.toggle("is-selected", button === choice);
     });

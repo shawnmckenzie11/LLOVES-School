@@ -95,6 +95,73 @@ class CatchupLandingFlowTests(Base):
         self.assertEqual(tiers["t2"], COPY_TIER_NA)
         self.assertIn("/", tiers["t1"])
 
+    def _seed_group_run(self) -> tuple[int, str]:
+        """Three scored group items plus catalogue-only poll and numeric rows."""
+        cid, run_key = self.class_id, str(self.link["run_key"])
+        now = "2026-10-14T12:00:00"
+        for key, kind in (
+            ("item:g1", "rank"), ("item:g2", "mc"), ("item:g3", "mc"),
+            ("item:g4", "poll"), ("item:g5", "numeric"),
+        ):
+            self.school.conn.execute(
+                """
+                INSERT INTO group_engagement_items (
+                    class_id, run_key, question_key, item_json, prompt_kind, offered_at
+                ) VALUES (?, ?, ?, '{}', ?, ?)
+                """,
+                (cid, run_key, key, kind, now),
+            )
+        # Student 0: 2/1 rank bonus, 0/1 and 1/1 MC. Student 1: only g1, so
+        # Explore's denominator differs per student. Others have no rows.
+        rows = [(self.students[0], "item:g1", 2), (self.students[0], "item:g2", 0),
+                (self.students[0], "item:g3", 1), (self.students[1], "item:g1", 1)]
+        for sid, key, earned in rows:
+            self.school.conn.execute(
+                """
+                INSERT INTO group_engagement (
+                    class_id, run_key, question_key, student_id,
+                    earned, possible, source, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, 1, 'live', ?)
+                """,
+                (cid, run_key, key, sid, earned, now),
+            )
+        self.school.conn.commit()
+        return cid, run_key
+
+    def test_tier_cells_group_matches_explore_for_every_student(self) -> None:
+        """MCK-614: Group cell is Explore's earned/possible; catalogue-only rows don't count."""
+        cid, run_key = self._seed_group_run()
+        explore = self.school.group_engagement_fractions(cid, run_key=run_key)
+        self.assertEqual(explore[self.students[0]], "3/3")
+        self.assertEqual(explore[self.students[1]], "1/1")
+        for sid in self.students:
+            t2 = self.school.catchup_landing_tier_cells(cid, sid, self.link)["t2"]
+            self.assertEqual(t2, explore[sid], sid)
+        # A student with no rows reads 0/N, N = the run's scored questions.
+        self.school.conn.execute(
+            "DELETE FROM group_engagement WHERE class_id = ? AND student_id = ?",
+            (cid, self.students[1]),
+        )
+        self.school.conn.commit()
+        absent = self.school.catchup_landing_tier_cells(cid, self.students[1], self.link)
+        self.assertEqual(absent["t2"], "0/3")
+
+    def test_tier_cells_group_na_for_discarded_run(self) -> None:
+        """MCK-614: a discarded run reads NA, as Explore leaves it out."""
+        cid, run_key = self._seed_group_run()
+        self.school.conn.execute(
+            """
+            INSERT INTO participation_runs (class_id, run_key, discarded) VALUES (?, ?, 1)
+            ON CONFLICT(class_id, run_key) DO UPDATE SET discarded = 1
+            """,
+            (cid, run_key),
+        )
+        self.school.conn.commit()
+        self.assertEqual(self.school.group_engagement_fractions(cid, run_key=run_key), {})
+        for sid in self.students:
+            t2 = self.school.catchup_landing_tier_cells(cid, sid, self.link)["t2"]
+            self.assertEqual(t2, COPY_TIER_NA, sid)
+
     def test_tier_cells_count_only_questions_with_live_responses(self) -> None:
         """Deck items without live student answers do not inflate T1 (MCK-230)."""
         run_key = self.run_class("M3", "C1", 2, 0, {self.students[0]: 1})
@@ -163,6 +230,8 @@ class CatchupLandingFlowTests(Base):
         self.assertIn("Individual", html)
         self.assertIn("Group", html)
         self.assertIn("Formative", html)
+        # MCK-614: no group questions in this run, so the Group cell is a muted NA.
+        self.assertIn(f'cl-tier-val is-na">{COPY_TIER_NA}<', html)
         self.assertNotIn("YOUR CODE MATCHED", html)
         self.assertNotIn("your_code_matched", html)
         self.assertNotIn(">New<", html)

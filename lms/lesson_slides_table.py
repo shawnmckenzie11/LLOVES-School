@@ -44,6 +44,8 @@ def lesson_slide_engagement_kind(question: dict[str, Any]) -> str:
     )
     if type_token == "team_rank" or (type_token in _RANK_TYPE_TOKENS and groupish):
         return "rank"
+    if type_token in {"numeric", "integer_only"} and groupish:
+        return "numeric"
     if type_token in _MC_TYPE_TOKENS and groupish:
         return "mc"
     return ""
@@ -70,7 +72,7 @@ def apply_lesson_slide_engagement_labels(
         catchup_completed: Students who saved a catch-up completion.
     """
     token = str(kind or "").strip().lower()
-    if token not in {"rank", "mc"}:
+    if token not in {"rank", "mc", "numeric"}:
         return
     question["mode"] = "group"
     question["weight"] = 1

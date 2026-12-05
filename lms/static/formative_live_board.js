@@ -9,9 +9,8 @@ import {
   bindWhiteboard,
   createPresenceQueue,
   normalizeBoardPoint,
-  textFontCss,
-  textSizePx,
 } from "./live_whiteboard.js";
+import { paintLabelRuns, runsForLabel } from "./label_text_runs.js";
 import {
   applyCanvasBoardBackground,
   loadBoardBackgroundImage,
@@ -826,17 +825,17 @@ export function paintTile(
   for (const label of Object.values(texts)) {
     const body = String(label.text || "").trim();
     if (!body) continue;
-    const px = textSizePx(label.size, h);
-    ctx.font = textFontCss(label.size, h, Boolean(label.bold));
-    ctx.fillStyle = String(label.color || fallbackColor);
-    let y = Number(label.y) * h;
-    if (label.script === "super") y -= px * 0.45;
-    if (label.script === "sub") y += px * 0.2;
-    ctx.fillText(body, Number(label.x) * w, y);
-    if (label.underline) {
-      const width = ctx.measureText ? ctx.measureText(body).width : body.length * 6;
-      ctx.fillRect(Number(label.x) * w, y + px + 1, width, 1);
-    }
+    paintLabelRuns(ctx, {
+      text: body,
+      runs: runsForLabel(label),
+      label,
+      x: Number(label.x) * w,
+      y: Number(label.y) * h,
+      boardHeight: h,
+      color: String(label.color || fallbackColor),
+      scaleX: 1,
+      scaleY: 1,
+    });
   }
   ctx.font = "12px sans-serif";
   for (const eq of Object.values(equations || {})) {
@@ -969,16 +968,20 @@ export function mountTeacherGrid(root, options = {}) {
       if (!openKey) return;
       const norm = normalizeBoardPoint(canvas, label);
       if (!norm) return;
-      postFeedback([
-        {
-          type: "text_upsert",
-          id: label.id,
-          text: label.text,
-          x: norm.x,
-          y: norm.y,
-          color: TEACHER_INK,
-        },
-      ]);
+      const op = {
+        type: "text_upsert",
+        id: label.id,
+        text: label.text,
+        x: norm.x,
+        y: norm.y,
+        color: TEACHER_INK,
+      };
+      if (label.bold) op.bold = true;
+      if (label.underline) op.underline = true;
+      if (label.script === "super" || label.script === "sub") op.script = label.script;
+      if (label.size != null && label.size !== "") op.size = label.size;
+      if (Array.isArray(label.runs) && label.runs.length > 1) op.runs = label.runs;
+      postFeedback([op]);
     },
     onUndo: (stroke) => {
       if (!openKey || !stroke?.id) return;
