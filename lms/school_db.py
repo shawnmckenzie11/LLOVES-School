@@ -90,6 +90,7 @@ try:
         end_student_live_build,
         get_memoized_attendee_list,
         get_memoized_live_session_row,
+        memoized_live_session_stamp,
         get_student_shared_slices,
         invalidate_student_shared_cache,
         invalidate_teacher_state,
@@ -109,6 +110,7 @@ except ImportError:
         end_student_live_build,
         get_memoized_attendee_list,
         get_memoized_live_session_row,
+        memoized_live_session_stamp,
         get_student_shared_slices,
         invalidate_student_shared_cache,
         invalidate_teacher_state,
@@ -22589,6 +22591,47 @@ class SchoolDB(LovesDB):
             self._lock.release()
         return out
 
+    def _live_session_memo_stamp(self, session_id: int) -> tuple[Any, ...] | None:
+        """Cheap sqlite stamp used to reject a stale parsed-session memo."""
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT status,
+                       COALESCE(allow_unmatched_guests, 0),
+                       COALESCE(engagement_rev, 0),
+                       length(COALESCE(teacher_state_json, '')),
+                       length(COALESCE(google_slides_json, '')),
+                       length(COALESCE(active_media_json, '')),
+                       length(COALESCE(slides_json, '')),
+                       length(COALESCE(canvas_sync_json, ''))
+                FROM live_class_sessions
+                WHERE id = ?
+                """,
+                (int(session_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        return tuple(row)
+
+    @staticmethod
+    def _live_session_stamp_from_raw(item: dict[str, Any]) -> tuple[Any, ...]:
+        """Build the same stamp as ``_live_session_memo_stamp`` from a raw row."""
+
+        def _len(key: str) -> int:
+            value = item.get(key)
+            return len(value) if isinstance(value, str) else 0
+
+        return (
+            item.get("status"),
+            int(item.get("allow_unmatched_guests") or 0),
+            int(item.get("engagement_rev") or 0),
+            _len("teacher_state_json"),
+            _len("google_slides_json"),
+            _len("active_media_json"),
+            _len("slides_json"),
+            _len("canvas_sync_json"),
+        )
+
     def get_live_session(self, session_id: int) -> dict[str, Any] | None:
         """Return one live-class session row by id.
 
@@ -22598,15 +22641,14 @@ class SchoolDB(LovesDB):
         sid = int(session_id)
         cached = get_memoized_live_session_row(sid)
         if cached is not None:
-            with self._lock:
-                still = self.conn.execute(
-                    "SELECT 1 FROM live_class_sessions WHERE id = ?",
-                    (sid,),
-                ).fetchone()
-            if still is None:
+            stamp = memoized_live_session_stamp(sid)
+            live_stamp = self._live_session_memo_stamp(sid)
+            if live_stamp is None:
                 clear_live_session_row_memo(sid)
                 return None
-            return cached
+            if stamp == live_stamp:
+                return cached
+            clear_live_session_row_memo(sid)
         load_gen = current_session_memo_gen()
         with self._lock:
             row = self.conn.execute(
@@ -22616,6 +22658,7 @@ class SchoolDB(LovesDB):
         if row is None:
             return None
         item = dict(row)
+        load_stamp = self._live_session_stamp_from_raw(item)
         raw = item.get("slides_json")
         if isinstance(raw, str) and raw:
             try:
@@ -22658,7 +22701,7 @@ class SchoolDB(LovesDB):
             parsed_canvas if isinstance(parsed_canvas, dict) else None
         )
         item.pop("canvas_sync_json", None)
-        store_memoized_live_session_row(sid, item, gen=load_gen)
+        store_memoized_live_session_row(sid, item, gen=load_gen, stamp=load_stamp)
         cached = get_memoized_live_session_row(sid)
         return cached if cached is not None else item
 
@@ -22928,6 +22971,7 @@ class SchoolDB(LovesDB):
                 (flag, int(session_id)),
             )
             self.conn.commit()
+        self.invalidate_student_live_shared_slices(session_id=int(session_id))
         updated = self.get_live_session(session_id)
         assert updated is not None
         return updated
