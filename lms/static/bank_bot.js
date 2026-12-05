@@ -212,7 +212,7 @@ function draftCard(draft) {
       const choices = options
         .map((option, optionIndex) => {
           const on = optionIndex === selected ? " selected" : "";
-          return `<option value="${optionIndex}"${on}>${escapeHtml(option)}</option>`;
+          return `<option value="${optionIndex}"${on}>${optionIndex + 1} · ${escapeHtml(option)}</option>`;
         })
         .join("");
       return `<label>${index + 1}<select data-draft-order>${choices}</select></label>`;
@@ -223,7 +223,7 @@ function draftCard(draft) {
     <label>Stem<textarea data-draft-stem rows="3">${escapeHtml(draft.stem || "")}</textarea></label>
     ${optionFields}
     <p class="hint">Answer order, first to last.</p>
-    <div class="bank-bot-row">${orderFields}</div>
+    <div class="bank-bot-order">${orderFields}</div>
     <div class="row-actions">
       <button type="button" data-bank-bot-save class="secondary">Save draft</button>
       <button type="button" data-bank-bot-approve>Add to bank</button>

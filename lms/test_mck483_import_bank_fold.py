@@ -86,6 +86,8 @@ class ImportBankFoldTests(unittest.TestCase):
         import_at = html.find('id="live-import-mc-btn"')
         hide_at = html.find('id="live-hide-key-btn"')
         self.assertTrue(0 < add_at < import_at < hide_at)
+        btn = html[hide_at : hide_at + 220]
+        self.assertIn('aria-pressed="false"', btn)
 
     def test_question_banks_tab_is_unchanged(self) -> None:
         """The course Question banks tab still has its own tools."""
@@ -119,6 +121,34 @@ class ImportBankFoldTests(unittest.TestCase):
         bot = (LMS_DIR / "static" / "bank_bot.js").read_text(encoding="utf-8")
         self.assertNotIn("function bootLiveBankBot", bot)
         self.assertNotIn("live-bank-bot-btn", bot)
+
+    def test_polish_tools_order_and_hide_key(self) -> None:
+        """Clear stays on one line, draft order is readable, Hide key looks pressed."""
+        css = (LMS_DIR / "static" / "staff-shell.css").read_text(encoding="utf-8")
+        picker = (LMS_DIR / "static" / "bank_mc_picker.js").read_text(encoding="utf-8")
+        bot = (LMS_DIR / "static" / "bank_bot.js").read_text(encoding="utf-8")
+        self.assertIn('class="bank-mc-picker-clear"', picker)
+        self.assertIn("flex-wrap: nowrap;", css)
+        tools_at = css.find("body.staff-shell .bank-mc-picker-tools {")
+        self.assertGreater(tools_at, 0)
+        tools = css[tools_at : tools_at + 400]
+        self.assertIn("flex-wrap: nowrap;", tools)
+        self.assertIn("[data-bank-mc-clear]", css)
+        self.assertIn("text-decoration: underline;", css)
+        self.assertIn("${optionIndex + 1} · ${escapeHtml(option)}", bot)
+        self.assertIn("bank-bot-order", bot)
+        order_at = css.find("body.staff-shell .bank-bot-order {")
+        self.assertGreater(order_at, 0)
+        order = css[order_at : order_at + 350]
+        self.assertIn("flex-direction: column;", order)
+        self.assertIn("body.staff-shell .bank-bot-order select", css)
+        select_at = css.find("body.staff-shell .bank-bot-order select")
+        self.assertIn("width: 100%;", css[select_at : select_at + 160])
+        self.assertIn('#live-hide-key-btn[aria-pressed="true"]', css)
+        hide_at = css.find('#live-hide-key-btn[aria-pressed="true"]')
+        hide = css[hide_at : hide_at + 280]
+        self.assertIn("background: #0f172a;", hide)
+        self.assertIn("color: #f8fafc;", hide)
 
     def test_hide_key_node_suite(self) -> None:
         """``node static/bank_mc_picker.test.mjs`` prints ok."""

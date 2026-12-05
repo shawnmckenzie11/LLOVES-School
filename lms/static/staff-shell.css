@@ -6733,13 +6733,32 @@ body.staff-shell .bank-mc-picker-row input[type="checkbox"] {
 body.staff-shell .bank-mc-picker-tools {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
-  flex-wrap: wrap;
+  gap: 0.35rem;
+  flex-wrap: nowrap;
   margin: 0 0 0.45rem;
-  padding: 0.35rem 0.5rem;
+  padding: 0.3rem 0.45rem;
   background: #f0fdfa;
   border: 1px solid #99f6e4;
   border-radius: 0.5rem;
+}
+body.staff-shell .bank-mc-picker-tools > button:not([data-bank-mc-clear]) {
+  padding: 0.25rem 0.55rem;
+  white-space: nowrap;
+}
+body.staff-shell .bank-mc-picker-tools [data-bank-mc-clear] {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0 0.15rem;
+  min-height: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  color: #0f766e;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 650;
+  text-decoration: underline;
+  cursor: pointer;
 }
 body.staff-shell .bank-mc-picker-selected {
   font-size: 0.78rem;
@@ -7541,6 +7560,20 @@ body.staff-shell .bank-bot-row {
   gap: 0.45rem;
   align-items: flex-start;
 }
+body.staff-shell .bank-bot-order {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  align-items: stretch;
+}
+body.staff-shell .bank-bot-order label {
+  width: 100%;
+}
+body.staff-shell .bank-bot-order select {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
 body.staff-shell .bank-bot-draft label {
   display: flex;
   flex-direction: column;
@@ -8260,9 +8293,11 @@ body.staff-shell .group-status-board .live-mark {
 body.staff-shell .live-responses-actions [hidden] {
   display: none;
 }
-body.staff-shell .live-hide-key-btn[aria-pressed="true"] {
+body.staff-shell #live-hide-key-btn[aria-pressed="true"],
+body.staff-shell button.secondary.live-hide-key-btn[aria-pressed="true"] {
   background: #0f172a;
   color: #f8fafc;
+  border-color: #0f172a;
 }
 /* MCK-155 gate N-1: Hide key also hides the Responses ticks. */
 body.staff-shell #live-responses-dialog.is-key-hidden input.is-key-tick {

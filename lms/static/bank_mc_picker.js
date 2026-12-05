@@ -325,7 +325,7 @@ export async function mountBankMcPicker(opts) {
             <button type="button" data-bank-mc-generate>Generate ranking</button>
             <button type="button" class="danger" data-bank-mc-remove disabled title="Select questions to remove">Remove</button>
             <button type="button" class="secondary" data-bank-mc-removed-btn>Recently removed</button>
-            <button type="button" class="secondary" data-bank-mc-clear>Clear</button>
+            <button type="button" class="bank-mc-picker-clear" data-bank-mc-clear>Clear</button>
           </div>`
         : ""
     }
