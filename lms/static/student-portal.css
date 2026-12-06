@@ -5023,3 +5023,14 @@ body.student-home .slides-pane.is-google-slide .slides-fit-stage .slides-card-im
     flex-shrink: 0;
   }
 }
+
+/* MCK-635: points the question was published with. */
+.student-live-pts {
+  flex: 0 0 auto;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid #45617a;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #e8f1f8;
+}

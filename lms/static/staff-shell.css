@@ -4105,6 +4105,12 @@ body.staff-shell .live-group-setup-chip.is-closed {
   background: #e2e8f0;
   color: #475569;
 }
+/* MCK-635: Points after Individual/Group on the pre-publish strip. */
+body.staff-shell .live-publish-points-muted {
+  font-size: 0.78rem;
+  font-weight: 650;
+  color: #64748b;
+}
 body.staff-shell .live-group-setup-noteams {
   display: inline-flex;
   align-items: center;
