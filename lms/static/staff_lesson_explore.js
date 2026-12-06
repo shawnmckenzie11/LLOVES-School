@@ -6,8 +6,9 @@
  * participation" hides students already on full. The bulk bar gives the
  * selected students full participation (one change row per missed question
  * whose weight is above 0). A cell popover edits Participated and Correct
- * (Poll has no Correct). Show Your Work cells, and the SYW column header,
- * open the shared step-through panel. A Back to Explore button returns
+ * (Poll, Ranking and Show Your Work have no Correct). Show Your Work cells,
+ * and the SYW column header, open the shared step-through panel, where the
+ * same Participated switch lives. A Back to Explore button returns
  * to the grid and keeps the current scroll and filter.
  *
  * Changes never edit a student's answer. The edited dot shows "Changed by
@@ -451,7 +452,7 @@ export async function openExplore(classId, row) {
         chip.title = text;
         chip.addEventListener("click", (event) => {
           event.stopPropagation();
-          if (q.editable) openPopover(q, student, chip);
+          if (q.editable && q.bucket !== "syw") openPopover(q, student, chip);
           else openPanel(q, student);
         });
         const holder = document.createElement("span");
