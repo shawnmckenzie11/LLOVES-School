@@ -362,6 +362,15 @@ class ExploreTests(RealVsTestFlowTests):
             with self.assertRaises(ex.ExploreError) as raised:
                 self._set("item:syw", sid, True, correct=True)
             self.assertIn("no Correct switch", str(raised.exception))
+            self.assertNotIn("Polls", str(raised.exception))
+        client = self._teacher_client()
+        res = client.post(
+            f"/api/classes/{self.class_id}/lesson-slides/explore/cell",
+            json={"run_key": RUN, "question_key": "item:syw", "student_id": ava,
+                  "participated": True, "correct": True},
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("no Correct switch", res.get_json().get("error", ""))
         self.assertEqual(self._answers(), answers)
         for sid, before in ((ava, 2), (ben, 4)):
             ex.clear_cell_change(self.school, self.class_id, RUN, "item:syw", sid)
