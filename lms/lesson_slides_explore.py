@@ -32,9 +32,12 @@ CREATE INDEX IF NOT EXISTS idx_participation_cell_changes_student
     ON participation_cell_changes (class_id, student_id);
 """
 
-#: Question types a teacher may change. Ranking and Show Your Work are read-only cells.
-EDITABLE_BUCKETS = frozenset({"mc", "numeric", "poll"})
-#: Types with a Correct switch. Poll has none.
+#: Question types a teacher may change (MCK-634 added ranking and syw).
+EDITABLE_BUCKETS = frozenset({"mc", "numeric", "poll", "ranking", "syw"})
+#: Types that are editable only while the item is counted (weight above 0), so a
+#: weight-0 group board keeps the read-only look.
+COUNTED_ONLY_BUCKETS = frozenset({"ranking", "syw"})
+#: Types with a Correct switch. Poll, Ranking and Show Your Work have none.
 CORRECT_BUCKETS = frozenset({"mc", "numeric"})
 _MAX_ANSWER_TEXT = 200
 
@@ -205,6 +208,8 @@ def _question_row(
     )
     # Formative points go through Approve & send only — no second Explore path.
     editable = (not record_only) and bucket in EDITABLE_BUCKETS and not is_vote and not formative
+    if bucket in COUNTED_ONLY_BUCKETS and int(weight) <= 0:
+        editable = False
     return {
         "question_key": str(question_key),
         "bucket": bucket,
@@ -437,6 +442,80 @@ def _formative_cell_states(
     return out
 
 
+def _run_ended_at(school: Any, class_id: int, run_key: str) -> str:
+    """Latest End stamp of a run's live sessions, or empty while any is still open."""
+    with school._lock:
+        rows = school.conn.execute(
+            "SELECT ended_at FROM live_class_sessions WHERE class_id = ? AND run_key = ?",
+            (int(class_id), str(run_key)),
+        ).fetchall()
+    stamps = [str(r["ended_at"] or "").strip() for r in rows]
+    return "" if not stamps or not all(stamps) else max(stamps)
+
+
+def _live_credit(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    questions: list[dict[str, Any]],
+    *,
+    ended_only: bool,
+) -> dict[tuple[int, str], dict[str, int]]:
+    """Live board credit (worth, completed, teacher steps) of one run's Show Your Work items.
+
+    The in-class chip counts credit written up to End (``ended_only``); the module
+    rollup counts every row. Only counted, non-formative Show Your Work questions
+    are read. Read-only.
+
+    Returns:
+        ``{(student_id, question_key): {worth, completed, delta}}``.
+    """
+    keys = [
+        str(q["question_key"])
+        for q in questions
+        if q.get("bucket") == "syw"
+        and not q.get("formative")
+        and not q.get("record_only")
+        and int(q.get("weight") or 0) > 0
+    ]
+    if not keys:
+        return {}
+    ended = _run_ended_at(school, class_id, run_key) if ended_only else ""
+    marks = ",".join("?" * len(keys))
+    try:
+        with school._lock:
+            rows = school.conn.execute(
+                f"""
+                SELECT student_id, question_key, worth, completed, delta
+                FROM board_poll_credit
+                WHERE run_key = ? AND question_key IN ({marks})
+                  AND (? = '' OR updated_at <= ?)
+                """,
+                (str(run_key), *keys, ended, ended),
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {
+        (int(r["student_id"]), str(r["question_key"])): {
+            "worth": int(r["worth"] or 0),
+            "completed": int(r["completed"] or 0),
+            "delta": int(r["delta"] or 0),
+        }
+        for r in rows
+    }
+
+
+def _live_earned(weight: int, answered: bool, credit: dict[str, int] | None) -> int | None:
+    """Points a student actually earned live on one item, held to 0..weight.
+
+    None when the item has no credit row (full weight applies when answered).
+    """
+    if credit is None:
+        return None
+    base = int(weight) if (answered or credit["completed"]) else 0
+    return max(0, min(int(weight), base + int(credit["delta"])))
+
+
 def read_run_cells(
     school: Any,
     class_id: int,
@@ -466,6 +545,7 @@ def read_run_cells(
     answers = _answers_by_cell(school, class_id, run_key)
     changes = _changes(school, class_id, run_key)
     formative_cells = _formative_cell_states(school, class_id, run_key, qs)
+    credits = _live_credit(school, class_id, run_key, qs, ended_only=True)
     if student_ids is None:
         ids = sorted({sid for sid, _ in answers} | {sid for sid, _ in changes})
     else:
@@ -501,6 +581,9 @@ def read_run_cells(
             out[(sid, qkey)] = {
                 "raw": raw,
                 "adjusted": adjusted,
+                "live_earned": _live_earned(
+                    int(q.get("weight") or 0), stored is not None, credits.get((sid, qkey))
+                ),
                 "changed": change is not None,
                 "changed_at": change["changed_at"] if change else "",
                 "source": stored["source"] if stored else "",
@@ -542,7 +625,10 @@ def module_cell_changes(
         slot_runs: Slot to the run key the module counts.
 
     Returns:
-        ``{pair_key: (adjusted participated, weight)}`` for changed cells only.
+        ``{pair_key: (adjusted participated, weight, credit_delta)}`` for changed
+        cells only. ``credit_delta`` is the teacher's live +/- steps on that Show
+        Your Work item, which the module total already carries, so turning the
+        cell off removes the item's whole earned credit and nothing else.
     """
     by_run: dict[str, dict[str, str]] = {}
     for pair in pairs:
@@ -550,17 +636,23 @@ def module_cell_changes(
         run = slot_runs.get(slot)
         if run and qkey:
             by_run.setdefault(run, {})[qkey] = pair
-    out: dict[str, tuple[bool, int]] = {}
+    out: dict[str, tuple[bool, int, int]] = {}
     for run, wanted in by_run.items():
         qs = [q for q in run_questions(school, class_id, run) if q["question_key"] in wanted]
         if not qs:
             continue
         cells = read_run_cells(school, class_id, run, student_ids=[int(student_id)], questions=qs)
+        credits = _live_credit(school, class_id, run, qs, ended_only=False)
         for q in qs:
             cell = cells.get((int(student_id), q["question_key"]))
             if not cell or not cell["changed"] or q["weight"] <= 0:
                 continue
-            out[wanted[q["question_key"]]] = (bool(cell["adjusted"]["participated"]), int(q["weight"]))
+            credit = credits.get((int(student_id), q["question_key"]))
+            out[wanted[q["question_key"]]] = (
+                bool(cell["adjusted"]["participated"]),
+                int(q["weight"]),
+                int(credit["delta"]) if credit else 0,
+            )
     return out
 
 
@@ -761,15 +853,24 @@ def run_graded_cell_participation_delta(
     cells: dict[tuple[int, str], dict[str, Any]],
     questions: list[dict[str, Any]],
     student_id: int,
+    *,
+    credit_in_base: bool = True,
 ) -> float:
     """Weighted delta from teacher Explore edits on graded question cells.
 
-    Cell edits apply on top of the chip base without rewriting stored answers.
+    Cell edits apply on top of the base total without rewriting stored answers.
+    Turning Participated off removes what the student actually earned on that
+    item: the live earned points (for example 2 of a 3-point board after a live
+    step down) when the base carries live credit, else the full weight. Turning
+    it on never raises partial credit; it only fills an unanswered cell with the
+    full weight. Each cell's adjusted credit stays within 0..weight.
 
     Args:
         cells: ``read_run_cells`` output for the run.
         questions: ``run_questions`` list for the graded grid.
         student_id: Roster id.
+        credit_in_base: True when the base total already includes live board
+            credit (the in-class chip); False for the weekly-report totals.
 
     Returns:
         Points added or removed versus the automatic participated score.
@@ -783,9 +884,15 @@ def run_graded_cell_participation_delta(
         cell = cells.get((sid, str(question.get("question_key") or "")))
         if cell is None:
             continue
-        raw_part = 1 if cell["raw"]["participated"] else 0
-        adj_part = 1 if cell["adjusted"]["participated"] else 0
-        delta += weight * (adj_part - raw_part)
+        raw_part = bool(cell["raw"]["participated"])
+        adj_part = bool(cell["adjusted"]["participated"])
+        if raw_part == adj_part:
+            continue
+        if adj_part:
+            delta += weight
+            continue
+        earned = cell.get("live_earned") if credit_in_base else None
+        delta -= weight if earned is None else min(weight, max(0, int(earned)))
     return delta
 
 
@@ -822,13 +929,14 @@ def official_run_participation(
         cells = read_run_cells(
             school, class_id, run_key, student_ids=[sid], questions=qs
         )
-    cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
     chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
     if chip_totals is not None:
         earned, offered = chip_totals
+        cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
         return max(0.0, float(earned) + cell_delta), int(offered)
     report = run_report_participation_totals(school, class_id, run_key, sid)
     if report is not None:
+        cell_delta = run_graded_cell_participation_delta(cells, qs, sid, credit_in_base=False)
         return max(0.0, float(report[0]) + cell_delta), int(report[1])
     part_n = 0.0
     part_of = 0
@@ -911,6 +1019,11 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                 "answer": answer_text(q["bucket"], q["_payload"], cell["answer"]),
                 "board_key": board,
             }
+            earned_live = cell.get("live_earned")
+            if earned_live is not None and cell["raw"]["participated"] and earned_live != q["weight"]:
+                # Show Your Work with live +/- steps: the panel shows "2 of 3 live", read-only.
+                out_cell["live_earned"] = int(earned_live)
+                out_cell["live_possible"] = int(q["weight"])
             if q.get("formative"):
                 out_cell["pending"] = bool(adj.get("pending"))
                 out_cell["earned"] = int(adj.get("earned") or 0)
@@ -1204,7 +1317,7 @@ def set_cell_change(
     part = _flag(participated)
     corr = _flag(correct)
     if corr is not None and not q["has_correct"]:
-        raise ExploreError("Polls have no Correct switch.")
+        raise ExploreError("This question has no Correct switch.")
     if part is None and corr is None:
         return clear_cell_change(school, class_id, run_key, question_key, student_id)
     with school._lock:
@@ -1252,6 +1365,7 @@ def cell_view(
     cell = read_run_cells(school, class_id, run_key, student_ids=[int(student_id)], questions=qs)[
         (int(student_id), str(question_key))
     ]
+    part_n, part_of = official_run_participation(school, class_id, run_key, int(student_id))
     return {
         "ok": True,
         "student_id": int(student_id),
@@ -1261,6 +1375,7 @@ def cell_view(
         "auto_participated": bool(cell["raw"]["participated"]),
         "auto_correct": cell["raw"]["correct"],
         "changed": cell["changed"],
+        "participation": {"n": part_n, "of": part_of},
     }
 
 

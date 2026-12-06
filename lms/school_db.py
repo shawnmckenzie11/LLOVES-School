@@ -50053,8 +50053,8 @@ class SchoolDB(LovesDB):
         return pairs
 
     def _as_participation_count(self, value: float | int) -> float | int:
-        """Keep whole participation totals as ints so 3/3 stays 3/3."""
-        number = float(value or 0)
+        """Keep whole participation totals as ints so 3/3 stays 3/3. Never below 0."""
+        number = max(0.0, float(value or 0))
         if abs(number - round(number)) < 1e-9:
             return int(round(number))
         return round(number, 2)
@@ -50278,13 +50278,15 @@ class SchoolDB(LovesDB):
             if run_key:
                 slot_runs[slot] = run_key
         delta = 0
-        for pair, (participated, weight) in module_cell_changes(
+        for pair, (participated, weight, credit_delta) in module_cell_changes(
             self, class_id, student_id, pairs, slot_runs
         ).items():
             if participated and pair not in answered:
                 delta += weight
             elif not participated and pair in answered:
-                delta -= weight
+                # Off removes the item's whole earned credit: its weight plus the
+                # live +/- steps the module total already carries (MCK-634).
+                delta -= weight + credit_delta
         return delta
 
     def participation_session_meta(self, class_id: int) -> dict[str, dict[str, Any]]:
