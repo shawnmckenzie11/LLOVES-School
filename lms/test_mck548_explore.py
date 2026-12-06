@@ -15,6 +15,7 @@ sys.path.insert(0, str(LMS_DIR.parent))
 os.environ.pop("GOOGLE_CLIENT_ID", None)
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
+from celebration import session_explore_points_delta  # noqa: E402
 import lesson_slides_explore as ex  # noqa: E402
 from test_mck207_real_vs_test_runs import RealVsTestFlowTests  # noqa: E402
 
@@ -140,13 +141,26 @@ class ExploreTests(RealVsTestFlowTests):
         poll = next(q for q in payload["questions"] if q["question_key"] == "item:poll")
         self.assertFalse(poll["has_correct"])
 
-    def test_show_your_work_is_not_editable_here(self) -> None:
-        """Board cells are read-only in Explore (feedback lives on the board copy)."""
+    def test_group_board_without_weight_is_not_editable(self) -> None:
+        """A weight-0 group board stays read-only: flag off, direct write refused (MCK-634)."""
+        payload = ex.explore_payload(self.school, self.class_id, RUN)
+        grp = next(q for q in payload["questions"] if q["question_key"] == "item:grp")
+        self.assertEqual((grp["weight"], grp["editable"]), (0, False))
         with self.assertRaises(ex.ExploreError):
             ex.set_cell_change(
-                self.school, self.class_id, RUN, "item:syw", self.students[0],
+                self.school, self.class_id, RUN, "item:grp", self.students[0],
                 participated=True, correct=None, changed_by=None,
             )
+        client = self._teacher_client()
+        body = {"run_key": RUN, "question_key": "item:grp", "student_id": self.students[0],
+                "participated": True}
+        res = client.post(f"/api/classes/{self.class_id}/lesson-slides/explore/cell", json=body)
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self._rows(), [])
+        ex.give_full_participation(
+            self.school, self.class_id, RUN, changed_by=None, student_ids=self.students
+        )
+        self.assertFalse(any(r[2] == "item:grp" for r in self._rows()))
 
     def test_bulk_fills_only_missed_items_with_weight(self) -> None:
         """One row per missed weight>0 item; answered and weight-0 items get none."""
@@ -291,6 +305,212 @@ class ExploreTests(RealVsTestFlowTests):
             other.post(f"{base}/full-participation", json={"run_key": RUN}).status_code, 403
         )
         self.assertEqual(self._rows(), [])
+
+    # --- MCK-634: Ranking and Show Your Work cells are editable (Participated only) ---
+
+    RANK = {"text": "Order these", "type": "ranking", "options": ["a", "b", "c"]}
+    FORMATIVE = {"text": "Explain", "type": "poll", "answer_with": "board", "live_points": 3,
+                 "formative_item": True}
+    VOTE = {"text": "Vote", "type": "mc", "choices": ["x", "y"], "vote_source": {"from": "x"}}
+
+    def _add_item(self, key: str, body: dict, kind: str) -> None:
+        """Seed one more graded item on the fixture run."""
+        self.school.conn.execute(
+            "INSERT INTO participation_items (class_id, run_key, live_module, live_slot, "
+            "question_key, item_json, prompt_kind, offered_at) VALUES (?, ?, 'M1', 'C1', ?, ?, ?, ?)",
+            (self.class_id, RUN, key, json.dumps(body), kind, "2026-10-28T14:09:00"),
+        )
+        self.school.conn.commit()
+
+    def _answer(self, sid: int, key: str, answer: dict) -> None:
+        """Seed one stored answer on the fixture run."""
+        self.school.conn.execute(
+            "INSERT INTO participation_answers (class_id, run_key, live_module, question_key, "
+            "student_id, source, answer_json, answered_at) VALUES (?, ?, 'M1', ?, ?, 'catchup', ?, ?)",
+            (self.class_id, RUN, key, sid, json.dumps(answer), "2026-10-28T14:11:00"),
+        )
+        self.school.conn.commit()
+
+    def _official(self, sid: int) -> tuple[float, int]:
+        """Official participation (earned, offered) the grid, report and chip share."""
+        return ex.official_run_participation(self.school, self.class_id, RUN, sid)
+
+    def _question(self, key: str) -> dict:
+        payload = ex.explore_payload(self.school, self.class_id, RUN)
+        return next(q for q in payload["questions"] if q["question_key"] == key)
+
+    def _set(self, key: str, sid: int, participated: bool, correct=None) -> dict:
+        return ex.set_cell_change(
+            self.school, self.class_id, RUN, key, sid,
+            participated=participated, correct=correct, changed_by=int(self.teacher["id"]),
+        )
+
+    def test_syw_participated_moves_official_participation_by_the_weight(self) -> None:
+        """Off on an answered board removes its weight (3); on for a miss adds it; Undo restores."""
+        ava, ben = self.students
+        self._answer(ben, "item:syw", {"text": "my board"})
+        answers = self._answers()
+        syw = self._question("item:syw")
+        self.assertEqual((syw["editable"], syw["has_correct"], syw["weight"]), (True, False, 3))
+        self.assertEqual(self._official(ben), (4, 6))
+        self.assertEqual(self._official(ava), (2, 6))
+        out = self._set("item:syw", ben, False)
+        self.assertEqual(self._official(ben), (1, 6))
+        self.assertEqual(out["participation"], {"n": 1, "of": 6})
+        self._set("item:syw", ava, True)
+        self.assertEqual(self._official(ava), (5, 6))
+        for sid in (ava, ben):
+            with self.assertRaises(ex.ExploreError) as raised:
+                self._set("item:syw", sid, True, correct=True)
+            self.assertIn("no Correct switch", str(raised.exception))
+            self.assertNotIn("Polls", str(raised.exception))
+        client = self._teacher_client()
+        res = client.post(
+            f"/api/classes/{self.class_id}/lesson-slides/explore/cell",
+            json={"run_key": RUN, "question_key": "item:syw", "student_id": ava,
+                  "participated": True, "correct": True},
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("no Correct switch", res.get_json().get("error", ""))
+        self.assertEqual(self._answers(), answers)
+        for sid, before in ((ava, 2), (ben, 4)):
+            ex.clear_cell_change(self.school, self.class_id, RUN, "item:syw", sid)
+            self.assertEqual(self._official(sid), (before, 6))
+        self.assertEqual(self._rows(), [])
+
+    def test_ranking_cell_is_participated_only(self) -> None:
+        """Ranking edits move participation by 1, never Score, and refuse Correct."""
+        ava, ben = self.students
+        self._add_item("item:rank", self.RANK, "ranking")
+        self._answer(ben, "item:rank", {"order": ["b", "a", "c"]})
+        answers = self._answers()
+        rank = self._question("item:rank")
+        self.assertEqual((rank["editable"], rank["has_correct"], rank["weight"]), (True, False, 1))
+        payload = ex.explore_payload(self.school, self.class_id, RUN)
+        cell = next(c for c in self._student(payload, ben)["cells"] if c["question_key"] == "item:rank")
+        self.assertEqual(cell["answer"], "b > a > c")
+        score = self._student(payload, ben)["score"]
+        n0, of = self._official(ben)
+        self._set("item:rank", ben, False)
+        self.assertEqual(self._official(ben), (n0 - 1, of))
+        self._set("item:rank", ava, True)
+        self.assertEqual(self._official(ava)[0], 3)
+        for sid in (ava, ben):
+            with self.assertRaises(ex.ExploreError):
+                self._set("item:rank", sid, True, correct=True)
+        after = ex.explore_payload(self.school, self.class_id, RUN)
+        self.assertEqual(self._student(after, ben)["score"], score)
+        self.assertEqual(self._answers(), answers)
+        ex.clear_cell_change(self.school, self.class_id, RUN, "item:rank", ben)
+        ex.clear_cell_change(self.school, self.class_id, RUN, "item:rank", ava)
+        self.assertEqual(self._official(ben), (n0, of))
+        self.assertEqual(self._rows(), [])
+
+    def test_cell_edits_never_move_the_denominator(self) -> None:
+        """Offered stays 6 on every edit, even Participated on with no live responses."""
+        ava, ben = self.students
+        self._add_item("item:rank", self.RANK, "ranking")
+        offered = self._official(ava)[1]
+        for key in ("item:syw", "item:rank"):
+            self._set(key, ava, True)
+            self.assertEqual(self._official(ava)[1], offered)
+            self._set(key, ben, False)
+            self.assertEqual(self._official(ben)[1], offered)
+
+    def test_formative_and_vote_stay_refused_by_flag_and_direct_write(self) -> None:
+        """Formative stays on Approve & send; a vote MC stays record-only (MCK-618, MCK-608)."""
+        self._add_item("item:form", self.FORMATIVE, "poll")
+        self._add_item("item:vote", self.VOTE, "mc")
+        client = self._teacher_client()
+        for key in ("item:form", "item:vote"):
+            self.assertFalse(self._question(key)["editable"], key)
+            with self.assertRaises(ex.ExploreError):
+                self._set(key, self.students[0], True)
+            body = {"run_key": RUN, "question_key": key, "student_id": self.students[0],
+                    "participated": True}
+            res = client.post(f"/api/classes/{self.class_id}/lesson-slides/explore/cell", json=body)
+            self.assertEqual(res.status_code, 400, key)
+        self.assertEqual(self._rows(), [])
+
+    def test_edit_writes_only_the_change_row(self) -> None:
+        """No session_scores.points write (MCK-72), no answers rewrite, one count per edit."""
+        ava = self.students[0]
+        game = self.school.game
+        def scores() -> list[tuple]:
+            return [tuple(r) for r in game.conn.execute("SELECT * FROM session_scores ORDER BY rowid")]
+        before_scores, before_answers = scores(), self._answers()
+        self._set("item:syw", ava, True)
+        self._set("item:syw", ava, True)
+        self.assertEqual(scores(), before_scores)
+        self.assertEqual(self._answers(), before_answers)
+        self.assertEqual(len(self._rows()), 1)
+        self.assertEqual(self._official(ava), (5, 6))
+
+    def test_other_teacher_cannot_edit_and_students_never_see_edit_flags(self) -> None:
+        """Owner-only route, read-only Class List grid, no Score or flags in student payloads."""
+        client = self._teacher_client()
+        base = f"/api/classes/{self.class_id}/lesson-slides/explore"
+        body = {"run_key": RUN, "question_key": "item:syw", "student_id": self.students[0],
+                "participated": True}
+        self.school.register_staff("other@gmail.com")
+        other = self.app.test_client()
+        other.get("/auth/google?portal=staff")
+        other.get("/auth/google/callback?email=other@gmail.com&name=O")
+        code = self.school.get_user_by_email("other@gmail.com")["verification_code"]
+        other.post("/verify-email", data={"code": code})
+        self.assertEqual(other.post(f"{base}/cell", json=body).status_code, 403)
+        self.assertEqual(client.post(f"{base}/cell", json=body).status_code, 200)
+        self.assertEqual(other.delete(f"{base}/cell", json=body).status_code, 403)
+        self.assertEqual(len(self._rows()), 1)
+        dash = self.school.student_dashboard_payload(self.class_id, self.students[0])
+        text = json.dumps(dash, default=str)
+        for leak in ("editable", "live_earned", "changed_by", "participation_cell_changes"):
+            self.assertNotIn(leak, text)
+
+    def test_bulk_fills_a_missed_ranking_cell_and_syw_as_before(self) -> None:
+        """Bulk full participation fills a missed Ranking cell the same way it fills Show Your Work."""
+        ava, ben = self.students
+        self._add_item("item:rank", self.RANK, "ranking")
+        self._set("item:rank", ben, False)
+        ex.give_full_participation(self.school, self.class_id, RUN, changed_by=None, student_ids=[ava, ben])
+        rows = {(r[2], r[3]): r[4] for r in self._rows()}
+        self.assertEqual(rows[("item:rank", ava)], 1)
+        self.assertEqual(rows[("item:rank", ben)], 1)
+        self.assertEqual(rows[("item:syw", ava)], 1)
+        self.assertEqual(rows[("item:syw", ben)], 1)
+
+
+    def test_most_engaged_syw_off_subtracts_the_weight(self) -> None:
+        """Participated off on an answered 3-point board removes 3 from Most Engaged, not 0.
+
+        Fails if celebration.py still reads cell["auto"] (read_run_cells stores
+        the automatic score under "raw").
+        """
+        ben = self.students[1]
+        self._answer(ben, "item:syw", {"text": "my board"})
+        self.assertEqual(session_explore_points_delta(self.school, self.class_id, ben, RUN), 0.0)
+        self._set("item:syw", ben, False)
+        self.assertEqual(session_explore_points_delta(self.school, self.class_id, ben, RUN), -3.0)
+
+    def test_most_engaged_syw_on_when_already_in_is_zero(self) -> None:
+        """Participated on for a board the student already answered adds nothing.
+
+        Fails if celebration.py still reads cell["auto"], which would add +3.
+        """
+        ben = self.students[1]
+        self._answer(ben, "item:syw", {"text": "my board"})
+        self._set("item:syw", ben, True)
+        self.assertEqual(session_explore_points_delta(self.school, self.class_id, ben, RUN), 0.0)
+
+    def test_most_engaged_correct_only_edit_on_an_answered_mc_is_zero(self) -> None:
+        """A Correct-only change on an already-answered MC must not add a Most Engaged point.
+
+        Fails if celebration.py still reads cell["auto"], which would add +1.
+        """
+        ava = self.students[0]
+        self._set("item:mc", ava, True, correct=False)
+        self.assertEqual(session_explore_points_delta(self.school, self.class_id, ava, RUN), 0.0)
+
 
 
 class ModuleRollupTests(RealVsTestFlowTests):

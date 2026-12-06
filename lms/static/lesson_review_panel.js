@@ -114,7 +114,12 @@ export async function writeCell(ctx, studentId, questionKey, next) {
     cell.changed = Boolean(payload.changed);
   }
   const student = (ctx.data.students || []).find((s) => Number(s.student_id) === Number(studentId));
-  if (student) recount(ctx.data, student);
+  if (student) {
+    recount(ctx.data, student);
+    // The server's official total wins: a board with live partial credit
+    // is not simply weight x Participated.
+    if (payload.participation) student.participation = payload.participation;
+  }
   return payload;
 }
 
@@ -209,11 +214,19 @@ export function cellEditor(ctx, question, studentId, hooks = {}) {
       status.textContent = String(err?.message || "That didn't save.");
     }
   };
+  const weight = Number(question.weight || 0);
+  const switchLabel = question.bucket === "syw" && weight > 0 ? `Participated · ${weight} pts` : "Participated";
   box.appendChild(
-    switchControl("Participated", draft.participated, (on) => {
+    switchControl(switchLabel, draft.participated, (on) => {
       draft.participated = on;
     }),
   );
+  if (cell.live_earned != null && cell.live_possible != null) {
+    const live = document.createElement("p");
+    live.className = "hint ls-live-credit";
+    live.textContent = `${cell.live_earned} of ${cell.live_possible} live`;
+    box.appendChild(live);
+  }
   if (question.has_correct) {
     const correct = switchControl("Correct", draft.correct === true, (on) => {
       draft.correct = on;
@@ -227,7 +240,7 @@ export function cellEditor(ctx, question, studentId, hooks = {}) {
   } else {
     const note = document.createElement("p");
     note.className = "hint";
-    note.textContent = "Poll questions hide the Correct switch.";
+    note.textContent = `${BUCKET_LABEL[question.bucket] || "This"} questions hide the Correct switch.`;
     box.appendChild(note);
   }
   if (cell.changed) {
