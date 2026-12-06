@@ -561,7 +561,9 @@ class StudentOwnerResolveTests(_School):
         class_id = self._class_for(int(owner["id"]), ["Ada"])
         live = self._live(class_id, int(owner["id"]))
         token = "cu-owner-token"
-        now = "2026-11-06T12:00:00"
+        from datetime import datetime, timedelta
+
+        now = (datetime.now() - timedelta(days=2)).replace(microsecond=0).isoformat()
         self.school.conn.execute(
             """
             INSERT INTO catchup_links (
@@ -720,7 +722,9 @@ class FeatureScreenTests(_School):
 
         run_key = str(live["run_key"])
         token = f"cu{int(live['id'])}c{int(class_id)}"
-        now = "2026-11-06T12:00:00"
+        from datetime import datetime, timedelta
+
+        now = (datetime.now() - timedelta(days=2)).replace(microsecond=0).isoformat()
         self.school.conn.execute(
             """
             INSERT OR IGNORE INTO participation_runs
