@@ -302,10 +302,15 @@ class OfferedTests(LoaderFixture, unittest.TestCase):
         self.assertEqual(self._offered(), base)
 
     def test_unmarked_item_keeps_the_611_rule(self) -> None:
-        """Without the marker an Explore edit still never moves offered."""
+        """Without a valid marker an Explore edit still never moves offered.
+
+        A marker that is not a whole number 1–5 (here the text "3") counts
+        as no marker.
+        """
         base = self._offered()
         self._item(self.run_a, self.KEY, "poll",
-                   {"type": "poll", "answer_with": "board", "live_points": 3, "text": "Old"})
+                   {"type": "poll", "answer_with": "board", "live_points": 3, "text": "Old",
+                    POINTS_SET_AT_PUBLISH_KEY: "3"})
         self._set(self.aspen, True)
         self.assertEqual(self._offered(), base)
 
