@@ -6917,7 +6917,7 @@ function liveQuestionControlStrip(parts) {
   const closedLabel = closed ? parts.closedCopy || "" : "";
   const relocate = parts.relocateHtml || "";
   const actions = `${points}${reveal}${minimize}${closeOrPublish}${closedLabel}${relocate}`;
-  const above = `${groupSetup}${pointsPick}${groupOpts}${confirming ? publishBlock : ""}`;
+  const above = `${groupSetup}${groupOpts}${pointsPick}${confirming ? publishBlock : ""}`;
   const row =
     graphControls || actions
       ? `<div class="live-q-footer" data-live-q-footer="1">${graphControls}<div class="live-q-footer-actions">${actions}</div></div>`
