@@ -20,6 +20,25 @@ assert.equal(publishPointsPrefill({ live_points: 0 }), 1);
 assert.equal(publishPointsPrefill({ live_points: 9 }), 5);
 assert.equal(publishPointsPrefill({}), 1);
 
+// A 0-point Show Your Work board stays Practice until the teacher picks 1–5.
+const practice = publishPointsHtml({
+  ...base,
+  typeLabel: "Show Your Work",
+  item: { type: "poll", answer_with: "board", live_points: 0 },
+});
+assert.match(practice, />Practice</);
+assert.doesNotMatch(practice, / checked/);
+assert.equal((practice.match(/data-publish-points="7"/g) || []).length, 5);
+assert.match(
+  publishPointsHtml({
+    ...base,
+    typeLabel: "Show Your Work",
+    item: { type: "poll", answer_with: "board", live_points: 0 },
+    pick: 4,
+  }),
+  /value="4" data-publish-points="7" checked/
+);
+
 // The teacher's pick wins over the prefill.
 assert.match(
   publishPointsHtml({ ...base, item: { live_points: 1 }, pick: 4 }),

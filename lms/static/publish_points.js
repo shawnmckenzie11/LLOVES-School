@@ -112,20 +112,31 @@ export function publishPointsHtml(opts) {
   if (opts.group) {
     return `<span class="live-publish-points-muted" data-publish-points-team="${id}">${esc(C.team)}</span>`;
   }
-  const current = Number(opts.pick) || publishPointsPrefill(item);
+  const practice = opts.typeLabel === "Show Your Work" && Number(item.live_points) === 0;
+  const pick = Number(opts.pick);
+  const current =
+    Number.isInteger(pick) && pick >= PUBLISH_POINTS_MIN && pick <= PUBLISH_POINTS_MAX
+      ? pick
+      : practice
+        ? null
+        : publishPointsPrefill(item);
   const name = `publish-points-${id}`;
   const choices = [];
   for (let n = PUBLISH_POINTS_MIN; n <= PUBLISH_POINTS_MAX; n += 1) {
-    const on = n === current;
+    const on = current != null && n === current;
     choices.push(
       `<label class="live-group-setup-choice${on ? " is-on" : ""}"><input type="radio" name="${name}" value="${n}" data-publish-points="${id}"${
         on ? " checked" : ""
       }><span>${n}</span></label>`
     );
   }
+  const practiceChip =
+    practice && current == null
+      ? `<span class="live-publish-points-muted" data-publish-points-practice="${id}">${esc(C.practice)}</span>`
+      : "";
   return `<fieldset class="live-group-setup live-publish-points" data-publish-points-key="${id}"><legend>${esc(
     C.legend
-  )}</legend><span class="live-group-setup-seg">${choices.join("")}</span></fieldset>`;
+  )}</legend>${practiceChip}<span class="live-group-setup-seg">${choices.join("")}</span></fieldset>`;
 }
 
 /**

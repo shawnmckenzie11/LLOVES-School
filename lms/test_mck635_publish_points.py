@@ -156,6 +156,48 @@ class PublishLiveTests(unittest.TestCase):
         self.school.apply_student_live_engagement(payload, self.session_id, self.class_id, sid)
         return str(payload["me"]["engagement"])
 
+    def _scores(self) -> list[tuple]:
+        game = self.school.game
+        with game._lock:
+            return [tuple(r) for r in game.conn.execute("SELECT * FROM session_scores ORDER BY rowid")]
+
+    def _pin_session_scores(self) -> None:
+        """Keep a session_scores row so a points write at End would be visible."""
+        if self._scores():
+            return
+        game = self.school.game
+        with game._lock:
+            sess = game.conn.execute("SELECT id FROM sessions ORDER BY id DESC LIMIT 1").fetchone()
+            if sess is None:
+                self.fail("no game session to pin scores on")
+            game.conn.execute(
+                "INSERT INTO session_scores (session_id, student_id, present, points) VALUES (?, ?, 1, 0)",
+                (int(sess["id"]), int(self.ids[0])),
+            )
+            game.conn.commit()
+        self.assertTrue(self._scores())
+
+    def _participation_counts(self) -> tuple[int, int]:
+        with self.school._lock:
+            items = int(self.school.conn.execute(
+                "SELECT COUNT(*) AS n FROM participation_items WHERE class_id = ?",
+                (self.class_id,),
+            ).fetchone()["n"])
+            answers = int(self.school.conn.execute(
+                "SELECT COUNT(*) AS n FROM participation_answers WHERE class_id = ?",
+                (self.class_id,),
+            ).fetchone()["n"])
+        return items, answers
+
+    def _run_key(self) -> str:
+        with self.school._lock:
+            row = self.school.conn.execute(
+                "SELECT run_key FROM participation_items WHERE class_id = ? LIMIT 1",
+                (self.class_id,),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        return str(row["run_key"])
+
     def test_publish_stamps_the_run_copy_and_survives_a_deck_refresh(self) -> None:
         """Points 3 lands on item_json, the prompt payload and the push card."""
         item = self._add("Stamp", MC)
@@ -229,28 +271,111 @@ class PublishLiveTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.get_json())
         self.assertEqual(self._item("Board")["item"][POINTS_SET_AT_PUBLISH_KEY], 4)
 
+    def test_untouched_zero_point_syw_stays_practice(self) -> None:
+        """An old 0-point Show Your Work board published with no pick stays Practice."""
+        board = {"type": "poll", "answer_with": "board", "live_points": 0}
+        item = self._add("Practice", board)
+        res = self.client.post(
+            f"/api/live-sessions/{self.session_id}/items/{int(item['id'])}/publish",
+            json={"publish_mode": "individual"},
+        )
+        self.assertEqual(res.status_code, 200, res.get_json())
+        body = self._item("Practice")["item"]
+        self.assertNotIn(POINTS_SET_AT_PUBLISH_KEY, body)
+        self.assertNotIn("board_worth_floor", body)
+        self.assertEqual(float(body["live_points"]), 0.0)
+        self.assertEqual(item_participation_weight("poll", item_json=body), 0)
+        picked = self._add("Now four", board)
+        stamped = self._publish(picked, 4)
+        self.assertEqual(stamped.status_code, 200, stamped.get_json())
+        body = self._item("Now four")["item"]
+        self.assertEqual((body[POINTS_SET_AT_PUBLISH_KEY], int(body["live_points"])), (4, 4))
+        self.assertEqual(item_participation_weight("poll", item_json=body), 4)
+
     def test_end_and_explore_never_write_session_points(self) -> None:
-        """MCK-72: End adds participation once; an Explore edit writes no session_scores.points."""
+        """MCK-72: End captures once and never writes session_scores.points."""
         item = self._add("Ended", MC)
         self._publish(item, 3)
+        self.school.submit_live_prompt_response(
+            int(self._item("Ended")["prompt_id"]), self.ids[0], {"choice": "A"}
+        )
+        self._pin_session_scores()
+        before = self._scores()
         self.school.end_live_class_session(self.session_id, record_participation=True)
+        self.assertEqual(self._scores(), before)
+        first = self._participation_counts()
+        self.assertEqual(first[0], 1)
+        self.assertEqual(first[1], 1)
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        self.assertEqual(self._scores(), before)
+        self.assertEqual(self._participation_counts(), first)
+        run = self._run_key()
         with self.school._lock:
-            run = self.school.conn.execute(
-                "SELECT run_key, question_key FROM participation_items WHERE class_id = ?",
+            key = self.school.conn.execute(
+                "SELECT question_key FROM participation_items WHERE class_id = ?",
                 (self.class_id,),
-            ).fetchone()
-        game = self.school.game
-
-        def scores() -> list[tuple]:
-            with game._lock:
-                return [tuple(r) for r in game.conn.execute("SELECT * FROM session_scores ORDER BY rowid")]
-
-        before = scores()
+            ).fetchone()["question_key"]
         with self.app.app_context():
-            EX.set_cell_change(self.school, self.class_id, run["run_key"], run["question_key"],
-                               self.ids[1], participated=True, correct=None,
-                               changed_by=int(self.teacher["id"]))
-        self.assertEqual(scores(), before)
+            EX.set_cell_change(
+                self.school, self.class_id, run, key, self.ids[1],
+                participated=True, correct=None, changed_by=int(self.teacher["id"]),
+            )
+        self.assertEqual(self._scores(), before)
+
+    def test_quit_saves_nothing(self) -> None:
+        """Quit drops the live run and writes no participation or session_scores.points."""
+        item = self._add("Quit", MC)
+        self._publish(item, 3)
+        self.school.submit_live_prompt_response(
+            int(self._item("Quit")["prompt_id"]), self.ids[0], {"choice": "A"}
+        )
+        self._pin_session_scores()
+        before = self._scores()
+        self.school.wipe_live_sessions_for_class(
+            self.class_id, session_ids=[self.session_id], purge_kept=True
+        )
+        self.assertEqual(self._participation_counts(), (0, 0))
+        self.assertEqual(self._scores(), before)
+
+    def test_earned_never_exceeds_offered_on_the_real_chip_path(self) -> None:
+        """Official chip path (not mocked off): earned stays <= offered after End and Explore."""
+        self._add("Answered", MC)
+        self._add("Unanswered", MC)
+        self._publish(self._item("Answered"), 5)
+        self._publish(self._item("Unanswered"), 4)
+        self.school.submit_live_prompt_response(
+            int(self._item("Answered")["prompt_id"]), self.ids[0], {"choice": "A"}
+        )
+        self.assertEqual((self._chip(self.ids[0]), self._chip(self.ids[1])), ("5/9", "0/9"))
+        self.school.end_live_class_session(self.session_id, record_participation=True)
+        run = self._run_key()
+        with self.app.app_context():
+            for sid in self.ids:
+                earned, offered = EX.official_run_participation(
+                    self.school, self.class_id, run, sid
+                )
+                self.assertLessEqual(earned, offered, sid)
+                self.assertIsNotNone(
+                    EX.run_chip_participation_totals(self.school, self.class_id, run, sid)
+                )
+        with self.school._lock:
+            rows = list(self.school.conn.execute(
+                "SELECT question_key, item_json FROM participation_items WHERE class_id = ?",
+                (self.class_id,),
+            ))
+        unanswered_key = next(
+            str(r["question_key"]) for r in rows if "Unanswered" in str(r["item_json"] or "")
+        )
+        with self.app.app_context():
+            EX.set_cell_change(
+                self.school, self.class_id, run, unanswered_key, self.ids[1],
+                participated=True, correct=None, changed_by=int(self.teacher["id"]),
+            )
+            for sid in self.ids:
+                earned, offered = EX.official_run_participation(
+                    self.school, self.class_id, run, sid
+                )
+                self.assertLessEqual(earned, offered, sid)
 
 
 class OfferedTests(LoaderFixture, unittest.TestCase):
@@ -300,6 +425,22 @@ class OfferedTests(LoaderFixture, unittest.TestCase):
         self.assertEqual(self._offered(), base + 3)
         self._set(self.aspen, None)
         self.assertEqual(self._offered(), base)
+
+    def test_explore_toggle_off_does_not_add_offered(self) -> None:
+        """An Explore off edit on an unanswered stamped item does not move offered."""
+        base = self._offered()
+        self._stamped(3)
+        self._set(self.aspen, False)
+        self.assertEqual(self._offered(), base)
+
+    def test_catchup_credit_on_a_marked_item_enters_offered(self) -> None:
+        """A catch-up answer on an unanswered stamped item adds it to offered once."""
+        base = self._offered()
+        self._stamped(3)
+        self._answer(self.run_a, self.KEY, self.cedar, "catchup", "2026-12-02T15:00:00")
+        self.assertEqual(self._offered(), base + 3)
+        self._answer(self.run_a, self.KEY, self.birch, "catchup", "2026-12-02T16:00:00")
+        self.assertEqual(self._offered(), base + 3)
 
     def test_unmarked_item_keeps_the_611_rule(self) -> None:
         """Without a valid marker an Explore edit still never moves offered.

@@ -26129,12 +26129,19 @@ class SchoolDB(LovesDB):
             item = self.get_live_session_item(session_id, int(item["id"]))
         if picked is not None:
             item = self._stamp_published_points(session_id, item, picked)
-        if board_question and response_mode == "individual":
+        # MCK-635: an untouched 0-point Show Your Work board stays Practice
+        # (weight 0, no stamp). The MCK-514 floor would have raised it to 1.
+        if board_question and response_mode == "individual" and picked is not None:
             item = self._stamp_board_worth_floor(session_id, item)
         prompt = self._ensure_prompt_for_live_item(item)
         if picked is not None and prompt is not None:
             prompt = self._stamp_prompt_published_points(prompt, picked)
-        if board_question and response_mode == "individual" and prompt is not None:
+        if (
+            board_question
+            and response_mode == "individual"
+            and prompt is not None
+            and picked is not None
+        ):
             prompt = self._stamp_prompt_board_worth_floor(prompt)
         if prompt is not None and self.rank_display_order(item):
             prompt = self._sync_prompt_rank_display_order(int(item["id"]), prompt)
