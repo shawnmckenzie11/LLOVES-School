@@ -301,16 +301,27 @@ def session_explore_points_delta(
 
     Returns:
         Net weight added or removed by teacher cell changes in that run.
+        Uses :func:`lesson_slides_explore.run_graded_cell_participation_delta`
+        with ``credit_in_base`` set the same way as official totals (chip
+        path vs weekly-report path).
     """
     run = str(run_key or "").strip()
     if not run:
         return 0.0
     try:
-        from lesson_slides_explore import class_has_changes, read_run_cells, run_questions
+        from lesson_slides_explore import (
+            class_has_changes,
+            read_run_cells,
+            run_chip_participation_totals,
+            run_graded_cell_participation_delta,
+            run_questions,
+        )
     except ImportError:
         from lms.lesson_slides_explore import (  # type: ignore
             class_has_changes,
             read_run_cells,
+            run_chip_participation_totals,
+            run_graded_cell_participation_delta,
             run_questions,
         )
 
@@ -326,21 +337,14 @@ def session_explore_points_delta(
         student_ids=[int(student_id)],
         questions=questions,
     )
-    delta = 0.0
-    for question in questions:
-        weight = float(question.get("weight") or 0)
-        if weight <= 0:
-            continue
-        cell = cells.get((int(student_id), str(question["question_key"])))
-        if not cell or not cell.get("changed"):
-            continue
-        auto_part = bool((cell.get("auto") or {}).get("participated"))
-        adj_part = bool((cell.get("adjusted") or {}).get("participated"))
-        if adj_part and not auto_part:
-            delta += weight
-        elif not adj_part and auto_part:
-            delta -= weight
-    return delta
+    # Same helper and chip-vs-report credit_in_base as official_run_participation.
+    credit_in_base = (
+        run_chip_participation_totals(school, int(class_id), run, int(student_id))
+        is not None
+    )
+    return run_graded_cell_participation_delta(
+        cells, questions, int(student_id), credit_in_base=credit_in_base
+    )
 
 
 def session_ranking_participation_points(

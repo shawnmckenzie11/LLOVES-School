@@ -891,6 +891,11 @@ def run_graded_cell_participation_delta(
         if adj_part:
             delta += weight
             continue
+        # When the item is not in the chip base (credit written after End,
+        # or a catch-up answer) ``live_earned`` is None, so off removes the
+        # full weight. official_run_participation then floors at 0, which
+        # can wipe sibling credit already in the chip (for example 2 → 0).
+        # Same as main for a catch-up MC; left as is (MCK-634).
         earned = cell.get("live_earned") if credit_in_base else None
         delta -= weight if earned is None else min(weight, max(0, int(earned)))
     return delta

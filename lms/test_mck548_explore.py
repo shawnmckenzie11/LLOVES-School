@@ -15,6 +15,7 @@ sys.path.insert(0, str(LMS_DIR.parent))
 os.environ.pop("GOOGLE_CLIENT_ID", None)
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
 
+from celebration import session_explore_points_delta  # noqa: E402
 import lesson_slides_explore as ex  # noqa: E402
 from test_mck207_real_vs_test_runs import RealVsTestFlowTests  # noqa: E402
 
@@ -477,6 +478,39 @@ class ExploreTests(RealVsTestFlowTests):
         self.assertEqual(rows[("item:rank", ben)], 1)
         self.assertEqual(rows[("item:syw", ava)], 1)
         self.assertEqual(rows[("item:syw", ben)], 1)
+
+
+    def test_most_engaged_syw_off_subtracts_the_weight(self) -> None:
+        """Participated off on an answered 3-point board removes 3 from Most Engaged, not 0.
+
+        Fails if celebration.py still reads cell["auto"] (read_run_cells stores
+        the automatic score under "raw").
+        """
+        ben = self.students[1]
+        self._answer(ben, "item:syw", {"text": "my board"})
+        self.assertEqual(session_explore_points_delta(self.school, self.class_id, ben, RUN), 0.0)
+        self._set("item:syw", ben, False)
+        self.assertEqual(session_explore_points_delta(self.school, self.class_id, ben, RUN), -3.0)
+
+    def test_most_engaged_syw_on_when_already_in_is_zero(self) -> None:
+        """Participated on for a board the student already answered adds nothing.
+
+        Fails if celebration.py still reads cell["auto"], which would add +3.
+        """
+        ben = self.students[1]
+        self._answer(ben, "item:syw", {"text": "my board"})
+        self._set("item:syw", ben, True)
+        self.assertEqual(session_explore_points_delta(self.school, self.class_id, ben, RUN), 0.0)
+
+    def test_most_engaged_correct_only_edit_on_an_answered_mc_is_zero(self) -> None:
+        """A Correct-only change on an already-answered MC must not add a Most Engaged point.
+
+        Fails if celebration.py still reads cell["auto"], which would add +1.
+        """
+        ava = self.students[0]
+        self._set("item:mc", ava, True, correct=False)
+        self.assertEqual(session_explore_points_delta(self.school, self.class_id, ava, RUN), 0.0)
+
 
 
 class ModuleRollupTests(RealVsTestFlowTests):

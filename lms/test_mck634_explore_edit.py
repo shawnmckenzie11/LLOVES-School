@@ -170,6 +170,19 @@ class PartialCreditTests(LoaderFixture, unittest.TestCase):
             )
         self.assertEqual(offered, again)
 
+    def test_off_when_the_item_is_not_in_the_chip_base_floors_over_sibling_credit(self) -> None:
+        """Catch-up answers have no live_earned, so off subtracts the full weight.
+
+        A chip base of 2 (sibling credit) minus this 3-point board floors at 0,
+        wiping that sibling credit. Same as main for a catch-up MC. Pinned,
+        not changed (MCK-634).
+        """
+        self._answer(self.run_a, KEY, self.cedar, "catchup", "2026-12-02T16:00:00")
+        with mock.patch.object(EX, "run_chip_participation_totals", return_value=(2.0, 7)):
+            self.assertEqual(self._official(self.cedar), (2.0, 7))
+            self._set(self.cedar, False)
+            self.assertEqual(self._official(self.cedar), (0.0, 7))
+
 
 if __name__ == "__main__":
     unittest.main()
