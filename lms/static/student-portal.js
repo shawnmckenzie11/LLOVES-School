@@ -21,6 +21,7 @@ import {
 import { mcResultsGraphHtml, numericResultsGraphHtml } from "/static/mc_results_graph.js";
 import { compareQuestionPushOrder, questionPushLabel } from "/static/student_question_order.js";
 import { cardOwnsLivePrompt } from "/static/live_prompt_once.js";
+import { phonePointsChipHtml } from "/static/publish_points.js";
 import { liveTiming } from "/static/live_timing.js";
 import {
   SNAPSHOT_KINDS,
@@ -5866,6 +5867,12 @@ function paintLifecycleQuestionStackBody(payload) {
       )}" data-live-prompt-id="${Number(item.prompt?.id) || 0}" data-live-card-status="${escapeText(shown)}" data-live-card-key="${escapeText(dockKey)}" data-q-label="${escapeText(qLabel)}">
         <div class="student-pane-bar">
           <span class="student-live-qnum">${escapeText(qLabel)}</span>
+          ${phonePointsChipHtml({
+            content,
+            closed: status === "closed",
+            answered: hasStoredIndividualAnswer(item),
+            board: questionBoardMode(content),
+          })}
           <span class="student-live-card-status">${escapeText(displayBadge)}</span>
           ${minimizeControl}
         </div>
