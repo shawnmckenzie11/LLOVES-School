@@ -76,9 +76,9 @@ function recount(data, student) {
       if (cell.participated) partN += weight;
       else missed += 1;
     }
-    if (cell.correct !== null && cell.correct !== undefined) {
-      scoreOf += 1;
-      if (cell.correct) scoreN += 1;
+    if (cell.points !== null && cell.points !== undefined) {
+      scoreOf += Number(q.max_points || 1);
+      scoreN += Number(cell.points);
     }
   });
   student.participation = { n: partN, of: partOf };
@@ -92,7 +92,7 @@ function recount(data, student) {
  * @param {{classId: string, data: any}} ctx
  * @param {number} studentId
  * @param {string} questionKey
- * @param {{participated?: boolean, correct?: boolean|null} | null} next Null undoes.
+ * @param {{participated?: boolean, points?: number|null} | null} next Null undoes.
  */
 export async function writeCell(ctx, studentId, questionKey, next) {
   const body = {
@@ -104,13 +104,14 @@ export async function writeCell(ctx, studentId, questionKey, next) {
     ? await sendJson(ctx.classId, "explore/cell", "POST", {
         ...body,
         participated: next.participated,
-        correct: next.correct === undefined ? null : next.correct,
+        points: next.points === undefined ? null : next.points,
       })
     : await sendJson(ctx.classId, "explore/cell", "DELETE", body);
   const cell = findCell(ctx.data, studentId, questionKey);
   if (cell) {
     cell.participated = Boolean(payload.participated);
     cell.correct = payload.correct;
+    cell.points = payload.points;
     cell.changed = Boolean(payload.changed);
   }
   const student = (ctx.data.students || []).find((s) => Number(s.student_id) === Number(studentId));
@@ -199,7 +200,7 @@ export function cellEditor(ctx, question, studentId, hooks = {}) {
   }
   const draft = {
     participated: Boolean(cell.participated),
-    correct: question.has_correct ? cell.correct : null,
+    points: question.has_correct ? cell.points : null,
   };
   const status = document.createElement("p");
   status.className = "ls-editor-status";
@@ -228,15 +229,25 @@ export function cellEditor(ctx, question, studentId, hooks = {}) {
     box.appendChild(live);
   }
   if (question.has_correct) {
-    const correct = switchControl("Correct", draft.correct === true, (on) => {
-      draft.correct = on;
-      sub.textContent = on ? "Correct" : "Incorrect";
+    const top = Number(question.max_points || 1);
+    const label = document.createElement("label");
+    label.className = "ls-points";
+    const input = document.createElement("input");
+    input.type = "number";
+    input.className = "ls-points-input";
+    input.min = "0";
+    input.max = String(top);
+    input.step = "1";
+    input.value = draft.points == null ? "" : String(draft.points);
+    input.addEventListener("change", () => {
+      const n = Math.round(Number(input.value));
+      draft.points = input.value === "" || Number.isNaN(n) ? null : Math.min(top, Math.max(0, n));
+      input.value = draft.points == null ? "" : String(draft.points);
     });
-    const sub = document.createElement("small");
-    sub.className = "ls-switch-sub";
-    sub.textContent = draft.correct === true ? "Correct" : "Incorrect";
-    correct.appendChild(sub);
-    box.appendChild(correct);
+    const text = document.createElement("span");
+    text.textContent = `Correct points (0–${top})`;
+    label.append(text, input);
+    box.appendChild(label);
   } else {
     const note = document.createElement("p");
     note.className = "hint";
