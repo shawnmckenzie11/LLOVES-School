@@ -49,3 +49,6 @@ content-builder/cache/
 content-builder/index/*.sqlite
 content-builder/index/*.db
 content-builder/index/*.duckdb
+
+# Local server logs (may hold auth query strings)
+lms/*.log

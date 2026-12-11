@@ -56,7 +56,11 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     cols = {row[1] for row in conn.execute("PRAGMA table_info(participation_cell_changes)")}
     if "correct_points" not in cols:
-        conn.execute("ALTER TABLE participation_cell_changes ADD COLUMN correct_points INTEGER")
+        try:
+            conn.execute("ALTER TABLE participation_cell_changes ADD COLUMN correct_points INTEGER")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 def delete_run_changes(conn: sqlite3.Connection, class_id: int, run_key: str) -> int:
