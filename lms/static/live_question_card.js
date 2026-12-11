@@ -338,6 +338,10 @@ export function contentFromPushedQuestionCard(card) {
     content.answer_with = answerWith;
   }
   if (kind === "rank") content.rank_options = options;
+  // MCK-635: the header chip reads the points picked at Publish.
+  if (Number.isInteger(card.points_set_at_publish)) {
+    content.points_set_at_publish = card.points_set_at_publish;
+  }
   return content;
 }
 

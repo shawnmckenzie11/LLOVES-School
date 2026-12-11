@@ -148,6 +148,7 @@ import {
   mintGroupQ,
   rankRaceSettings,
 } from "/static/group_setup.js";
+import { publishPointsHtml } from "/static/publish_points.js";
 import { rankStackHtml } from "/static/rank_stack.js";
 import {
   RACE_COPY,
@@ -168,6 +169,8 @@ import { fullOrderHtml } from "/static/rank_full_order.js";
 import { mountStudentView, studentViewOn } from "/static/student_view.js";
 
 const root = document.getElementById("ap-root");
+/** MCK-635: Points picked on a card before Publish, by lifecycle id. */
+const publishPointsIntent = new Map();
 const classId = Number(root?.dataset.classId || 0);
 const nameSort = localStorage.getItem(`lloves-sort-${classId}`) === "za" ? "za" : "az";
 // MCK-199: the Responses dialog and its Hide names switch are gone.
@@ -6883,6 +6886,7 @@ function splitMcResultsControls(html) {
  *   status: string,
  *   groupSetupHtml?: string,
  *   groupOptsHtml?: string,
+ *   publishPointsHtml?: string,
  *   publishHtml: string,
  *   revealHtml: string,
  *   pointsHtml: string,
@@ -6902,6 +6906,7 @@ function liveQuestionControlStrip(parts) {
   const active = status === "active";
   const groupSetup = parts.groupSetupHtml || "";
   const groupOpts = parts.groupOptsHtml || "";
+  const pointsPick = parts.publishPointsHtml || "";
   const publishBlock = String(parts.publishHtml || "");
   const confirming = !active && !closed && publishBlock.includes("data-group-confirm");
   const graphControls = parts.graphControlsHtml || "";
@@ -6912,7 +6917,7 @@ function liveQuestionControlStrip(parts) {
   const closedLabel = closed ? parts.closedCopy || "" : "";
   const relocate = parts.relocateHtml || "";
   const actions = `${points}${reveal}${minimize}${closeOrPublish}${closedLabel}${relocate}`;
-  const above = `${groupSetup}${groupOpts}${confirming ? publishBlock : ""}`;
+  const above = `${groupSetup}${groupOpts}${pointsPick}${confirming ? publishBlock : ""}`;
   const row =
     graphControls || actions
       ? `<div class="live-q-footer" data-live-q-footer="1">${graphControls}<div class="live-q-footer-actions">${actions}</div></div>`
@@ -7236,6 +7241,17 @@ function paintLiveQuestionCards() {
             race: isRank ? raceSettings : null,
           })
         : "";
+      // MCK-635: Points sits after Individual/Group, sent with Publish.
+      const pointsPick = liveItemId
+        ? publishPointsHtml({
+            liveItemId,
+            status,
+            typeLabel: liveQuestionTypeLabel(item, card),
+            group: groupPick === "group",
+            item: { ...item, ...(lifecycle?.item || {}) },
+            pick: publishPointsIntent.get(liveItemId),
+          })
+        : "";
       const publishToken = groupPublishToken(groupStyle, groupPick, teamsReady);
       const publish = !liveItemId || !onStage
         ? ""
@@ -7290,6 +7306,7 @@ function paintLiveQuestionCards() {
             status,
             groupSetupHtml: groupSetup,
             groupOptsHtml: groupOpts,
+            publishPointsHtml: pointsPick,
             publishHtml: publish,
             revealHtml,
             pointsHtml: startVoteButton,
@@ -7712,6 +7729,18 @@ function canonicalPublishMode(raw) {
 }
 
 /**
+ * Points checked on one card's pre-publish strip, else 0 (none shown).
+ * @param {number} liveItemId
+ * @returns {number}
+ */
+function selectedPublishPoints(liveItemId) {
+  const checked = document.querySelector(
+    `input[data-publish-points="${Number(liveItemId)}"]:checked`
+  );
+  return checked instanceof HTMLInputElement ? Number(checked.value) || 0 : 0;
+}
+
+/**
  * Read the publish token for one card from its "Students work" control.
  * The checked radio wins (so a fast Group → Publish never races the
  * settings PATCH); the hidden input carries the token otherwise.
@@ -7951,13 +7980,19 @@ async function publishLifecycleItem(liveItemId) {
       await patchTeacherState({ run_as_group: true }, { silent: true });
     }
   }
+  const points = selectedPublishPoints(liveItemId);
   const result = await api(
     `/api/live-sessions/${sessionId}/items/${liveItemId}/publish`,
     {
       method: "POST",
-      body: JSON.stringify({ publish_mode: publishMode }),
+      body: JSON.stringify(
+        points && publishMode === "individual"
+          ? { publish_mode: publishMode, points }
+          : { publish_mode: publishMode }
+      ),
     }
   );
+  publishPointsIntent.delete(Number(liveItemId));
   adoptLiveItem(result?.item);
   lastActiveQuestions = activeQuestionsAfterPublish(lastActiveQuestions, result);
   // The publish body already has the item. Paint before /results so a
@@ -15338,6 +15373,15 @@ async function onGroupSetupChange(event) {
   if (raceBox instanceof HTMLInputElement) {
     const [, raceId] = String(raceBox.getAttribute("data-group-rank-race") || "").split(":");
     await persistRankRace(Number(raceId) || 0, raceBox.checked);
+    return;
+  }
+  const pointsRadio = target?.closest("input[data-publish-points]");
+  if (pointsRadio instanceof HTMLInputElement && pointsRadio.checked) {
+    publishPointsIntent.set(
+      Number(pointsRadio.getAttribute("data-publish-points")) || 0,
+      Number(pointsRadio.value) || 0
+    );
+    paintLiveQuestionCards();
     return;
   }
   const radio = target?.closest("input[data-group-setup]");

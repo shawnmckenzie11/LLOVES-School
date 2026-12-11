@@ -54,6 +54,13 @@ _POLL_SHARE = frozenset({"poll", "share"})
 _GROUP_ITEM_MODES = frozenset(
     {"group", "group_shared", "group_consensus", "group_submit"}
 )
+#: MCK-635: marker on a run's copy of a question (``live_session_items``
+#: item_json and the prompt payload End copies) holding the whole points
+#: the teacher picked at Publish. Items without it keep the older rules.
+POINTS_SET_AT_PUBLISH_KEY = "points_set_at_publish"
+#: Whole points the Publish picker offers (the Formative range, MCK-618).
+PUBLISH_POINTS_MIN = 1
+PUBLISH_POINTS_MAX = 5
 
 
 def _parse_item_json(raw: Any) -> dict[str, Any]:
@@ -155,6 +162,50 @@ def item_counts_for_participation(prompt_kind: str, item_json: Any = None) -> bo
     return qtype in _COUNTED_JSON_TYPES
 
 
+def published_points(item_json: Any = None) -> int | None:
+    """Points the teacher picked at Publish (MCK-635), else None.
+
+    Only the marker counts: no ``points`` or ``points_possible`` fallback.
+    A value outside 1–5 (or not a whole number) reads as no marker.
+
+    Args:
+        item_json: Question JSON, text, or a mapping.
+    """
+    raw = _parse_item_json(item_json).get(POINTS_SET_AT_PUBLISH_KEY)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if raw < PUBLISH_POINTS_MIN or raw > PUBLISH_POINTS_MAX:
+        return None
+    return raw
+
+
+def publish_points_apply(prompt_kind: str, item_json: Any = None) -> bool:
+    """True when an individual publish of this question takes the points picker.
+
+    MC, Numeric, Ranking, text Poll and an individual Show Your Work board
+    do. Formative keeps its own points, vote MCs and team draws stay
+    record-only, and anything that does not count for participation is out.
+
+    Args:
+        prompt_kind: Lifecycle kind or JSON type.
+        item_json: Question JSON.
+    """
+    payload = _parse_item_json(item_json)
+    tokens = {
+        str(prompt_kind or "").strip().lower(),
+        str(payload.get("type") or "").strip().lower(),
+    }
+    if "team_draw" in tokens:
+        return False
+    try:
+        from formative_item import is_formative
+    except ImportError:
+        from lms.formative_item import is_formative
+    if is_formative(payload):
+        return False
+    return item_counts_for_participation(prompt_kind, item_json=payload)
+
+
 def board_poll_worth(prompt_kind: str, item_json: Any = None) -> int | None:
     """Points an individual whiteboard poll is worth, or None when it is not one.
 
@@ -202,6 +253,7 @@ def item_participation_weight(
 
     Text, multiple choice, rank, and numeric questions stay 1. An
     individual whiteboard poll uses the points set when it was created.
+    A question published with the MCK-635 marker uses the picked points.
     An individual drawing counts as 1 and is not compared to a key.
     ``group_submit`` (a team drawing) stays 0.
     """
@@ -213,6 +265,9 @@ def item_participation_weight(
         return 0
     if not item_counts_for_participation(prompt_kind, item_json=item_json):
         return 0
+    picked = published_points(payload)
+    if picked is not None and mode == "individual":
+        return picked
     answer_with = str(payload.get("answer_with") or "").strip().lower()
     if answer_with in {"board", "both"} and _is_poll_or_share(prompt_kind, payload):
         if mode != "individual":
