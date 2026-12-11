@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS participation_cell_changes (
     student_id INTEGER NOT NULL,
     participated INTEGER CHECK (participated IN (0, 1)),
     correct INTEGER CHECK (correct IN (0, 1)),
+    correct_points INTEGER,
     changed_by INTEGER,
     changed_at TEXT NOT NULL,
     PRIMARY KEY (class_id, run_key, question_key, student_id)
@@ -53,6 +54,9 @@ class ExploreError(ValueError):
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the change table. Safe to run on every boot."""
     conn.executescript(SCHEMA)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(participation_cell_changes)")}
+    if "correct_points" not in cols:
+        conn.execute("ALTER TABLE participation_cell_changes ADD COLUMN correct_points INTEGER")
 
 
 def delete_run_changes(conn: sqlite3.Connection, class_id: int, run_key: str) -> int:
@@ -215,6 +219,7 @@ def _question_row(
         "bucket": bucket,
         "stem": str(payload.get("text") or payload.get("prompt") or "").strip()[:300],
         "weight": int(weight),
+        "max_points": max(1, int(weight)),
         "editable": editable,
         "formative": bool(formative),
         "has_correct": bucket in CORRECT_BUCKETS,
@@ -366,7 +371,7 @@ def _changes(school: Any, class_id: int, run_key: str) -> dict[tuple[int, str], 
     with school._lock:
         rows = school.conn.execute(
             """
-            SELECT student_id, question_key, participated, correct, changed_at
+            SELECT student_id, question_key, participated, correct, correct_points, changed_at
             FROM participation_cell_changes
             WHERE class_id = ? AND run_key = ?
             """,
@@ -376,6 +381,7 @@ def _changes(school: Any, class_id: int, run_key: str) -> dict[tuple[int, str], 
         (int(r["student_id"]), str(r["question_key"])): {
             "participated": r["participated"],
             "correct": r["correct"],
+            "correct_points": r["correct_points"],
             "changed_at": str(r["changed_at"] or ""),
         }
         for r in rows
@@ -573,17 +579,27 @@ def read_run_cells(
                 }
             adjusted = dict(raw)
             change = changes.get((sid, qkey))
+            top = int(q["max_points"])
+            points = None if raw["correct"] is None else (top if raw["correct"] else 0)
             if change is not None:
                 if change["participated"] is not None:
                     adjusted["participated"] = bool(change["participated"])
-                if change["correct"] is not None and q["has_correct"]:
-                    adjusted["correct"] = bool(change["correct"])
+                if q["has_correct"]:
+                    # Old rows hold only the Correct toggle: correct is full points.
+                    if change["correct_points"] is not None:
+                        points = min(max(int(change["correct_points"]), 0), top)
+                        adjusted["correct"] = points >= top
+                    elif change["correct"] is not None:
+                        points = top if change["correct"] else 0
+                        adjusted["correct"] = bool(change["correct"])
             out[(sid, qkey)] = {
                 "raw": raw,
                 "adjusted": adjusted,
                 "live_earned": _live_earned(
                     int(q.get("weight") or 0), stored is not None, credits.get((sid, qkey))
                 ),
+                "points": points,
+                "max_points": top,
                 "changed": change is not None,
                 "changed_at": change["changed_at"] if change else "",
                 "source": stored["source"] if stored else "",
@@ -1006,9 +1022,9 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
         for q in qs:
             cell = cells[(sid, q["question_key"])]
             adj = cell["adjusted"]
-            if adj["correct"] is not None:
-                score_of += 1
-                score_n += int(bool(adj["correct"]))
+            if cell["points"] is not None:
+                score_of += cell["max_points"]
+                score_n += cell["points"]
             pointer = cell["pointer"]
             board = ""
             if pointer.get("copy_run_key") and (pointer.get("copy_board_key") or pointer.get("board_key")):
@@ -1017,6 +1033,7 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                 "question_key": q["question_key"],
                 "participated": bool(adj["participated"]),
                 "correct": adj["correct"],
+                "points": cell["points"],
                 "auto_participated": bool(cell["raw"]["participated"]),
                 "auto_correct": cell["raw"]["correct"],
                 "changed": cell["changed"],
@@ -1065,6 +1082,7 @@ def explore_payload(school: Any, class_id: int, run_key: str) -> dict[str, Any]:
                 "has_correct": q["has_correct"],
                 "counted": q["weight"] > 0,
                 "weight": q["weight"],
+                "max_points": q["max_points"],
                 "board_background": (
                     public_board_image_url(payload.get("image_url"))
                     if image_is_background(payload)
@@ -1300,6 +1318,18 @@ def _check_cell(
     return q
 
 
+def _points(value: Any, top: int) -> int | None:
+    """Whole points 0..top, or None when empty. Out of range or junk is a 400."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = str(value).strip()
+    if isinstance(value, bool) or not text.isdigit() or int(text) > top:
+        raise ExploreError(f"Points must be a whole number from 0 to {top}.")
+    return int(text)
+
+
 def set_cell_change(
     school: Any,
     class_id: int,
@@ -1310,8 +1340,13 @@ def set_cell_change(
     participated: Any,
     correct: Any,
     changed_by: int | None,
+    points: Any = None,
 ) -> dict[str, Any]:
-    """Upsert the one change row of a cell. Polls refuse a Correct value."""
+    """Upsert the one change row of a cell. Polls refuse a Correct value.
+
+    ``points`` is whole points from 0 to the question's point value and wins
+    over ``correct``. A bare ``correct`` still means full points or 0.
+    """
     from school_db import _now
 
     q = _check_cell(school, class_id, run_key, question_key, student_id)
@@ -1321,25 +1356,30 @@ def set_cell_change(
         raise ExploreError("This question type can't be changed here.")
     part = _flag(participated)
     corr = _flag(correct)
-    if corr is not None and not q["has_correct"]:
+    pts = _points(points, q["max_points"])
+    if (corr is not None or pts is not None) and not q["has_correct"]:
         raise ExploreError("This question has no Correct switch.")
-    if part is None and corr is None:
+    if pts is None and corr is not None:
+        pts = q["max_points"] if corr else 0
+    corr = None if pts is None else int(pts >= q["max_points"])
+    if part is None and pts is None:
         return clear_cell_change(school, class_id, run_key, question_key, student_id)
     with school._lock:
         school.conn.execute(
             """
             INSERT INTO participation_cell_changes (
                 class_id, run_key, question_key, student_id,
-                participated, correct, changed_by, changed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                participated, correct, correct_points, changed_by, changed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (class_id, run_key, question_key, student_id) DO UPDATE SET
                 participated = excluded.participated,
                 correct = excluded.correct,
+                correct_points = excluded.correct_points,
                 changed_by = excluded.changed_by,
                 changed_at = excluded.changed_at
             """,
             (int(class_id), str(run_key), str(question_key), int(student_id),
-             part, corr, changed_by, _now()),
+             part, corr, pts, changed_by, _now()),
         )
         school.conn.commit()
     return cell_view(school, class_id, run_key, question_key, student_id)
@@ -1377,6 +1417,8 @@ def cell_view(
         "question_key": str(question_key),
         "participated": bool(cell["adjusted"]["participated"]),
         "correct": cell["adjusted"]["correct"],
+        "points": cell["points"],
+        "max_points": cell["max_points"],
         "auto_participated": bool(cell["raw"]["participated"]),
         "auto_correct": cell["raw"]["correct"],
         "changed": cell["changed"],
