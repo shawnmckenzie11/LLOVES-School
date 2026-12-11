@@ -2307,7 +2307,8 @@ def _board_offer_worth(item: Any) -> int | None:
     """Points a published individual whiteboard poll offers, else None.
 
     Text polls stay None so the offer counts as 1. The value is the
-    points stored when the question was created.
+    points stored when the question was created, or the points the
+    teacher picked at Publish when the MCK-635 marker is on the item.
 
     Args:
         item: Return value of ``publish_live_session_item``.
@@ -2323,6 +2324,14 @@ def _board_offer_worth(item: Any) -> int | None:
     except ImportError:
         from lms.participation_weight import board_poll_worth
 
+    try:
+        from participation_weight import published_points
+    except ImportError:
+        from lms.participation_weight import published_points
+
+    picked = published_points(body)
+    if picked is not None:
+        return picked
     kind = str(item.get("kind") or body.get("type") or "")
     return board_poll_worth(kind, body)
 
@@ -2424,8 +2433,16 @@ def _ev_answer(db: Any, a: dict[str, Any], r: Any) -> dict[str, Any] | None:
     vote_payload = item_payload or (
         prompt_payload if isinstance(prompt_payload, dict) else {}
     )
+    try:
+        from participation_weight import published_points
+    except ImportError:
+        from lms.participation_weight import published_points
+
+    picked = published_points(item_payload)
     if is_vote_mc(vote_payload):
         event["payload"] = {"worth": 0}
+    elif picked is not None:
+        event["payload"] = {"worth": picked}
     else:
         worth = board_poll_worth(str(row["kind"] or ""), row["payload"])
         if worth is not None:
@@ -24296,6 +24313,15 @@ class SchoolDB(LovesDB):
         ):
             body["live_points"] = BOARD_WORTH_FLOOR
             body[BOARD_WORTH_FLOOR_KEY] = BOARD_WORTH_FLOOR
+        # MCK-635: points picked at Publish outlive the deck refresh too.
+        try:
+            from participation_weight import POINTS_SET_AT_PUBLISH_KEY, published_points
+        except ImportError:
+            from lms.participation_weight import POINTS_SET_AT_PUBLISH_KEY, published_points
+        picked = published_points(saved_json)
+        if picked is not None:
+            body["live_points"] = picked
+            body[POINTS_SET_AT_PUBLISH_KEY] = picked
         # MCK-174: the whiteboard reopen marker drives the student cue.
         if isinstance(saved_json, dict) and isinstance(
             saved_json.get(WHITEBOARD_REOPEN_KEY), dict
@@ -25923,6 +25949,96 @@ class SchoolDB(LovesDB):
             self.conn.commit()
         return {**prompt, "payload": stamped}
 
+    def _publish_points_pick(
+        self, item: dict[str, Any], response_mode: str, points: Any
+    ) -> int | None:
+        """Whole points to stamp at this publish (MCK-635), else None.
+
+        Only a first, individual publish of a type that takes the picker
+        stamps. A reopen or a group publish keeps what the run already has.
+
+        Args:
+            item: Lifecycle row about to be published.
+            response_mode: Resolved response mode for this publish.
+            points: Value from the publish request.
+
+        Raises:
+            ValueError: ``points`` is not a whole number from 1 to 5.
+        """
+        if points in (None, "") or response_mode != "individual":
+            return None
+        if str(item.get("status") or "") != "inactive":
+            return None
+        body = item.get("item") if isinstance(item.get("item"), dict) else {}
+        try:
+            from participation_weight import publish_points_apply
+            from formative_item import parse_points
+        except ImportError:
+            from lms.participation_weight import publish_points_apply
+            from lms.formative_item import parse_points
+        if not publish_points_apply(str(item.get("kind") or body.get("type") or ""), body):
+            return None
+        return parse_points(points)
+
+    def _stamp_published_points(
+        self, session_id: int, item: dict[str, Any], points: int
+    ) -> dict[str, Any]:
+        """Write the picked points on this run's copy of the question.
+
+        Sets ``live_points`` and the ``points_set_at_publish`` marker on
+        ``live_session_items.item_json`` only; the bank question is not
+        touched.
+
+        Args:
+            session_id: ``live_class_sessions.id``.
+            item: Lifecycle row about to be published.
+            points: Whole points from :meth:`_publish_points_pick`.
+
+        Returns:
+            The fresh row.
+        """
+        try:
+            from participation_weight import POINTS_SET_AT_PUBLISH_KEY
+        except ImportError:
+            from lms.participation_weight import POINTS_SET_AT_PUBLISH_KEY
+
+        body = item.get("item") if isinstance(item.get("item"), dict) else {}
+        question = {**body, "live_points": int(points), POINTS_SET_AT_PUBLISH_KEY: int(points)}
+        with self._lock:
+            self.conn.execute(
+                "UPDATE live_session_items SET item_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(question), _now(), int(item["id"])),
+            )
+            self.conn.commit()
+        return self.get_live_session_item(session_id, int(item["id"]))
+
+    def _stamp_prompt_published_points(
+        self, prompt: dict[str, Any], points: int
+    ) -> dict[str, Any]:
+        """Same points and marker on the linked prompt payload, which End copies.
+
+        Args:
+            prompt: Prompt linked to the question being published.
+            points: Whole points from :meth:`_publish_points_pick`.
+
+        Returns:
+            The prompt with the stamped payload.
+        """
+        try:
+            from participation_weight import POINTS_SET_AT_PUBLISH_KEY
+        except ImportError:
+            from lms.participation_weight import POINTS_SET_AT_PUBLISH_KEY
+
+        payload = prompt.get("payload") if isinstance(prompt.get("payload"), dict) else {}
+        stamped = {**payload, "live_points": int(points), POINTS_SET_AT_PUBLISH_KEY: int(points)}
+        with self._lock:
+            self.conn.execute(
+                "UPDATE live_session_prompts SET payload = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(stamped), _now(), int(prompt["id"])),
+            )
+            self.conn.commit()
+        return {**prompt, "payload": stamped}
+
     @emits("item.offered", _ev_item)
     def publish_live_session_item(
         self,
@@ -25930,6 +26046,7 @@ class SchoolDB(LovesDB):
         placement_or_item: str | int,
         *,
         publish_mode: str = "individual",
+        points: Any = None,
     ) -> dict[str, Any]:
         """Publish one inactive placement without closing other items.
 
@@ -25940,6 +26057,9 @@ class SchoolDB(LovesDB):
                 ``group_submit`` (multiple-choice shared answer). Spaced
                 and hyphenated forms of that token are accepted. ``group``
                 remains the numeric consensus alias.
+            points: MCK-635 whole points (1–5) picked on the card. Stamped
+                on this run's copy for an individual first publish of a
+                type that takes the picker; ignored otherwise.
         """
         self._require_active_live_session(session_id)
         item = self.get_live_session_item(session_id, placement_or_item)
@@ -25999,6 +26119,7 @@ class SchoolDB(LovesDB):
                     raise ValueError("Set up groups before publishing to groups.")
                 if not teacher.get("run_as_group"):
                     raise ValueError(GROUP_PUBLISH_NEEDS_TEAMS_SHOWN)
+        picked = self._publish_points_pick(item, response_mode, points)
         # MCK-176: a fresh shuffle per publish, claimed in one transaction
         # and re-read from the DB, so the prompt and every view share it
         # even when two publishes race (gate MED-1).
@@ -26006,10 +26127,21 @@ class SchoolDB(LovesDB):
             int(item["id"]), fresh=item["status"] == "inactive"
         ):
             item = self.get_live_session_item(session_id, int(item["id"]))
-        if board_question and response_mode == "individual":
+        if picked is not None:
+            item = self._stamp_published_points(session_id, item, picked)
+        # MCK-635: an untouched 0-point Show Your Work board stays Practice
+        # (weight 0, no stamp). The MCK-514 floor would have raised it to 1.
+        if board_question and response_mode == "individual" and picked is not None:
             item = self._stamp_board_worth_floor(session_id, item)
         prompt = self._ensure_prompt_for_live_item(item)
-        if board_question and response_mode == "individual" and prompt is not None:
+        if picked is not None and prompt is not None:
+            prompt = self._stamp_prompt_published_points(prompt, picked)
+        if (
+            board_question
+            and response_mode == "individual"
+            and prompt is not None
+            and picked is not None
+        ):
             prompt = self._stamp_prompt_board_worth_floor(prompt)
         if prompt is not None and self.rank_display_order(item):
             prompt = self._sync_prompt_rank_display_order(int(item["id"]), prompt)
@@ -26274,6 +26406,13 @@ class SchoolDB(LovesDB):
             card["options_image_urls"] = [str(row or "") for row in options_image_urls[:8]]
         if "image_as_board_background" in public:
             card["image_as_board_background"] = bool(public.get("image_as_board_background"))
+        try:
+            from participation_weight import POINTS_SET_AT_PUBLISH_KEY, published_points
+        except ImportError:
+            from lms.participation_weight import POINTS_SET_AT_PUBLISH_KEY, published_points
+        picked = published_points(question)
+        if picked is not None:
+            card[POINTS_SET_AT_PUBLISH_KEY] = picked
         answer_with = str(
             public.get("answer_with") or question.get("answer_with") or ""
         ).strip().lower()
@@ -49834,7 +49973,62 @@ class SchoolDB(LovesDB):
 
         keys.update(credit_question_keys(self, key))
         keys.update(self._formative_offered_keys(int(class_id), key))
+        keys.update(self._published_points_credit_keys(int(class_id), key, excluded))
         return frozenset(keys)
+
+    def _published_points_credit_keys(
+        self, class_id: int, run_key: str, excluded: list[int]
+    ) -> set[str]:
+        """Keys of questions published with points that someone has credit on.
+
+        MCK-635: a question with the ``points_set_at_publish`` marker enters
+        the class-level denominator once any real student has credit on it:
+        an answer (live or catch-up) or a teacher Participated-on change in
+        Explore. Questions without the marker keep the MCK-230 rule.
+
+        Args:
+            class_id: Game-show ``classes.id``.
+            run_key: Participation run key.
+            excluded: Test Student roster ids.
+        """
+        try:
+            from participation_weight import POINTS_SET_AT_PUBLISH_KEY, published_points
+        except ImportError:
+            from lms.participation_weight import POINTS_SET_AT_PUBLISH_KEY, published_points
+
+        holes = ",".join("?" * len(excluded))
+        not_test_a = f" AND a.student_id NOT IN ({holes})" if excluded else ""
+        not_test_c = f" AND c.student_id NOT IN ({holes})" if excluded else ""
+        sql = f"""
+            SELECT p.question_key, p.item_json FROM participation_items p
+            WHERE p.class_id = ? AND p.run_key = ? AND p.item_json LIKE ?
+              AND (
+                EXISTS (
+                    SELECT 1 FROM participation_answers a
+                    WHERE a.class_id = p.class_id AND a.run_key = p.run_key
+                      AND a.question_key = p.question_key
+                      AND a.student_id IS NOT NULL{not_test_a}
+                )
+                OR EXISTS (
+                    SELECT 1 FROM participation_cell_changes c
+                    WHERE c.class_id = p.class_id AND c.run_key = p.run_key
+                      AND c.question_key = p.question_key
+                      AND c.participated = 1{not_test_c}
+                )
+              )
+        """
+        params = [int(class_id), str(run_key), f'%"{POINTS_SET_AT_PUBLISH_KEY}"%']
+        params += list(excluded) * (2 if excluded else 0)
+        with self._lock:
+            try:
+                rows = self.conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                return set()
+        return {
+            str(row["question_key"])
+            for row in rows
+            if row["question_key"] and published_points(row["item_json"]) is not None
+        }
 
     def _formative_offered_keys(self, class_id: int, run_key: str) -> set[str]:
         """Published Formative keys on a run. They count with zero live answers (MCK-618).

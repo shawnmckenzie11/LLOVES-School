@@ -2,8 +2,8 @@
 """MCK-514: Show Your Work fixes from live class.
 
 1. Submit does not minimize (dock) the student's card.
-2. A new board set to 0 points reads 1/1, not 1/0. Boards published
-   before this change keep the numbers they had.
+2. MCK-635: a new board set to 0 points stays Practice (0/0), not 1/1.
+   Boards published before MCK-514 keep the numbers they had.
 3. Close on a card that is already closed repaints instead of erroring.
 4. Show on Board paints the question image under the student's marks.
 
@@ -197,28 +197,32 @@ class ShowYourWorkLiveTests(unittest.TestCase):
         )
         return str(payload["me"]["engagement"])
 
-    def test_zero_point_board_reads_one_of_one_after_submit(self) -> None:
-        """Points set to 0 used to read 1/0. A finished board is 1/1."""
-        prompt_id, _item_id = self._publish_show_your_work("Zero points", live_points="0")
+    def test_zero_point_board_stays_practice_after_submit(self) -> None:
+        """MCK-635: an untouched 0-point board stays Practice (0/0), not 1/1."""
+        prompt_id, item_id = self._publish_show_your_work("Zero points", live_points="0")
+        body = self.school.get_live_session_item(self.session_id, item_id)["item"]
+        self.assertNotIn("points_set_at_publish", body)
+        self.assertNotIn("board_worth_floor", body)
+        self.assertEqual(float(body.get("live_points")), 0.0)
         sid = self.ids[0]
         self.school.append_question_board_ops(self.session_id, prompt_id, sid, _stroke("a"))
         self.school.submit_question_board(self.session_id, prompt_id, sid, "")
-        self.assertEqual(self._engagement(sid), "1/1")
-        self.assertEqual(self._engagement(self.ids[1]), "0/1")
+        self.assertEqual(self._engagement(sid), "0/0")
+        self.assertEqual(self._engagement(self.ids[1]), "0/0")
         dash = self.school.question_dashboard(self.session_id, prompt_id)
         rows = {
             int(row["student_id"]): row
             for tile in dash["tiles"]
             for row in tile.get("participation") or []
         }
-        self.assertEqual((rows[sid]["earned"], rows[sid]["possible"]), (1, 1))
-        self.assertEqual((rows[self.ids[1]]["earned"], rows[self.ids[1]]["possible"]), (0, 1))
+        self.assertEqual((rows[sid]["earned"], rows[sid]["possible"]), (0, 0))
+        self.assertEqual((rows[self.ids[1]]["earned"], rows[self.ids[1]]["possible"]), (0, 0))
         with self.school._lock:
             stored = self.school.conn.execute(
                 "SELECT worth, completed, delta FROM board_poll_credit WHERE prompt_id = ? AND student_id = ?",
                 (prompt_id, sid),
             ).fetchone()
-        self.assertEqual((int(stored["worth"]), int(stored["completed"]), int(stored["delta"])), (1, 1, 0))
+        self.assertEqual((int(stored["worth"]), int(stored["completed"]), int(stored["delta"])), (0, 1, 0))
 
     def _cell(self, student_id: int) -> dict:
         """Saved participation cell for one student in M1."""
@@ -226,17 +230,17 @@ class ShowYourWorkLiveTests(unittest.TestCase):
         match = next(row for row in data["students"] if row["student_id"] == student_id)
         return match["modules"]["M1"]
 
-    def test_new_zero_point_board_reads_one_of_one_in_the_report(self) -> None:
-        """After End, a new 0-point board counts 1 of 1 for the student who submitted."""
+    def test_new_zero_point_board_stays_practice_in_the_report(self) -> None:
+        """MCK-635: after End, an untouched 0-point board still counts 0 of 0."""
         prompt_id, _item_id = self._publish_show_your_work("Report points", live_points="0")
         sid = self.ids[0]
         self.school.append_question_board_ops(self.session_id, prompt_id, sid, _stroke("r"))
         self.school.submit_question_board(self.session_id, prompt_id, sid, "")
         self.school.end_live_class_session(self.session_id, record_participation=True)
         cell = self._cell(sid)
-        self.assertEqual((cell["answered"], cell["offered"]), (1, 1))
+        self.assertEqual((cell["answered"], cell["offered"]), (0, 0))
         other = self._cell(self.ids[1])
-        self.assertEqual((other["answered"], other["offered"]), (0, 1))
+        self.assertEqual((other["answered"], other["offered"]), (0, 0))
 
     def test_past_zero_point_board_numbers_are_unchanged(self) -> None:
         """A board published before MCK-514 (no floor stamped) keeps its old numbers.

@@ -122,10 +122,17 @@ class RemovingPointsKeepsScoringTests(unittest.TestCase):
         self.assertNotIn("live_points", source)
 
     def test_counted_questions_weigh_one_whatever_live_points_says(self) -> None:
-        """MC, Numeric, Ranking and text Poll are weight 1 with or without live_points."""
+        """MC, Numeric, Ranking and text Poll are weight 1 with or without live_points.
+
+        MCK-635 changed this on purpose: only the ``points_set_at_publish``
+        marker the teacher's Publish pick stamps moves the weight. A bare
+        ``live_points`` (or ``points``) still does not.
+        """
         for kind in ("mc", "numeric", "rank", "poll"):
-            for item in ({}, {"live_points": 1}, {"live_points": 7}):
+            for item in ({}, {"live_points": 1}, {"live_points": 7}, {"points": 4}):
                 self.assertEqual(item_participation_weight(kind, item_json=item), 1, (kind, item))
+            stamped = {"live_points": 3, "points_set_at_publish": 3}
+            self.assertEqual(item_participation_weight(kind, item_json=stamped), 3, kind)
 
     def test_board_poll_worth_falls_back_to_one(self) -> None:
         """A Show Your Work poll without live_points is 1. A stored value still wins."""

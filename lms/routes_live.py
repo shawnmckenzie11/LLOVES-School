@@ -4981,6 +4981,7 @@ def register_live(app, school, shared):
                     session_id,
                     live_item_id,
                     publish_mode=str(body.get("publish_mode") or "individual"),
+                    points=body.get("points"),
                 )
         except (KeyError, ValueError) as exc:
             return _json_error(exc)
