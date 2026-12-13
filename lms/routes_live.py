@@ -7380,7 +7380,7 @@ def register_live(app, school, shared):
     def api_lesson_slides_explore_cell(class_id: int):
         """MCK-548: set one cell's change (POST) or undo it (DELETE removes the row).
 
-        Body: ``{run_key, question_key, student_id, participated, correct}``.
+        Body: ``{run_key, question_key, student_id, participated, correct, points}``.
         Never writes ``participation_answers``.
         """
         from lesson_slides_explore import ExploreError, clear_cell_change, set_cell_change
@@ -7409,6 +7409,7 @@ def register_live(app, school, shared):
                     student_id,
                     participated=body.get("participated"),
                     correct=body.get("correct"),
+                    points=body.get("points"),
                     changed_by=int(user["id"]),
                 )
         except ExploreError as exc:

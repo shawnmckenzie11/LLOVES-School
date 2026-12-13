@@ -11530,6 +11530,9 @@ button.ls-cell.ls-cell-changed { border-color: #0f6b62; }
 .ls-switch input[type="checkbox"]:checked { background: #0f6b62; }
 .ls-switch input[type="checkbox"]:checked::after { left: 1.1rem; }
 .ls-switch-sub { order: 2; width: 100%; color: #6b7280; font-weight: 400; font-size: 0.72rem; }
+.ls-points { display: flex; align-items: center; gap: 0.5rem; }
+.ls-points span { flex: 1; }
+.ls-points input.ls-points-input { flex: none; width: 4.5rem; min-width: 0; }
 .ls-changed-row { display: flex; gap: 0.5rem; align-items: center; margin: 0; font-size: 0.8rem; }
 .ls-editor-actions {
   display: flex;

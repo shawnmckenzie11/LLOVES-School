@@ -447,7 +447,7 @@ export async function openExplore(classId, row) {
         }
         if (q.bucket === "syw" && answered) chip.classList.add("ls-cell-board");
         if (cell.correct === true) chip.classList.add("ls-cell-right");
-        if (cell.correct === false && answered) chip.classList.add("ls-cell-wrong");
+        if (cell.correct === false && cell.points === 0 && answered) chip.classList.add("ls-cell-wrong");
         chip.textContent = text.length > 15 ? `${text.slice(0, 14)}…` : text;
         chip.title = text;
         chip.addEventListener("click", (event) => {
