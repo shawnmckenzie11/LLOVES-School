@@ -1229,6 +1229,7 @@ function teacherGalleryHtml() {
     <p class="wb-live-projected" data-wb-part="projected"></p>
     <div class="wb-live-body">
       <div class="wb-live-grid" data-wb-part="grid"></div>
+      <div class="qboard-team-skips" data-wb-part="team-skips" hidden></div>
       <aside class="wb-live-panel" data-wb-part="panel" hidden>
         <div class="wb-formative-legend" data-wb-part="legend" hidden></div>
         <div class="wb-live-open">

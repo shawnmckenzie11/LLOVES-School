@@ -302,9 +302,17 @@ export function wireFormativeWhiteboard(boardApi, opts) {
     if (!boardNameChipsEnabled() || !showNames) return;
   }
 
+  /** MCK-639: last legend rows painted. Same rows are left alone. */
+  let legendSig = "";
+
   function paintLegend() {
-    legend.replaceChildren();
     const rows = legendRowsToPaint(opts.members);
+    const sig = JSON.stringify(
+      rows.map((member) => [String(member.id || ""), String(member.color || ""), String(member.name || "").trim()])
+    ) + String(legend.hidden);
+    if (sig === legendSig && legend.childElementCount === rows.length) return;
+    legendSig = sig;
+    legend.replaceChildren();
     for (const member of rows) {
       const btn = document.createElement("button");
       btn.type = "button";

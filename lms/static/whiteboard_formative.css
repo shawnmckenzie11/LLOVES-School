@@ -1180,3 +1180,20 @@ body.student-home:has(#canvas-pane:not([hidden])) {
 .wb-fx-filter .wb-live-tile.is-approved {
   display: none;
 }
+
+/* MCK-638: teacher Skip rows under the group whiteboard gallery. */
+.qboard-team-skips {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.5rem;
+}
+.qboard-team-skip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.qboard-team-skip-team {
+  font-weight: 600;
+}
