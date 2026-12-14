@@ -5217,6 +5217,8 @@ if (newQuestionPill instanceof HTMLButtonElement) {
 }
 
 let pendingLifecycleStackPayload = null;
+/** MCK-639: card HTML of the last stack paint. */
+let lastLifecycleStackHtml = null;
 let lifecycleStackPaintHoldGen = 0;
 let lifecycleStackPaintArmed = false;
 let lifecycleStackHeldAnchorKey = "";
@@ -5225,6 +5227,31 @@ let lifecycleStackHeldAnchorKey = "";
  * True while a student finger or pointer is mid-stroke on a board.
  * @returns {boolean}
  */
+
+// MCK-639: paint the held stack once the whiteboard text box closes.
+document.addEventListener(
+  "focusout",
+  (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (!target.matches(".canvas-text-editor, .wb-equation-editor")) return;
+    window.setTimeout(() => {
+      if (studentBoardTextIsOpen() || studentBoardStrokeIsDown()) return;
+      const pending = pendingLifecycleStackPayload;
+      if (pending == null) return;
+      pendingLifecycleStackPayload = null;
+      paintLifecycleQuestionStack(pending);
+    }, 0);
+  },
+  true
+);
+
+function studentBoardTextIsOpen() {
+  return Boolean(
+    document.querySelector(".canvas-text-editor:not([hidden]), .wb-equation-editor:not([hidden])")
+  );
+}
+
 function studentBoardStrokeIsDown() {
   return Boolean(document.querySelector("canvas.student-canvas.is-stroke-down"));
 }
@@ -5580,7 +5607,10 @@ function paintLifecycleQuestionStackBody(payload) {
   }
   // MCK-533: do not rebuild under a stroke; one paint of the latest
   // payload runs after pointerup / pointercancel.
-  if (studentBoardStrokeIsDown()) {
+  // MCK-639: an open whiteboard text box is held the same way as a stroke.
+  // A stack rebuild detaches the board, which blurs the text box, and blur
+  // commits and closes it. One paint of the latest payload runs when it closes.
+  if (studentBoardStrokeIsDown() || studentBoardTextIsOpen()) {
     pendingLifecycleStackPayload = payload;
     const strokeCard = document
       .querySelector("canvas.student-canvas.is-stroke-down")
@@ -5891,7 +5921,15 @@ function paintLifecycleQuestionStackBody(payload) {
   );
   const heldScroll = liveQuestionStackBody.scrollTop;
   const composing = studentIsComposing();
-  liveQuestionStackBody.innerHTML = stacked.map(renderLiveCard).join("");
+  const stackHtml = stacked.map(renderLiveCard).join("");
+  // MCK-639: an unchanged stack is not rebuilt. Rebuilding detaches every
+  // question board and puts it back, which flashes the board.
+  const stackSame =
+    lastLifecycleStackHtml === stackHtml &&
+    floatingCards.size === 0 &&
+    liveQuestionStackBody.querySelector("[data-live-card-id]") !== null;
+  if (!stackSame) liveQuestionStackBody.innerHTML = stackHtml;
+  lastLifecycleStackHtml = stackHtml;
   const nextIds = stacked.map((item) => String(Number(item.id) || ""));
   const scrollPlan = newQuestionScrollPlan({
       busy: composing,

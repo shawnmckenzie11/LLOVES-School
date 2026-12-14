@@ -18,6 +18,7 @@ import {
   safeStudentBoardImageUrl,
 } from "./board_background.js";
 import { featureOn } from "./teacher_features.js";
+import { studentViewOn } from "./student_view.js";
 
 /** Teacher tile poll. About every 2 seconds, one since-seq request. */
 const TILE_POLL_MS = 2000;
@@ -884,6 +885,73 @@ function strokeOps(canvas, openIds, points, ended, strokeId, color) {
 /**
  * @param {HTMLElement} root
  */
+
+/**
+ * MCK-638: teacher Skip for a teammate holding up a group whiteboard, shown
+ * under the gallery like the ranking Skip rows. Same button and route as the
+ * opened board panel (MCK-467 question-skip). Repaints only when the rows change.
+ * @param {HTMLElement} root
+ * @param {any[]} tiles
+ * @param {boolean} readOnly
+ */
+function paintTeamSkips(root, tiles, readOnly) {
+  const host = root.querySelector("[data-wb-part='team-skips']");
+  if (!(host instanceof HTMLElement)) return;
+  const rows = [];
+  if (!readOnly && !studentViewOn()) {
+    for (const tile of Array.isArray(tiles) ? tiles : []) {
+      const waits = Array.isArray(tile?.question_waits) ? tile.question_waits : [];
+      const itemId = Number(tile?.live_item_id) || 0;
+      if (!waits.length || !itemId) continue;
+      rows.push({ team: String(tile?.name || ""), itemId, teamId: Number(tile?.team_id) || 0, waits });
+    }
+  }
+  const sig = JSON.stringify(rows);
+  if (host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.replaceChildren();
+  host.hidden = rows.length === 0;
+  for (const row of rows) {
+    const line = document.createElement("div");
+    line.className = "qboard-team-skip-row";
+    const label = document.createElement("span");
+    label.className = "qboard-team-skip-team";
+    label.textContent = row.team;
+    line.appendChild(label);
+    const list = document.createElement("ul");
+    list.className = "question-skip-list";
+    for (const w of row.waits) {
+      const name = String(w?.name || "").trim();
+      if (!name) continue;
+      const li = document.createElement("li");
+      const who = document.createElement("span");
+      who.className = "question-skip-name";
+      who.textContent = name;
+      li.appendChild(who);
+      if (w?.skipped) {
+        const status = document.createElement("span");
+        status.className = "question-skip-status";
+        status.textContent = " Skipped — catch-up required.";
+        li.appendChild(status);
+      } else {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary live-q-btn";
+        button.dataset.questionSkip = String(row.itemId);
+        button.dataset.studentId = String(Number(w?.student_id) || 0);
+        button.dataset.teamId = String(row.teamId);
+        button.textContent = "Skip";
+        button.setAttribute("aria-label", `Skip ${name} for this question`);
+        li.appendChild(document.createTextNode(" "));
+        li.appendChild(button);
+      }
+      list.appendChild(li);
+    }
+    line.appendChild(list);
+    host.appendChild(line);
+  }
+}
+
 export function mountTeacherGrid(root, options = {}) {
   /**
    * A control in this gallery, by the live-board part name.
@@ -1298,6 +1366,7 @@ export function mountTeacherGrid(root, options = {}) {
     showGrid(visible);
     if (!visible) {
       tiles = [];
+      paintTeamSkips(root, [], true);
       return;
     }
     tiles = Array.isArray(payload.tiles) ? payload.tiles : [];
@@ -1356,6 +1425,7 @@ export function mountTeacherGrid(root, options = {}) {
       }
     }
     paintGrid(tiles);
+    paintTeamSkips(root, tiles, readOnly);
     if (openKey) {
       const openTile = tiles.find((row) => String(row.board_key || "") === openKey);
       if (openTile) {
