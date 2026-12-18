@@ -45,6 +45,8 @@ _SHOW_ALL_CACHE_SESSIONS = 8
 #: End waits this long for another End of the same run (double click) to
 #: finish before refusing with "End in progress, try again" (MCK-72).
 LIVE_END_BUSY_WAIT_SECONDS = 3.0
+# MCK-652: last-good presence served while presence is skipped is at most this old.
+_PRESENCE_STALE_MAX_S = 10.0
 LIVE_END_BUSY_POLL_SECONDS = 0.1
 # MCK-161 INFO-1: the only extra item fields Add New accepts from a caller
 # (the Contest Questions import). Everything else in ``extra_item`` is dropped.
@@ -2958,6 +2960,11 @@ class LovesDB:
         self._sweep_at: dict[int, float] = {}
         self._record_view_logged_at: dict[tuple[int, int], float] = {}
         self._record_view_lock = threading.Lock()
+        self._presence_cache_lock = threading.Lock()
+        self._presence_cache_by_id: dict[int, tuple[dict[str, Any], float]] = {}
+        self._presence_cache_by_token: dict[str, tuple[dict[str, Any], float]] = {}
+        self._presence_rev_cache: dict[tuple[int, tuple[int, ...] | None], tuple[str, float]] = {}
+        self._presence_count_cache: dict[int, tuple[int, float]] = {}
         self._live_state_attendee_reuse_local = threading.local()
         self._stamp_digest_local = threading.local()
         self._stamp_digest_conns: list[sqlite3.Connection] = []
@@ -3365,14 +3372,15 @@ class LovesDB:
         except ValueError:
             return False
         try:
-            rows = self.conn.execute(
-                """
-                SELECT board_key, member_ids_json, submitted_at, student_edit_unlocked
-                FROM board_answer_copies
-                WHERE run_key = ?
-                """,
-                (str(run_key),),
-            ).fetchall()
+            with self._lock:
+                rows = self.conn.execute(
+                    """
+                    SELECT board_key, member_ids_json, submitted_at, student_edit_unlocked
+                    FROM board_answer_copies
+                    WHERE run_key = ?
+                    """,
+                    (str(run_key),),
+                ).fetchall()
         except Exception as exc:  # noqa: BLE001 - copies table missing in a private db
             if "no such table" not in str(exc).lower():
                 raise
@@ -4843,16 +4851,70 @@ class LovesDB:
         """
         if self.presence is None or not row or row.get("id") in (None, ""):
             return row
+        aid = int(row["id"])
+        if self._presence_fast_skip():
+            cached = self._cached_presence_by_id(aid)
+            return self._merge_presence_overlay(row, cached) if cached is not None else row
         try:
-            fresh = self.presence.get_by_id(int(row["id"]))
+            fresh = self.presence.get_by_id(aid)
         except Exception as exc:
             from live_presence import LivePresenceUnavailable, note_presence_blip
 
             if not isinstance(exc, LivePresenceUnavailable):
                 raise
             note_presence_blip(f"overlay skipped attendee={row.get('id')}")
-            return row
+            cached = self._cached_presence_by_id(aid)
+            return self._merge_presence_overlay(row, cached) if cached is not None else row
+        if fresh is not None:
+            self._cache_presence_row(fresh)
         return self._merge_presence_overlay(row, fresh)
+
+    def _presence_fast_skip(self) -> bool:
+        """True when presence read paths should skip Postgres and serve cached/sqlite data."""
+        presence = getattr(self, "presence", None)
+        if presence is None:
+            return False
+        fn = getattr(presence, "should_fast_skip_read", None)
+        return bool(fn()) if callable(fn) else False
+
+    def _cache_presence_row(self, row: dict[str, Any] | None) -> None:
+        lock = getattr(self, "_presence_cache_lock", None)
+        if lock is None or not row or row.get("id") in (None, ""):
+            return
+        now = time.monotonic()
+        snap = dict(row)
+        aid = int(snap["id"])
+        tok = str(snap.get("visit_token") or "").strip()
+        with lock:
+            if len(self._presence_cache_by_id) > 2048:
+                self._presence_cache_by_id.clear()
+                self._presence_cache_by_token.clear()
+            self._presence_cache_by_id[aid] = (snap, now)
+            if tok:
+                self._presence_cache_by_token[tok] = (snap, now)
+
+    def _cached_presence_by_id(self, attendee_id: int, max_age_s: float = _PRESENCE_STALE_MAX_S) -> dict[str, Any] | None:
+        lock = getattr(self, "_presence_cache_lock", None)
+        if lock is None:
+            return None
+        now = time.monotonic()
+        with lock:
+            hit = self._presence_cache_by_id.get(int(attendee_id))
+        if hit is None or (now - hit[1]) > max_age_s:
+            return None
+        return dict(hit[0])
+
+    def _cached_presence_by_token(self, token: str, max_age_s: float = _PRESENCE_STALE_MAX_S) -> dict[str, Any] | None:
+        lock = getattr(self, "_presence_cache_lock", None)
+        cleaned = (token or "").strip()
+        if lock is None or not cleaned:
+            return None
+        now = time.monotonic()
+        with lock:
+            hit = self._presence_cache_by_token.get(cleaned)
+        if hit is None or (now - hit[1]) > max_age_s:
+            return None
+        return dict(hit[0])
 
     def _ensure_tenant_and_audit_schema(self) -> None:
         """Add tenant + audit tables/columns on DBs created before this schema.
@@ -22967,18 +23029,31 @@ class SchoolDB(LovesDB):
             ]
             fresh_map: dict[int, dict[str, Any]] = {}
             if overlay_ids:
-                try:
-                    fresh_map = presence.get_by_ids(overlay_ids)
-                except Exception as exc:
-                    from live_presence import (
-                        LivePresenceUnavailable,
-                        note_presence_blip,
-                    )
-
-                    if not isinstance(exc, LivePresenceUnavailable):
-                        raise
-                    note_presence_blip("overlay skipped roster batch")
+                used_fallback = False
+                if self._presence_fast_skip():
+                    used_fallback = True
                 else:
+                    try:
+                        fresh_map = presence.get_by_ids(overlay_ids)
+                    except Exception as exc:
+                        from live_presence import (
+                            LivePresenceUnavailable,
+                            note_presence_blip,
+                        )
+
+                        if not isinstance(exc, LivePresenceUnavailable):
+                            raise
+                        note_presence_blip("overlay skipped roster batch")
+                        used_fallback = True
+                    else:
+                        for item in fresh_map.values():
+                            self._cache_presence_row(item)
+                if used_fallback:
+                    for aid in overlay_ids:
+                        cached = self._cached_presence_by_id(aid)
+                        if cached is not None:
+                            fresh_map[aid] = cached
+                if fresh_map:
                     merged: list[dict[str, Any]] = []
                     for row in people:
                         if row.get("id") in (None, ""):
@@ -23044,6 +23119,8 @@ class SchoolDB(LovesDB):
         """
         self._purge_board_ops_if_ended(int(session_id))
         if self.presence is not None:
+            if self._presence_fast_skip():
+                return 0
             try:
                 marked = self.presence.sweep(
                     int(session_id),
@@ -23461,7 +23538,9 @@ class SchoolDB(LovesDB):
             return False
         return True
 
-    def _touch_live_presence(self, token: str) -> dict[str, Any] | None:
+    def _touch_live_presence(
+        self, token: str, *, allow_fast_skip: bool = False
+    ) -> dict[str, Any] | None:
         """Refresh one attendee in Postgres. Does not UPDATE sqlite.
 
         A token that exists only in sqlite (join raced the mirror) is copied
@@ -23475,7 +23554,28 @@ class SchoolDB(LovesDB):
             Attendee row, or ``None`` when the session is closed.
         """
         assert self.presence is not None
+        if allow_fast_skip and self._presence_fast_skip():
+            cached = self._cached_presence_by_token(token)
+            if cached is not None:
+                status = str(cached.get("session_status") or "")
+                if status == "active":
+                    cached.pop("session_status", None)
+                    return cached
+                if status == "ended" and self.session_is_celebrating(
+                    int(cached["live_session_id"])
+                ):
+                    cached.pop("session_status", None)
+                    return cached
+            sqlite_row = self._sqlite_attendee_by_token(token)
+            if sqlite_row is None:
+                return None
+            session_row = self.get_live_session(int(sqlite_row["live_session_id"]))
+            if not self._session_open_for_student(session_row):
+                return None
+            return sqlite_row
         looked = self.presence.get_by_token(token)
+        if looked is not None:
+            self._cache_presence_row(looked)
         if looked is None:
             sqlite_row = self._sqlite_attendee_by_token(token)
             if sqlite_row is None:
@@ -23519,17 +23619,21 @@ class SchoolDB(LovesDB):
             ).fetchone()
         return dict(row) if row else None
 
-    def touch_live_session_heartbeat(self, token: str) -> dict[str, Any] | None:
+    def touch_live_session_heartbeat(
+        self, token: str, *, allow_fast_skip: bool = False
+    ) -> dict[str, Any] | None:
         """Refresh heartbeat and re-admit a still-active session attendee.
 
         Args:
-            token: ``live_session_attendees.visit_token``.
+            token: live_session_attendees.visit_token.
+            allow_fast_skip: When True (poll read paths), return cached/sqlite
+                attendee data immediately while the presence breaker is open.
 
         Returns:
-            Updated attendee row, or ``None`` when the token/session is invalid.
+            Updated attendee row, or None when the token/session is invalid.
         """
         if self.presence is not None:
-            return self._touch_live_presence(token)
+            return self._touch_live_presence(token, allow_fast_skip=allow_fast_skip)
         attendee = self._attendee_by_visit_token(token)
         if attendee is None:
             return None
@@ -42010,127 +42114,129 @@ class SchoolDB(LovesDB):
             team_sort_order: ``team:<sort_order>`` suffix, or None for
                 every joined student.
         """
-        session_row = self.get_live_session(int(session_id))
-        if session_row is None:
-            return []
-        class_id = int(session_row["class_id"])
-        index = self.game.team_membership_index(class_id)
-        by_student = (
-            index.get("by_student")
-            if isinstance(index, dict)
-            else None
-        ) or {}
-        sort_orders = self._open_game_team_sort_orders(class_id)
-        try:
-            from live_board_assignments import assignment_sort_orders
-        except ImportError:
-            from lms.live_board_assignments import assignment_sort_orders
-
-        try:
-            run_key = self.live_board_run_key(int(session_id))
-        except KeyError:
-            run_key = ""
-        assigned = (
-            assignment_sort_orders(
-                self.conn, class_id=class_id, run_key=run_key
-            )
-            if run_key
-            else {}
-        )
-
-        def order_for(student_id: int) -> int | None:
-            """Board sort order for one student, keeping ``0``.
-
-            Args:
-                student_id: Roster id.
-            """
-            if student_id in assigned:
-                return int(assigned[student_id])
-            raw_team = by_student.get(student_id)
-            if raw_team is None or raw_team == "":
-                return None
-            try:
-                team_id = int(raw_team)
-            except (TypeError, ValueError):
-                return None
-            if team_id not in sort_orders:
-                return None
-            return int(sort_orders[team_id])
-
-        scoped_ids: list[int] | None = None
-        if team_sort_order is not None:
-            want = int(team_sort_order)
-            known: set[int] = set()
-            for sid in assigned:
-                try:
-                    known.add(int(sid))
-                except (TypeError, ValueError):
-                    continue
-            for sid in by_student:
-                if sid is None or sid == "":
-                    continue
-                try:
-                    known.add(int(sid))
-                except (TypeError, ValueError):
-                    continue
-            scoped_ids = [
-                sid for sid in known if order_for(sid) is not None and order_for(sid) == want
-            ]
-            if not scoped_ids:
-                return []
         with self._lock:
-            if scoped_ids is None:
-                rows = self.conn.execute(
-                    """
-                    SELECT student_id, codename, joined_at, left_at
-                    FROM live_session_attendees
-                    WHERE live_session_id = ?
-                      AND student_id IS NOT NULL
-                    ORDER BY joined_at ASC, id ASC
-                    """,
-                    (int(session_id),),
-                ).fetchall()
-            else:
-                marks = ",".join("?" for _ in scoped_ids)
-                rows = self.conn.execute(
-                    f"""
-                    SELECT student_id, codename, joined_at, left_at
-                    FROM live_session_attendees
-                    WHERE live_session_id = ?
-                      AND student_id IN ({marks})
-                    ORDER BY joined_at ASC, id ASC
-                    """,
-                    (int(session_id), *scoped_ids),
-                ).fetchall()
-        out: list[dict[str, Any]] = []
-        roster_names = self._student_display_names(class_id)
-        for row in rows:
-            sid = int(row["student_id"])
-            raw_team = by_student.get(sid)
-            if raw_team is None or raw_team == "":
-                row_team = None
-            else:
+            session_row = self.get_live_session(int(session_id))
+            if session_row is None:
+                return []
+            class_id = int(session_row["class_id"])
+            index = self.game.team_membership_index(class_id)
+            by_student = (
+                index.get("by_student")
+                if isinstance(index, dict)
+                else None
+            ) or {}
+            sort_orders = self._open_game_team_sort_orders(class_id)
+            try:
+                from live_board_assignments import assignment_sort_orders
+            except ImportError:
+                from lms.live_board_assignments import assignment_sort_orders
+
+            with self._lock:
                 try:
-                    row_team = int(raw_team)
+                    run_key = self.live_board_run_key(int(session_id))
+                except KeyError:
+                    run_key = ""
+                assigned = (
+                    assignment_sort_orders(
+                        self.conn, class_id=class_id, run_key=run_key
+                    )
+                    if run_key
+                    else {}
+                )
+
+            def order_for(student_id: int) -> int | None:
+                """Board sort order for one student, keeping ``0``.
+
+                Args:
+                    student_id: Roster id.
+                """
+                if student_id in assigned:
+                    return int(assigned[student_id])
+                raw_team = by_student.get(student_id)
+                if raw_team is None or raw_team == "":
+                    return None
+                try:
+                    team_id = int(raw_team)
                 except (TypeError, ValueError):
+                    return None
+                if team_id not in sort_orders:
+                    return None
+                return int(sort_orders[team_id])
+
+            scoped_ids: list[int] | None = None
+            if team_sort_order is not None:
+                want = int(team_sort_order)
+                known: set[int] = set()
+                for sid in assigned:
+                    try:
+                        known.add(int(sid))
+                    except (TypeError, ValueError):
+                        continue
+                for sid in by_student:
+                    if sid is None or sid == "":
+                        continue
+                    try:
+                        known.add(int(sid))
+                    except (TypeError, ValueError):
+                        continue
+                scoped_ids = [
+                    sid for sid in known if order_for(sid) is not None and order_for(sid) == want
+                ]
+                if not scoped_ids:
+                    return []
+            with self._lock:
+                if scoped_ids is None:
+                    rows = self.conn.execute(
+                        """
+                        SELECT student_id, codename, joined_at, left_at
+                        FROM live_session_attendees
+                        WHERE live_session_id = ?
+                          AND student_id IS NOT NULL
+                        ORDER BY joined_at ASC, id ASC
+                        """,
+                        (int(session_id),),
+                    ).fetchall()
+                else:
+                    marks = ",".join("?" for _ in scoped_ids)
+                    rows = self.conn.execute(
+                        f"""
+                        SELECT student_id, codename, joined_at, left_at
+                        FROM live_session_attendees
+                        WHERE live_session_id = ?
+                          AND student_id IN ({marks})
+                        ORDER BY joined_at ASC, id ASC
+                        """,
+                        (int(session_id), *scoped_ids),
+                    ).fetchall()
+            out: list[dict[str, Any]] = []
+            roster_names = self._student_display_names(class_id)
+            for row in rows:
+                sid = int(row["student_id"])
+                raw_team = by_student.get(sid)
+                if raw_team is None or raw_team == "":
                     row_team = None
-            order = order_for(sid)
-            if team_sort_order is not None and (
-                order is None or order != int(team_sort_order)
-            ):
-                continue
-            roster_name = roster_names.get(sid, "")
-            payload: dict[str, Any] = {
-                "student_id": sid,
-                "codename": roster_name,
-                "name": roster_name,
-                "left_at": row["left_at"],
-                "team_id": row_team,
-            }
-            if order is not None:
-                payload["team_sort_order"] = order
-            out.append(payload)
-        return out
+                else:
+                    try:
+                        row_team = int(raw_team)
+                    except (TypeError, ValueError):
+                        row_team = None
+                order = order_for(sid)
+                if team_sort_order is not None and (
+                    order is None or order != int(team_sort_order)
+                ):
+                    continue
+                roster_name = roster_names.get(sid, "")
+                payload: dict[str, Any] = {
+                    "student_id": sid,
+                    "codename": roster_name,
+                    "name": roster_name,
+                    "left_at": row["left_at"],
+                    "team_id": row_team,
+                }
+                if order is not None:
+                    payload["team_sort_order"] = order
+                out.append(payload)
+            return out
 
     def _formative_assignment_fingerprint_rows(
         self, session_id: int, team_sort_order: int | None
@@ -58725,10 +58831,21 @@ class SchoolDB(LovesDB):
                 item.get("section_index"),
             )
             if self.presence is not None:
+                sid_int = int(item["id"])
+                if self._presence_fast_skip():
+                    with self._presence_cache_lock:
+                        hit = self._presence_count_cache.get(sid_int)
+                    if hit is not None and (time.monotonic() - hit[1]) <= _PRESENCE_STALE_MAX_S:
+                        item["attendee_count"] = hit[0]
+                    else:
+                        item["attendee_count"] = int(item.get("attendee_count") or 0)
+                    payload.append(item)
+                    continue
                 try:
-                    item["attendee_count"] = self.presence.present_count(
-                        int(item["id"])
-                    )
+                    cnt = self.presence.present_count(sid_int)
+                    with self._presence_cache_lock:
+                        self._presence_count_cache[sid_int] = (int(cnt), time.monotonic())
+                    item["attendee_count"] = cnt
                 except Exception as exc:
                     from live_presence import (
                         LivePresenceUnavailable,
@@ -59669,12 +59786,22 @@ class SchoolDB(LovesDB):
         else:
             scope = tuple(int(sid) for sid in student_ids)
         if self.presence is not None:
+            rev_key = (int(session_id), scope)
+            if self._presence_fast_skip():
+                with self._presence_cache_lock:
+                    hit = self._presence_rev_cache.get(rev_key)
+                if hit is not None and (time.monotonic() - hit[1]) <= _PRESENCE_STALE_MAX_S:
+                    return hit[0]
+                return ""
             try:
                 if scope is None:
                     raw = self.presence.present_rev(int(session_id))
                 else:
                     raw = self.presence.present_rev_for_students(int(session_id), list(scope))
-                return "p" + str(raw)
+                val = "p" + str(raw)
+                with self._presence_cache_lock:
+                    self._presence_rev_cache[rev_key] = (val, time.monotonic())
+                return val
             except Exception as exc:
                 from live_presence import LivePresenceUnavailable, note_presence_blip
 

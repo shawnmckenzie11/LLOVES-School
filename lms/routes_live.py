@@ -1591,7 +1591,7 @@ def register_live(app, school, shared):
         token = visit_token_from_request()
         if token:
             try:
-                attendee = school.touch_live_session_heartbeat(token)
+                attendee = school.touch_live_session_heartbeat(token, allow_fast_skip=True)
             except sqlite3.OperationalError as exc:
                 # Same lock the heartbeat route can see. JSON keeps the last
                 # painted Artifact frame; the portal shows Reconnecting… / Retry.
