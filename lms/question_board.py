@@ -1673,7 +1673,7 @@ def submit_live_board(
     try:
         with (pg_guard() if pg_guard is not None else nullcontext()):
             if pg_guard is not None:
-                pg_rows, pg_seq = _board_rows(school, run_key, board_key)
+                pg_rows, pg_seq = _board_rows_held(school, run_key, board_key)
                 pg_copy = compact_saved_copy(pg_rows, pg_seq)
                 pg_size = copy_byte_size(pg_copy)
                 if pg_size > COPY_CAP_BYTES:
