@@ -323,9 +323,9 @@ class StateRefreshesPresenceTests(unittest.TestCase):
         calls: list[str] = []
         real = school.touch_live_session_heartbeat
 
-        def spy(token: str):
+        def spy(token: str, **kwargs):
             calls.append(token)
-            return real(token)
+            return real(token, **kwargs)
 
         school.touch_live_session_heartbeat = spy  # type: ignore[method-assign]
         try:
