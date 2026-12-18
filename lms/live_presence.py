@@ -31,6 +31,9 @@ _SCHEMA_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Idle connections are recycled before Fly's pooler ``client_idle_timeout``.
 # Recycle anything idle this long before the pooler does.
 _MAX_IDLE_SECONDS = 15.0
+_WARM_MIN_IDLE = 2
+_WARM_REFRESH_AGE_S = 9.0
+_WARM_KEEPALIVE_INTERVAL_S = 5.0
 # Milliseconds. A silent dead socket must not hold a gunicorn thread until
 # the 120s worker timeout.
 _TCP_USER_TIMEOUT_MS = 8000
@@ -449,9 +452,18 @@ class _PresenceConnection:
         except ImportError:
             from lms.sentry_db_trace import trace_pg_call
 
+        try:
+            from presence_diag import record_query
+        except ImportError:
+            from lms.presence_diag import record_query
+
         def run() -> Any:
             """Execute on the checked-out connection."""
-            return self.connection.execute(query, params, **kwargs)
+            t0 = time.perf_counter()
+            try:
+                return self.connection.execute(query, params, **kwargs)
+            finally:
+                record_query((time.perf_counter() - t0) * 1000.0)
 
         try:
             return trace_pg_call("db.pg.presence", "execute", run)
@@ -468,7 +480,11 @@ class _PresenceConnection:
 
             def retry() -> Any:
                 """Execute on a fresh connection after a pooler drop."""
-                return self.connection.execute(query, params, **kwargs)
+                t0 = time.perf_counter()
+                try:
+                    return self.connection.execute(query, params, **kwargs)
+                finally:
+                    record_query((time.perf_counter() - t0) * 1000.0)
 
             return trace_pg_call("db.pg.presence", "execute", retry)
 
@@ -601,7 +617,15 @@ class LivePresenceStore:
         self._recent_connect_fail_at: list[float] = []
         self._last_connect_fail_at = 0.0
         self._dial_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._warm_thread: threading.Thread | None = None
         self.ensure_schema()
+        self._start_warm_keepalive()
+        try:
+            from presence_diag import start_sampler
+        except ImportError:
+            from lms.presence_diag import start_sampler
+        start_sampler()
 
     def connect_breaker_is_open(self) -> bool:
         """Return whether fresh connects would fail fast."""
@@ -637,6 +661,11 @@ class LivePresenceStore:
             self._breaker_open_until = now + presence_connect_cooldown_seconds()
             if not was_open:
                 _note_breaker_transition("open", detail)
+                try:
+                    from presence_diag import record_breaker_open
+                except ImportError:
+                    from lms.presence_diag import record_breaker_open
+                record_breaker_open()
 
     def _breaker_record_connect_failure(self, detail: str) -> None:
         """Count one dial failure and trip when thresholds are met."""
@@ -764,9 +793,112 @@ class LivePresenceStore:
             raise LivePresenceCircuitOpen("circuit open")
         return self._breaker_acquire_probe()
 
+    def _has_fresh_idle(self) -> bool:
+        """True when at least one non-expired idle connection is parked."""
+        now = time.monotonic()
+        with self._idle_lock:
+            for conn, returned_at in self._idle:
+                if not getattr(conn, "closed", False) and (now - returned_at) < _MAX_IDLE_SECONDS:
+                    return True
+        return False
+
+    def should_fast_skip_read(self) -> bool:
+        """True when read callers should skip Postgres and serve cached/sqlite data."""
+        skip = False
+        if presence_force_open() or self.connect_breaker_is_open():
+            skip = True
+        elif not self._has_fresh_idle():
+            if self._connect_failure_cooldown_active(probe_owner=None):
+                skip = True
+            elif self._dial_singleflight_active() and self._dial_lock.locked():
+                skip = True
+        if skip:
+            try:
+                from presence_diag import record_fast_skip
+            except ImportError:
+                from lms.presence_diag import record_fast_skip
+            record_fast_skip()
+        return skip
+
+    def _start_warm_keepalive(self) -> None:
+        """Start the background daemon that keeps a few idle sockets warm."""
+        t = threading.Thread(
+            target=self._warm_keepalive_loop,
+            name="presence-warm-pool",
+            daemon=True,
+        )
+        self._warm_thread = t
+        t.start()
+
+    def _warm_keepalive_loop(self) -> None:
+        stop = getattr(self, "_stop_event", None)
+        if stop is None:
+            return
+        while not stop.wait(_WARM_KEEPALIVE_INTERVAL_S):
+            if self._closed:
+                return
+            try:
+                self.warm_keepalive_tick()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def warm_keepalive_tick(self) -> int:
+        """Refresh aging idle connections with SELECT 1 before 15s expiry."""
+        if self._closed or presence_force_open() or self.connect_breaker_is_open():
+            return 0
+        target = min(_WARM_MIN_IDLE, self._pool_size)
+        now = time.monotonic()
+        stale: list[Any] = []
+        to_refresh: list[Any] = []
+        with self._idle_lock:
+            kept: list[Any] = []
+            for conn, returned_at in self._idle:
+                if getattr(conn, "closed", False) or (now - returned_at) >= _MAX_IDLE_SECONDS:
+                    stale.append(conn)
+                    continue
+                if len(to_refresh) < target and (now - returned_at) >= _WARM_REFRESH_AGE_S:
+                    if self._sem.acquire(blocking=False):
+                        to_refresh.append(conn)
+                        continue
+                kept.append((conn, returned_at))
+            self._idle = kept
+        for conn in stale:
+            self._close_quietly(conn)
+        warmed = 0
+        for conn in to_refresh:
+            try:
+                conn.execute("SELECT 1")
+                self._park(conn)
+                warmed += 1
+            except Exception:  # noqa: BLE001
+                self._close_quietly(conn)
+            finally:
+                self._sem.release()
+        with self._idle_lock:
+            idle_count = len(self._idle)
+        need = max(0, target - idle_count)
+        if need > 0 and self._ping_ok and not self._dial_singleflight_active():
+            for _ in range(need):
+                if self._closed or self.connect_breaker_is_open():
+                    break
+                if not self._sem.acquire(blocking=False):
+                    break
+                try:
+                    raw = self._connect()
+                    self._park(raw)
+                    warmed += 1
+                except Exception:  # noqa: BLE001
+                    break
+                finally:
+                    self._sem.release()
+        return warmed
+
     def close(self) -> None:
         """Close pooled connections."""
         self._closed = True
+        stop = getattr(self, "_stop_event", None)
+        if stop is not None:
+            stop.set()
         with self._idle_lock:
             idle = list(self._idle)
             self._idle.clear()
@@ -1536,7 +1668,14 @@ class LivePresenceStore:
         Raises:
             LivePresenceUnavailable: Connect, pool wait, or a server error.
         """
-        if not self._sem.acquire(timeout=_POOL_WAIT_SECONDS):
+        try:
+            from presence_diag import record_pool_wait
+        except ImportError:
+            from lms.presence_diag import record_pool_wait
+        wait_t0 = time.perf_counter()
+        acquired = self._sem.acquire(timeout=_POOL_WAIT_SECONDS)
+        record_pool_wait((time.perf_counter() - wait_t0) * 1000.0, busy=not acquired)
+        if not acquired:
             raise LivePresenceUnavailable("live presence pool busy")
         if not bypass_breaker and presence_force_open():
             self._sem.release()
@@ -1703,7 +1842,25 @@ class LivePresenceStore:
                 tcp_user_timeout=_TCP_USER_TIMEOUT_MS,
             )
 
-        conn = trace_pg_call("db.pg.presence", "connect", open_conn)
+        try:
+            from presence_diag import record_dial
+        except ImportError:
+            from lms.presence_diag import record_dial
+
+        def timed_open_conn() -> Any:
+            t0 = time.perf_counter()
+            try:
+                result = open_conn()
+            except Exception as exc:
+                ms = (time.perf_counter() - t0) * 1000.0
+                name = type(exc).__name__
+                outcome = "timeout" if ("Timeout" in name or "timeout" in str(exc).lower()) else "err"
+                record_dial(ms, outcome=outcome)
+                raise
+            record_dial((time.perf_counter() - t0) * 1000.0, outcome="ok")
+            return result
+
+        conn = trace_pg_call("db.pg.presence", "connect", timed_open_conn)
         if self.schema:
             conn.execute(f'SET search_path TO "{self.schema}"')
         return conn

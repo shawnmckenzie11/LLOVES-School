@@ -1650,107 +1650,153 @@ def submit_live_board(
     mode = answer_with_of(payload)
     now = _now_stamp(school)
     prior = None
-    with school._lock:
-        started = _begin_immediate(school)
-        try:
-            fresh = school.conn.execute(
-                "SELECT status FROM live_session_items WHERE id = ?",
-                (int(item["id"]),),
-            ).fetchone()
-            if fresh is None or str(fresh["status"] or "") != "active":
-                raise QuestionBoardError(CLOSED_LINE, 409)
-            rows, seq = _board_rows_held(school, run_key, board_key)
-            copy = compact_saved_copy(rows, seq)
-            size = copy_byte_size(copy)
-            if size > COPY_CAP_BYTES:
-                raise QuestionBoardError(SIZE_LINE, 413)
-            try:
-                from board_contribution import board_rows_meet_submit_requirements
-            except ImportError:
-                from lms.board_contribution import board_rows_meet_submit_requirements
-            if not board_rows_meet_submit_requirements(
-                rows,
-                board_key,
-                seq,
-                copy,
-                typed_text=typed,
-                answer_with=mode,
-            ):
-                raise QuestionBoardError(EMPTY_LINE, 400)
-            strokes = copy.get("strokes") or []
-            prior = school.conn.execute(
-                """
-                SELECT submitted_at, board_seq, student_edit_unlocked
-                FROM board_answer_copies
-                WHERE class_id = ? AND run_key = ? AND board_key = ?
-                """,
-                (int(_session["class_id"]), run_key, board_key),
-            ).fetchone()
-            if prior is not None and str(prior["submitted_at"] or "").strip():
+    boards = getattr(school, "boards", None)
+    # Postgres boards expose board_write_guard; the SQLite store does not.
+    pg_guard = getattr(boards, "board_write_guard", None)
+    if not callable(pg_guard):
+        pg_guard = None
+    try:
+        from board_contribution import board_rows_meet_submit_requirements
+    except ImportError:
+        from lms.board_contribution import board_rows_meet_submit_requirements
+
+    # MCK-652: when boards live on Postgres, serialize with ink writes from
+    # every worker via board_write_guard and read the board snapshot BEFORE
+    # taking school._lock or SQLite BEGIN IMMEDIATE so a slow Postgres read
+    # never locks SQLite.
+    from contextlib import nullcontext
+
+    pg_rows: list[dict[str, Any]] | None = None
+    pg_seq = 0
+    pg_copy: dict[str, Any] | None = None
+    pg_size = 0
+    try:
+        with (pg_guard() if pg_guard is not None else nullcontext()):
+            if pg_guard is not None:
+                pg_rows, pg_seq = _board_rows(school, run_key, board_key)
+                pg_copy = compact_saved_copy(pg_rows, pg_seq)
+                pg_size = copy_byte_size(pg_copy)
+                if pg_size > COPY_CAP_BYTES:
+                    raise QuestionBoardError(SIZE_LINE, 413)
+                if not board_rows_meet_submit_requirements(
+                    pg_rows,
+                    board_key,
+                    pg_seq,
+                    pg_copy,
+                    typed_text=typed,
+                    answer_with=mode,
+                ):
+                    raise QuestionBoardError(EMPTY_LINE, 400)
+            with school._lock:
+                started = _begin_immediate(school)
                 try:
-                    unlocked = int(prior["student_edit_unlocked"] or 0)
-                except (TypeError, ValueError, KeyError):
-                    unlocked = 0
-                if not unlocked:
-                    raise QuestionBoardError(LOCKED_LINE, 409)
-            blob = copy_json(copy)
-            landed = _upsert_copy(
-                school,
-                class_id=int(_session["class_id"]),
-                run_key=run_key,
-                board_key=board_key,
-                strokes_json=blob,
-                byte_size=size,
-                board_seq=seq,
-                text=typed,
-                submitted_by=int(student_id),
-                member_ids=members,
-                now=now,
-            )
-            if landed:
-                school.conn.execute(
-                    """
-                    UPDATE board_answer_copies
-                    SET student_edit_unlocked = 0
-                    WHERE class_id = ? AND run_key = ? AND board_key = ?
-                    """,
-                    (int(_session["class_id"]), run_key, board_key),
-                )
-            pointer = answer_pointer(
-                answer_with=mode,
-                text=typed,
-                board_key=board_key,
-                board_seq=seq,
-                stroke_count=len(strokes),
-                submitted_by=int(student_id),
-                copy_run_key=run_key,
-                copy_board_key=board_key,
-            )
-            if landed:
-                _write_response_rows(
-                    school,
-                    prompt_id=int(prompt_id),
-                    pointer=pointer,
-                    member_ids=_live_award_ids(school, item, members),
-                    now=now,
-                )
-                first_submit = prior is None or not str(
-                    (prior["submitted_at"] if prior else "") or ""
-                ).strip()
-                if not group and first_submit:
-                    credit = getattr(school, "_credit_participation_on_submit", None)
-                    if callable(credit):
-                        credit(
-                            int(session_id),
-                            student_id=int(student_id),
-                            prompt_id=int(prompt_id),
+                    fresh = school.conn.execute(
+                        "SELECT status FROM live_session_items WHERE id = ?",
+                        (int(item["id"]),),
+                    ).fetchone()
+                    if fresh is None or str(fresh["status"] or "") != "active":
+                        raise QuestionBoardError(CLOSED_LINE, 409)
+                    if pg_copy is not None and pg_rows is not None:
+                        rows, seq, copy, size = pg_rows, pg_seq, pg_copy, pg_size
+                    else:
+                        rows, seq = _board_rows_held(school, run_key, board_key)
+                        copy = compact_saved_copy(rows, seq)
+                        size = copy_byte_size(copy)
+                        if size > COPY_CAP_BYTES:
+                            raise QuestionBoardError(SIZE_LINE, 413)
+                        if not board_rows_meet_submit_requirements(
+                            rows,
+                            board_key,
+                            seq,
+                            copy,
+                            typed_text=typed,
+                            answer_with=mode,
+                        ):
+                            raise QuestionBoardError(EMPTY_LINE, 400)
+                    strokes = copy.get("strokes") or []
+                    prior = school.conn.execute(
+                        """
+                        SELECT submitted_at, board_seq, student_edit_unlocked
+                        FROM board_answer_copies
+                        WHERE class_id = ? AND run_key = ? AND board_key = ?
+                        """,
+                        (int(_session["class_id"]), run_key, board_key),
+                    ).fetchone()
+                    if prior is not None and str(prior["submitted_at"] or "").strip():
+                        try:
+                            unlocked = int(prior["student_edit_unlocked"] or 0)
+                        except (TypeError, ValueError, KeyError):
+                            unlocked = 0
+                        if not unlocked:
+                            raise QuestionBoardError(LOCKED_LINE, 409)
+                    blob = copy_json(copy)
+                    landed = _upsert_copy(
+                        school,
+                        class_id=int(_session["class_id"]),
+                        run_key=run_key,
+                        board_key=board_key,
+                        strokes_json=blob,
+                        byte_size=size,
+                        board_seq=seq,
+                        text=typed,
+                        submitted_by=int(student_id),
+                        member_ids=members,
+                        now=now,
+                    )
+                    if landed:
+                        school.conn.execute(
+                            """
+                            UPDATE board_answer_copies
+                            SET student_edit_unlocked = 0
+                            WHERE class_id = ? AND run_key = ? AND board_key = ?
+                            """,
+                            (int(_session["class_id"]), run_key, board_key),
                         )
-            _finish_write(school, started)
-        finally:
-            # A committed write is not in a transaction, so this is a no-op
-            # on success. Every error, including a 503 from the ink snapshot,
-            # rolls back the school transaction this call opened.
-            _abort_write(school, started)
+                    pointer = answer_pointer(
+                        answer_with=mode,
+                        text=typed,
+                        board_key=board_key,
+                        board_seq=seq,
+                        stroke_count=len(strokes),
+                        submitted_by=int(student_id),
+                        copy_run_key=run_key,
+                        copy_board_key=board_key,
+                    )
+                    if landed:
+                        _write_response_rows(
+                            school,
+                            prompt_id=int(prompt_id),
+                            pointer=pointer,
+                            member_ids=_live_award_ids(school, item, members),
+                            now=now,
+                        )
+                        first_submit = prior is None or not str(
+                            (prior["submitted_at"] if prior else "") or ""
+                        ).strip()
+                        if not group and first_submit:
+                            credit = getattr(school, "_credit_participation_on_submit", None)
+                            if callable(credit):
+                                credit(
+                                    int(session_id),
+                                    student_id=int(student_id),
+                                    prompt_id=int(prompt_id),
+                                )
+                    _finish_write(school, started)
+                finally:
+                    # A committed write is not in a transaction, so this is a no-op
+                    # on success. Every error, including a 503 from the ink snapshot,
+                    # rolls back the school transaction this call opened.
+                    _abort_write(school, started)
+    except QuestionBoardError:
+        raise
+    except Exception as exc:
+        try:
+            from live_presence import LivePresenceUnavailable
+        except ImportError:
+            from lms.live_presence import LivePresenceUnavailable
+        if not isinstance(exc, LivePresenceUnavailable):
+            raise
+        raise QuestionBoardError(DOWN_LINE, 503) from exc
     if group and landed:
         present = _present_roster_ids(school, int(session_id))
         drew = contributor_ids(gate_rows, board_key=board_key)

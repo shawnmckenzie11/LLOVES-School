@@ -17,10 +17,12 @@ import copy
 import json
 import logging
 import re
+import contextlib
 import sqlite3
 import threading
+import time
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,8 @@ MAX_TEXT_RUNS = 32
 MAX_TEXT_RUNS_JSON_BYTES = 2048
 # Stable lock id for board_ops DDL. Not a presence-table lock.
 _BOARD_DDL_LOCK = 87421301
+# Session advisory lock serializing board writes and Submit snapshots across workers.
+_BOARD_WRITE_LOCK = 87421303
 _BOARD_KEY = re.compile(
     r"^(teacher|shared|team:[0-9]+|solo:[A-Za-z0-9_-]{1,80})$"
 )
@@ -2920,6 +2924,8 @@ class PostgresBoardOps(_BoardStore):
                 outside an explicit transaction.
         """
         self.presence = presence
+        self._pg_write_lock = threading.RLock()
+        self._guard_local = threading.local()
 
     def ensure_schema(self) -> None:
         """Create board tables under the same transaction advisory lock as presence.
@@ -3011,78 +3017,71 @@ class PostgresBoardOps(_BoardStore):
     def _transaction(self, work: Callable[[Exec], Any]) -> Any:
         """Run ``work`` in one Postgres transaction on a pooled connection.
 
-        ``write_lock``, when set, is the school lock Submit holds. Checkout
-        borrows a Postgres connection before that lock so a slow pool
-        connect does not block sqlite-only callers such as auth. The lock
-        and school ``BEGIN IMMEDIATE`` still wrap the Postgres transaction
-        so Submit cannot interleave with ink writes.
+        MCK-652: never hold school._lock or SQLite BEGIN IMMEDIATE across a
+        Postgres transaction. Ink writes serialize with Submit across gunicorn
+        workers through the session advisory lock ``_BOARD_WRITE_LOCK`` (and
+        in-process through ``_pg_write_lock``). ``submitted_lookup`` takes the
+        school lock only for its local SQLite SELECT, after the advisory lock,
+        the same order Submit uses.
 
         Args:
             work: Statement body.
         """
-        lock = getattr(self, "write_lock", None)
 
         def locked_body(wrapped: Any) -> Any:
-            """Reserve the school transaction, then write Postgres.
-
-            The school ``BEGIN IMMEDIATE`` is held until the Postgres
-            transaction commits, so Submit cannot snapshot a gap and a
-            stroke cannot insert after that snapshot.
-            """
+            """Take the cross-worker board lock, then write."""
             raw = wrapped.connection
-
-            def run_txn() -> Any:
+            execute = _pg_exec(raw)
+            execute("SELECT pg_advisory_lock(?)", (_BOARD_WRITE_LOCK,))
+            try:
                 with raw.transaction():
-                    return work(_pg_exec(raw))
-
-            if lock is None:
-                self._hold_school()
-                try:
-                    result = run_txn()
-                except Exception:
-                    self._drop_school(commit=False)
-                    raise
-                self._drop_school(commit=True)
-                return result
-            with lock:
-                self._hold_school()
-                try:
-                    result = run_txn()
-                except Exception:
-                    self._drop_school(commit=False)
-                    raise
-                self._drop_school(commit=True)
-                return result
+                    return work(execute)
+            finally:
+                self._unlock_board_writes(raw)
 
         with self.presence._conn() as wrapped:
-            return locked_body(wrapped)
+            with self._pg_write_lock:
+                return locked_body(wrapped)
 
-    def _hold_school(self) -> None:
-        """Open the school write transaction when SchoolDB wired one.
+    def _unlock_board_writes(self, raw: Any) -> None:
+        """Release the session advisory lock, closing the socket if that fails."""
+        try:
+            _pg_exec(raw)("SELECT pg_advisory_unlock(?)", (_BOARD_WRITE_LOCK,))
+        except Exception:  # noqa: BLE001 - a closed socket releases its locks
+            self.presence._close_quietly(raw)
 
-        A store built without the school database, such as a schema
-        test, writes Postgres alone.
+    @contextlib.contextmanager
+    def board_write_guard(self) -> Iterator[None]:
+        """Hold the cross-worker board write lock for a Submit snapshot.
+
+        Submit reads the board on this locked connection (see ``_read``) and
+        keeps the lock until its SQLite copy commits, so no ink write from any
+        worker lands between the snapshot and ``submitted_at``. Waiting for the
+        lock or a pooled connection happens before SQLite is locked.
         """
-        reserve = getattr(self, "reserve_school", None)
-        if reserve is not None:
-            reserve()
-
-    def _drop_school(self, *, commit: bool) -> None:
-        """Finish the school transaction opened for this ink write.
-
-        Args:
-            commit: True releases the reservation. False rolls it back.
-        """
-        release = getattr(self, "release_school", None)
-        if release is not None:
-            release(commit=commit)
+        with self.presence._conn() as wrapped:
+            with self._pg_write_lock:
+                raw = wrapped.connection
+                _pg_exec(raw)("SELECT pg_advisory_lock(?)", (_BOARD_WRITE_LOCK,))
+                self._guard_local.conn = raw
+                try:
+                    yield
+                finally:
+                    self._guard_local.conn = None
+                    self._unlock_board_writes(raw)
 
     def _read(self, work: Callable[[Exec], Any]) -> Any:
         """Run a read on a pooled autocommit connection.
 
+        Inside ``board_write_guard`` on this thread, reuse its locked
+        connection instead of checking out a second one.
+
         Args:
             work: Statement body.
         """
+        held = getattr(self._guard_local, "conn", None)
+        if held is not None:
+            return work(_pg_exec(held))
         with self.presence._conn() as wrapped:
             return work(_pg_exec(wrapped.connection))
 
@@ -3108,9 +3107,18 @@ def _pg_exec(raw: Any) -> Exec:
         """
         statement = sql.replace("?", "%s")
 
+        try:
+            from presence_diag import record_query
+        except ImportError:
+            from lms.presence_diag import record_query
+
         def run() -> Any:
             """Execute on the board Postgres connection."""
-            return raw.execute(statement, params)
+            t0 = time.perf_counter()
+            try:
+                return raw.execute(statement, params)
+            finally:
+                record_query((time.perf_counter() - t0) * 1000.0)
 
         return trace_pg_call("db.pg.board", "execute", run)
 
