@@ -30,7 +30,6 @@ from app import (
     _format_last_taken,
     _include_test_students,
     _json_error,
-    _library_source,
     _optional_date,
     _pack_dest_root,
     _pin_portal_identity,
@@ -93,17 +92,14 @@ from app import (
     outline_nav,
     outline_raw_modules,
     pack_needs_resume,
-    pack_ui_state,
     plain_name_wording,
     pop_dashboard_focus_catchup,
     re,
-    read_pack_status,
     redirect,
     rejoin_token_from_cookie,
     render_template,
     request,
     request_client_ip,
-    resolve_module_pack,
     send_from_directory,
     session,
     set_dashboard_focus_catchup,
@@ -348,39 +344,6 @@ def register_teacher(app, school, shared):
             abort(403)
         return cls, offering
 
-    def _pack_for_staff_code(code: str):
-        """Resolve the current teacher's instance pack for a legacy course-code URL.
-
-        Args:
-            code: Ontario course code from the URL.
-        """
-        user = current_user()
-        if not user:
-            return None
-        active = school.get_active_semester()
-        if not active:
-            return None
-        key = (code or "").strip().upper()
-        offering = school.get_offering_for(int(active["id"]), key, int(user["id"]))
-        if offering is None and user.get("role") == "it":
-            matches = [
-                row
-                for row in school.list_offerings(semester_id=int(active["id"]))
-                if str(row["ontario_code"]).upper() == key
-            ]
-            offering = matches[0] if matches else None
-        if offering is None:
-            return None
-        offering = school.ensure_offering_instance(offering)
-        return resolve_module_pack(
-            key,
-            offering.get("imscc_path"),
-            data_dir=school.data_dir,
-            offering_id=int(offering["id"]),
-            instance_relpath=offering.get("instance_relpath"),
-            library_id=offering.get("library_id"),
-            library_source=_library_source(school, offering),
-        )
 
     def _install_module_pack_job(
         offering_id: int, stored: Path, dest_root: Path
@@ -413,23 +376,6 @@ def register_teacher(app, school, shared):
             )
         return jsonify(status_payload(offering, dest))
 
-    def _annotate_pack_status(offering: dict[str, Any]) -> dict[str, Any]:
-        """Attach badge/line/busy fields from ``install_status.json``.
-
-        Args:
-            offering: Course offering dict.
-        """
-        item = dict(offering)
-        status = read_pack_status(_library_dest(item))
-        ui = pack_ui_state(status, has_library=bool(item.get("library_id")))
-        item["pack_busy"] = ui["busy"]
-        item["pack_badge"] = ui["badge"]
-        item["pack_badge_class"] = ui["badge_class"]
-        item["pack_line"] = ui["line"]
-        item["pack_stage"] = ui["stage"]
-        item["pack_detail"] = ui["detail"]
-        item["pack_error"] = ui["error"]
-        return item
 
     def _library_dest(offering: dict[str, Any]) -> Path:
         """Shared library folder used for IT upload progress, with leftover fallback.
