@@ -71,13 +71,3 @@ def empty_tally() -> dict[str, int]:
     return {key: 0 for key in LOOKFOR_IDS}
 
 
-def increment_tally(counts: dict[str, int], lookfor_id: str) -> None:
-    """Add one to a look-for bucket when the id is known.
-
-    Args:
-        counts: Mutable tally dict.
-        lookfor_id: Challenge action id.
-    """
-    key = str(lookfor_id or "").strip()
-    if key in counts:
-        counts[key] = int(counts[key]) + 1

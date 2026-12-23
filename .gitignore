@@ -52,3 +52,6 @@ content-builder/index/*.duckdb
 
 # Local server logs (may hold auth query strings)
 lms/*.log
+
+# Playwright MCP tool output (snapshots, console logs)
+.playwright-mcp/

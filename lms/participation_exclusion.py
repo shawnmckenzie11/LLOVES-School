@@ -152,9 +152,3 @@ def exclude_participation_answer_student_ids(class_id: int, school: Any) -> set[
     return exclude_test_student_ids(int(class_id), school)
 
 
-def toronto_date_label(ended_at: str | None) -> str:
-    """Short Toronto date for tests and display helpers."""
-    when = toronto_datetime_from_ended_at(ended_at)
-    if when is None:
-        return ""
-    return f"{when.month}/{when.day}/{when.year % 100:02d}"

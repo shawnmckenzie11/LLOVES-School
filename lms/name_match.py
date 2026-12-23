@@ -50,12 +50,6 @@ def loose_name_key(raw: object) -> str:
     return _SPACE.sub(" ", text).strip()
 
 
-def first_token_key(raw: object) -> str:
-    """Key of the first space-separated token (hyphens count as spaces)."""
-    key = name_key(raw)
-    return key.split(" ", 1)[0] if key else ""
-
-
 def same_name(a: object, b: object) -> bool:
     """True when two names fold to the same key (both non-blank)."""
     left = name_key(a)

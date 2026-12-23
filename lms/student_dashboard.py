@@ -75,7 +75,6 @@ def module_label(course_code: str, live_module: str) -> str:
     return f"Module {n}" if n else ""
 
 
-
 def dashboard_header_line(course_code: str, live_module: str) -> str:
     """One header subtitle line, e.g. ``MCF3M · Module 2`` (course code once)."""
     code = str(course_code or "").strip()
@@ -95,13 +94,6 @@ def finish_these_open_count_label(open_count: int, *, open_word: str = COPY_FINI
     """Right-aligned open count, e.g. ``1 open`` or ``2 open``."""
     count = int(open_count)
     return f"{count} {open_word}"
-
-
-def finish_these_primary_label(live_module: str, live_slot: str) -> str:
-    """Primary Finish These line, e.g. ``M6 · Class 1``."""
-    mod = str(live_module or "").strip().upper()
-    return f"{mod} · {slot_class_label(live_slot)}"
-
 
 
 def slot_class_label(live_slot: str) -> str:

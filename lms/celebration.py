@@ -134,7 +134,6 @@ ANNOUNCE_FAILED = STAFF_COPY["announce_failed"]
 START_FRESH_FAILED = ANNOUNCE_FAILED
 
 
-
 def course_list(courses: list[str]) -> str:
     """``MCR3U``, ``MCR3U and SBI3U``, ``MCF3M, MCR3U and SBI3U``."""
     names = [str(c) for c in courses if str(c)]
@@ -1050,7 +1049,6 @@ def _winners_for_course(school: Any, course: str) -> tuple[dict[str, Any] | None
     return dict(row), winners
 
 
-
 def _last_closed_award_period(
     school: Any, semester_id: int, class_id: int
 ) -> dict[str, Any] | None:
@@ -1772,71 +1770,6 @@ def _usable_snapshot(school: Any) -> tuple[str | None, dict[str, Any] | None]:
     return raw, saved
 
 
-def _retire_snapshot_courses(school: Any, courses: set[str]) -> set[str]:
-    """Mark these courses' stored frozen cards as retired (MCK-133).
-
-    A retired card stays on show with its old timeframe until the course's
-    new period has a winner; ``frozen_celebration_snapshot`` then swaps it
-    for the new card. Other courses stay frozen as they are. Compare-and-set
-    so a racing snapshot write is not lost.
-
-    Returns:
-        Courses the usable stored snapshot already has a card for (retired
-        now or before). Only used while frozen.
-    """
-    if not courses or not celebrations_frozen():
-        return set()
-    for _attempt in range(5):
-        raw, saved = _usable_snapshot(school)
-        if saved is None:
-            return set()
-        covered: set[str] = set()
-        changed = False
-        cards = []
-        for card in saved["cards"]:
-            course = str(card.get("course") or "") if isinstance(card, dict) else ""
-            if course in courses:
-                covered.add(course)
-                if not card.get("retired"):
-                    card = {**card, "retired": True}
-                    changed = True
-            cards.append(card)
-        if not changed:
-            return covered
-        text = json.dumps({**saved, "cards": cards})
-        if school.compare_and_set_school_setting(SETTING_PUBLIC_SNAPSHOT, raw, text):
-            return covered
-    return covered
-
-
-def _hold_cards(school: Any, pre: list[dict[str, Any]], courses: set[str]) -> None:
-    """Save the pre-click cards of ``courses`` as held cards (HIGH-1).
-
-    ``pre`` are the courses' cards as the board showed them just before the
-    click (snapshot form). A course with no pre-click winner keeps a held
-    card it already had (a second Start fresh before a new winner).
-    """
-    if not courses:
-        return
-    fresh = {
-        str(c.get("course") or ""): {**c, "retired": True}
-        for c in pre
-        if str(c.get("course") or "") in courses
-    }
-    if not fresh:
-        return
-    for _attempt in range(5):
-        raw, payload = _held_payload(school)
-        cards = [
-            c
-            for c in (payload or {}).get("cards") or []
-            if isinstance(c, dict) and str(c.get("course") or "") not in fresh
-        ]
-        cards = sorted(cards + list(fresh.values()), key=_course_order)
-        if _write_held(school, raw, cards):
-            return
-
-
 def _shared_courses(school: Any, teacher_user_id: int, class_ids: list[int]) -> list[str]:
     """Board courses of ``class_ids`` that also hold another teacher's class (MED-4)."""
     rows = _active_class_rows(school)
@@ -2263,8 +2196,6 @@ def forget_featured_students(school: Any, class_id: int, student_ids: Any) -> bo
     if hit:
         clear_public_celebration_memo()
     return hit
-
-
 
 
 def _engaged_grant_exists(
