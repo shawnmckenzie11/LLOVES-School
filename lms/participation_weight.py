@@ -394,25 +394,6 @@ def participation_percent(
     return int(round(raw))
 
 
-def format_participation_cell(
-    score: float,
-    opportunities: int,
-    mode: str,
-    *,
-    session_ended_at: str | None = None,
-) -> str:
-    """Render one cell as points, fraction, or percent."""
-    token = str(mode or "points").strip().lower()
-    if token == "fraction":
-        return participation_fraction(score, opportunities)
-    if token in {"percent", "pct", "%"}:
-        pct = participation_percent(score, opportunities, session_ended_at=session_ended_at)
-        if pct is None:
-            return participation_fraction(score, opportunities)
-        return f"{pct}%"
-    return _format_score(score)
-
-
 def module_number(live_module: str) -> int:
     """Parse ``M3`` → 3 for labels."""
     text = str(live_module or "").strip().upper()
