@@ -1091,7 +1091,7 @@
       </div>
     </dialog>
     <script type="module" src="/static/staff_ap.js?v={{ static_asset_version }}"></script>
-    <script type="module" src="/static/formative_live_board.js?v={{ static_asset_version }}"></script>
+    <script type="module" src="/static/formative_live_board.js"></script>
     {% elif tab == 'lesson-slides' %}
     <div class="card lesson-slides-table-card" id="lesson-slides-root" data-class-id="{{ cls.id }}">
       <h2>Lesson Slides</h2>
@@ -1295,7 +1295,7 @@
           </table>
         </div>
       </div>
-      <script type="module" src="/static/staff_attendance.js?v={{ static_asset_version }}"></script>
+      <script type="module" src="/static/staff_attendance.js"></script>
       <script type="module" src="/static/staff_attendance_take.js?v={{ static_asset_version }}"></script>
       </section>
       <section class="ap-panel" id="ap-panel-feedback" data-ap-panel="feedback"{% if ap_view != 'feedback' %} hidden{% endif %}>

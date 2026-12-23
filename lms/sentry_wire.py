@@ -93,6 +93,21 @@ def static_asset_version() -> str:
     return _static_files_digest()
 
 
+def static_asset_version_is_unique() -> bool:
+    """True when ``static_asset_version()`` changes with every build.
+
+    That is a full commit SHA (the deploy passes ``github.sha`` as GH_SHA) or,
+    when no release is set, the computed file digest. Any other value, such as
+    ``dev``, could repeat across builds, so its files must stay no-cache.
+    """
+    import re
+
+    release = release_name()
+    if release:
+        return re.fullmatch(r"[0-9a-f]{40}", release) is not None
+    return True
+
+
 _STATIC_DIGEST: str | None = None
 
 

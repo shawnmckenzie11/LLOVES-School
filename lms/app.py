@@ -76,7 +76,22 @@ from flask import (  # noqa: E402
     session,
     url_for,
 )
+from flask.sessions import SecureCookieSessionInterface  # noqa: E402
 from werkzeug.middleware.proxy_fix import ProxyFix  # noqa: E402
+
+
+class StaticNoSessionCookieInterface(SecureCookieSessionInterface):
+    """MCK-657: /static/* responses never re-send the session cookie.
+
+    A permanent staff session otherwise refreshes its cookie on every
+    response, which adds Set-Cookie and Vary: Cookie to cacheable files.
+    Pages, API and /state keep Flask's normal session refresh.
+    """
+
+    def should_set_cookie(self, app, session) -> bool:  # type: ignore[no-untyped-def]
+        if request.path.startswith("/static/"):
+            return False
+        return super().should_set_cookie(app, session)
 
 from auth import (  # noqa: E402
     _safe_next_url,
@@ -187,6 +202,7 @@ from sentry_wire import (  # noqa: E402
     report_swallowed,
     sentry_browser_context,
     static_asset_version,
+    static_asset_version_is_unique,
 )
 from artifact import (  # noqa: E402
     C2_TRANSFORM_MEDIA_URL,
@@ -1514,6 +1530,7 @@ def create_app(
         template_folder=str(LMS_DIR / "templates"),
         static_folder=None,
     )
+    app.session_interface = StaticNoSessionCookieInterface()
     secret = (os.getenv("FLASK_SECRET_KEY") or "").strip()
     app.secret_key = secret or DEV_SECRET_KEY
     app.config["TESTING"] = testing
