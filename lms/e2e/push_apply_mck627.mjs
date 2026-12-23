@@ -175,16 +175,26 @@ async function quiet(...seats) {
   }
 }
 
+// Longest gap between a streaming phone's safety /state polls: the 60 s
+// quiet-backoff cap (QUIET_POLL_CAP_STREAM_MS) plus up to 20% jitter.
+const SAFETY_POLL_WAIT_MS = 75000;
+
 /**
  * MCK-659: wait until each phone has just made its periodic safety /state
  * poll, so the next one is a full poll interval away and cannot land inside
  * the turns window below (it did on #620 shard 3: mover 1, unchanged reply).
- * Gives up after 25 s and lets the unchanged assertion decide.
+ * With the stream open the safety poll runs every 20-24 s, stretched by the
+ * quiet backoff up to 60 s plus jitter; without a stream it is about 4 s.
+ * Throws if a phone makes no /state call within SAFETY_POLL_WAIT_MS.
  */
 async function afterSafetyPoll(...seats) {
   const start = seats.map((seat) => seat.state);
   const t0 = Date.now();
-  while (Date.now() - t0 < 25000 && seats.some((seat, i) => seat.state === start[i])) {
+  while (seats.some((seat, i) => seat.state === start[i])) {
+    if (Date.now() - t0 >= SAFETY_POLL_WAIT_MS) {
+      const missing = seats.filter((seat, i) => seat.state === start[i]).map((seat) => seat.name);
+      throw new Error(`no safety /state poll from ${missing.join(", ")} within ${SAFETY_POLL_WAIT_MS / 1000} s`);
+    }
     await seats[0].page.waitForTimeout(50);
   }
 }
@@ -226,8 +236,11 @@ await phase("turns", async () => {
   report.turnButtonsLive = await mover.page.locator("[data-rank-turn]:not([disabled])").count();
   const spotsBefore = await watcher.page.locator("[data-rank-turns] li, [data-rank-turns] [data-spot]").allInnerTexts();
   await afterSafetyPoll(a, b);
-  report.turnButtonsLive = await mover.page.locator("[data-rank-turn]:not([disabled])").count();
+  report.turnButtonsLiveAfterPoll = await mover.page.locator("[data-rank-turn]:not([disabled])").count();
   const before = { [a.name]: a.state, [b.name]: b.state };
+  // MCK-659: read the watcher's text before the tap. The push can paint
+  // within 60-80 ms, so a read after the tap can already be the new text.
+  const turnsBefore = (await watcher.page.locator("[data-rank-turns]").first().innerText()).replace(/\s+/g, " ");
   const t0 = Date.now();
   await mover.page.locator("[data-rank-turn]").first().tap();
   const ms = await changeMs(
@@ -237,7 +250,7 @@ await phase("turns", async () => {
       const block = document.querySelector("[data-rank-turns]");
       return block && block.innerText.replace(/\s+/g, " ") !== prev;
     },
-    (await watcher.page.locator("[data-rank-turns]").first().innerText()).replace(/\s+/g, " ")
+    turnsBefore
   );
   await watcher.page.waitForTimeout(1200);
   const pushed = { watcher: await digest(watcher.page), mover: await digest(mover.page) };
