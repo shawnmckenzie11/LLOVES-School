@@ -120,17 +120,17 @@ class InviteListTests(_Base):
 
     def test_existing_teacher_is_never_changed_by_invite_or_revoke(self) -> None:
         """#269 gate MED: is_test stays 0 and Revoke leaves her account alone."""
-        real = self.school.register_staff("percival.real@gmail.com")
+        real = self.school.register_staff("existing.teacher@example.com")
         uid = int(real["id"])
         self.school.assign_course(teacher_user_id=uid, ontario_code="MCF3M")
         inv, _tok = staff_invites.create_or_refresh_invite(
-            self.school, email="percival.real@gmail.com", first_name="P", kind="test",
+            self.school, email="existing.teacher@example.com", first_name="P", kind="test",
         )
         self.assertEqual(int(self.school.get_user(uid).get("is_test") or 0), 0)
         self.assertEqual(int(inv.get("owns_account") or 0), 0)
         # Resend refreshes the same invite and still owns nothing.
         inv2, _ = staff_invites.create_or_refresh_invite(
-            self.school, email="percival.real@gmail.com", first_name="P", kind="test",
+            self.school, email="existing.teacher@example.com", first_name="P", kind="test",
         )
         self.assertEqual(int(inv2["id"]), int(inv["id"]))
         self.assertEqual(int(self.school.get_user(uid).get("is_test") or 0), 0)
@@ -143,13 +143,13 @@ class InviteListTests(_Base):
 
     def test_admin_send_refuses_existing_teacher(self) -> None:
         """Admin → Send invite to an active teacher: refused, nothing changes."""
-        real = self.school.register_staff("percival.real@gmail.com")
+        real = self.school.register_staff("existing.teacher@example.com")
         with patch("app.send_email", return_value=True, create=True):
             rv = self.client.post("/it/invites", data={
-                "email": "percival.real@gmail.com", "first_name": "P", "kind": "test",
+                "email": "existing.teacher@example.com", "first_name": "P", "kind": "test",
             })
         self.assertEqual(rv.status_code, 302)
-        self.assertIsNone(staff_invites.open_invite_for(self.school, 1, "percival.real@gmail.com"))
+        self.assertIsNone(staff_invites.open_invite_for(self.school, 1, "existing.teacher@example.com"))
         self.assertEqual(int(self.school.get_user(int(real["id"])).get("is_test") or 0), 0)
         page = self.client.get("/it").get_data(as_text=True)
         self.assertIn("That teacher already has an account and can sign in.", page)
