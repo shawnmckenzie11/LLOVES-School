@@ -1803,8 +1803,73 @@ def configure_sqlite_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
     # WAL's recommended companion. A statement no longer fsyncs the whole
     # file, so a heartbeat write does not sit on the reserved lock.
     conn.execute("PRAGMA synchronous = NORMAL")
+    # MCK-658: temp b-trees stay in memory, and each connection may hold up
+    # to 8 MiB of pages instead of the 2 MiB default.
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -8000")
     _register_stamp_digest(conn)
     return conn
+
+
+SQLITE_OPTIMIZE_TIMEOUT_MS = 200
+
+
+def optimize_sqlite_on_shutdown(conn: sqlite3.Connection) -> bool:
+    """Run `PRAGMA optimize` on a clean shutdown (MCK-658).
+
+    Never blocks long or fails the shutdown: it waits at most 200 ms for a
+    lock, skips while the connection is inside a transaction, and swallows
+    any sqlite error.
+
+    Returns:
+        True when the pragma ran.
+    """
+    previous = None
+    try:
+        if conn.in_transaction:
+            return False
+        previous = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute(f"PRAGMA busy_timeout = {SQLITE_OPTIMIZE_TIMEOUT_MS}")
+        conn.execute("PRAGMA optimize")
+        return True
+    except Exception:
+        return False
+    finally:
+        if previous is not None:
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {int(previous)}")
+            except Exception:
+                pass
+
+
+def install_sqlite_optimize_on_shutdown(school: Any) -> bool:
+    """Chain SIGTERM in a gunicorn worker so a clean stop runs `PRAGMA optimize`.
+
+    gunicorn's SIGTERM handler keeps running the worker until in-flight
+    requests finish, so this chains after the handler already installed
+    (the stream shutdown hook, then gunicorn's `handle_exit`) and runs the
+    pragma once the worker is done. Outside gunicorn this is a no-op.
+
+    Returns:
+        True when this call installed the hook.
+    """
+    from serve_capacity import running_under_gunicorn
+
+    if not running_under_gunicorn():
+        return False
+    import signal
+
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(signum: int, frame: Any) -> None:
+        try:
+            if callable(previous):
+                previous(signum, frame)
+        finally:
+            optimize_sqlite_on_shutdown(school.conn)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    return True
 
 
 @contextmanager

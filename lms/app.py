@@ -122,6 +122,7 @@ from local_test_login import (  # noqa: E402
 )
 from onboarding_tour import tour_run_type  # noqa: E402
 from school_db import (  # noqa: E402
+    install_sqlite_optimize_on_shutdown,
     stamp_parts_text,
     STAFF_2FA_MODE_LABELS,
     DeckCopyLiveConflict,
@@ -1810,6 +1811,8 @@ def create_app(
     # After gunicorn init_signals. Ends 25 s LiveNewsWire holds on SIGTERM
     # so the deploy drain can release the volume. No-op outside gunicorn.
     install_stream_shutdown_hook()
+    # MCK-658: PRAGMA optimize after gunicorn finishes a clean stop.
+    install_sqlite_optimize_on_shutdown(school)
     from cli import register_cli
 
     register_cli(app)
