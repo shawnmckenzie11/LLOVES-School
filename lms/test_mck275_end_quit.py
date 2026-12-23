@@ -9,6 +9,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from test_support import pg_admin_url as _pg_admin_url
 
 LMS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LMS_DIR))
@@ -1486,9 +1487,6 @@ class EndAlwaysSavesTests(Base):
         self.assertEqual(done.headers.get("Location"), "/")
         self.assertNotIn("still running", done.get_data(as_text=True).lower())
 
-def _pg_admin_url() -> str:
-    """Postgres admin URL for the live-presence tests, or empty."""
-    return (os.environ.get("LIVE_PRESENCE_TEST_URL") or "").strip()
 
 
 @unittest.skipUnless(_pg_admin_url(), "LIVE_PRESENCE_TEST_URL is not set")

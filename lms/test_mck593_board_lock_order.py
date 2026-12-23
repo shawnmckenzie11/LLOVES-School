@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -76,8 +75,6 @@ class PostgresSchoolLockDuringConnectTests(unittest.TestCase):
         presence = _SlowPresence(delay_s=2.0)
         store = PostgresBoardOps(presence)
         store.write_lock = school_lock
-        store.reserve_school = lambda: None
-        store.release_school = lambda *, commit: None
 
         release_work = threading.Event()
         errors: list[BaseException] = []
@@ -142,27 +139,7 @@ class PostgresBoardWriteConcurrencyTests(unittest.TestCase):
         store = PostgresBoardOps(presence)
         store.ensure_schema()
 
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        path = Path(tmp.name) / "school.sqlite"
-        school_conn = sqlite3.connect(
-            path, timeout=30, isolation_level=None, check_same_thread=False
-        )
-        school_conn.row_factory = sqlite3.Row
-        reserved = threading.Lock()
-
-        def reserve() -> None:
-            with reserved:
-                school_conn.execute("BEGIN IMMEDIATE")
-
-        def release(*, commit: bool) -> None:
-            with reserved:
-                if school_conn.in_transaction:
-                    school_conn.execute("COMMIT" if commit else "ROLLBACK")
-
         store.write_lock = threading.Lock()
-        store.reserve_school = reserve
-        store.release_school = release
 
         workers = 2
         per_worker = 20
@@ -201,7 +178,6 @@ class PostgresBoardWriteConcurrencyTests(unittest.TestCase):
         for thread in threads:
             thread.join(timeout=60)
         presence.close()
-        school_conn.close()
         self.assertFalse(any(t.is_alive() for t in threads))
         self.assertEqual(errors, [])
         expected = workers * per_worker

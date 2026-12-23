@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>Weekly engagement report · {{ cls.section_code or cls.ontario_code or cls.course_code }} · {{ school_name }}</title>
-  <link rel="stylesheet" href="/static/lloves.css">
-  <link rel="stylesheet" href="/static/app.css">
-  <link rel="stylesheet" href="/static/staff-shell.css">
+  <link rel="stylesheet" href="/static/lloves.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/app.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/staff-shell.css?v={{ static_asset_version }}">
   {% include "_sentry_browser.html" %}
   <style>
     body.staff-shell .wr-weeknav { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; margin: .5rem 0 1rem; }

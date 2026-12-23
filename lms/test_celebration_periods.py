@@ -745,7 +745,7 @@ class StartFreshTests(unittest.TestCase):
         self._two_courses()
         page = self.client.get("/staff").get_data(as_text=True)
         self.assertIn('<div id="error" class="error" hidden role="alert" aria-live="assertive"></div>', page)
-        self.assertIn('src="/static/staff_celebration.js"', page)
+        self.assertIn('src="/static/staff_celebration.js?v=', page)
         js = self.client.get("/static/start_fresh_logic.js")
         self.assertEqual(js.status_code, 200)
         self.assertIn("export async function postStartFresh", js.get_data(as_text=True))

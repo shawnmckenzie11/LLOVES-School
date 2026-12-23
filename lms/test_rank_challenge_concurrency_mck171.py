@@ -25,6 +25,7 @@ import rank_challenge
 from app import create_app
 from test_rank_challenge_mck171 import KEY_IDS, ChallengeHarness
 from test_rank_challenge_results_mck171 import SWAP, PaysOnMixin, StepMixin
+from test_support import pg_admin_url as _pg_admin_url
 
 POINTS_STEP = rank_challenge.points_step(4)
 PODIUM_STEP = rank_challenge.podium_step(4)
@@ -272,8 +273,6 @@ class ConcurrencyTests(ConcurrencyHarness):
         self.assertEqual((self._server_step(first), self._server_step(second)), (POINTS_STEP, POINTS_STEP))
 
 
-def _pg_admin_url() -> str:
-    return os.environ.get("LIVE_PRESENCE_TEST_URL", "").strip()
 
 
 @unittest.skipUnless(_pg_admin_url(), "LIVE_PRESENCE_TEST_URL is not set")

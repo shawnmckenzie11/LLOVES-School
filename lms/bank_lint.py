@@ -754,11 +754,6 @@ def lint_questions(school: Any, question_ids: Iterable[int], *, network: bool = 
     return lint_rows(school, rows, network=network)
 
 
-def lint_bank(school: Any, bank_id: int, *, network: bool = False) -> dict[int, list[LintFinding]]:
-    """Lint every question in one bank."""
-    return lint_rows(school, _rows_for(school, "q.bank_id = ?", (int(bank_id),)), network=network)
-
-
 def lint_library(school: Any, library_id: int, *, network: bool = False, store: bool = True) -> dict[str, Any]:
     """Lint every question in one library and return a summary."""
     rows = _rows_for(school, "b.library_id = ?", (int(library_id),))

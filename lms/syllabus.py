@@ -134,17 +134,6 @@ def offering_output_dir(
     return path
 
 
-def load_editor_modules(imscc_path: Path | None) -> list[Any]:
-    """Parse IMSCC modules for the editor, or return an empty list.
-
-    Args:
-        imscc_path: Cartridge file, or None.
-    """
-    if imscc_path is None or not imscc_path.is_file():
-        return []
-    return load_modules_from_imscc_file(imscc_path)
-
-
 def editor_modules_from_outline(raw_modules: list[dict[str, Any]]) -> list[Any]:
     """Build editor modules from stored component outlines.
 

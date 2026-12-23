@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import threading
 import unittest
 import uuid
 from pathlib import Path
+from test_support import chrome_binary, playwright_resolves_require
 
 os.environ.pop("GOOGLE_CLIENT_ID", None)
 os.environ.setdefault("ALLOW_DEV_VERIFICATION_CODE", "1")
@@ -565,10 +565,14 @@ class BeginModuleTests(Base):
 
 
 def _chrome() -> str:
-    for path in (os.environ.get("LLOVES_E2E_CHROME", ""), "/usr/bin/google-chrome", "/usr/bin/chromium"):
-        if path and Path(path).exists():
-            return path
-    return ""
+    """Return a Chrome binary, or empty when this machine has none."""
+    return chrome_binary(
+        (
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+        ),
+        regular_file=False,
+    )
 
 
 def _begin_module_shot_dir(fallback: Path) -> Path:
@@ -590,16 +594,7 @@ def _begin_module_shot_dir(fallback: Path) -> Path:
 
 
 def _playwright_ready() -> bool:
-    if not (shutil.which("node") and _chrome()):
-        return False
-    node_path = os.environ.get("LLOVES_E2E_NODE_PATH", "/tmp/pw/node_modules")
-    probe = subprocess.run(
-        ["node", "-e", "require.resolve('playwright-core')"],
-        env={**os.environ, "NODE_PATH": node_path},
-        capture_output=True,
-        check=False,
-    )
-    return probe.returncode == 0
+    return playwright_resolves_require(_chrome())
 
 
 @unittest.skipUnless(_playwright_ready(), "node, Chrome, and playwright-core are required")

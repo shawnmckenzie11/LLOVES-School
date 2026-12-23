@@ -298,7 +298,7 @@ class PackProgressTests(unittest.TestCase):
         )
         self.assertIn("course-card-pack-progress", html)
         self.assertIn(
-            '<script type="module" src="/static/staff_home.js"></script>', html
+            '<script type="module" src="/static/staff_home.js?v=', html
         )
 
 

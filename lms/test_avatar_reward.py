@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from test_support import pg_admin_url as _pg_admin_url
 
 LMS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LMS_DIR))
@@ -519,7 +520,7 @@ class AvatarRewardTests(unittest.TestCase):
         self.assertIn('id="avatar-reward"', html)
         self.assertIn('data-auto-open="1"', html)
         self.assertIn("Reward waiting", html)
-        self.assertIn('src="/static/avatar_reward.js"', html)
+        self.assertIn('src="/static/avatar_reward.js?v=', html)
 
     def test_removed_student_loses_rows_so_a_reused_id_gets_nothing(self) -> None:
         """Roster delete drops grant rows (SQLite can hand the id to someone new)."""
@@ -764,8 +765,6 @@ class AvatarRewardTests(unittest.TestCase):
         self.assertEqual(len(self._shoutout_grants(self.aspen)), 2)
 
 
-def _pg_admin_url() -> str:
-    return os.environ.get("LIVE_PRESENCE_TEST_URL", "").strip()
 
 
 @unittest.skipUnless(_pg_admin_url(), "LIVE_PRESENCE_TEST_URL is not set")

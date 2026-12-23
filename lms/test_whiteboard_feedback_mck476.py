@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from test_support import chrome_binary
 
 LMS_DIR = Path(__file__).resolve().parent
 REPO = LMS_DIR.parent
@@ -85,16 +86,15 @@ if (typedAnswerVisible('both', '   ')) process.exit(22);
 
 
 def _chrome() -> str:
-    """Return a Chrome binary, or an empty string when this machine has none."""
-    for path in (
-        os.environ.get("LLOVES_E2E_CHROME", ""),
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/chromium",
-    ):
-        if path and Path(path).is_file():
-            return path
-    return ""
+    """Return a Chrome binary, or empty when this machine has none."""
+    return chrome_binary(
+        (
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+        ),
+        regular_file=True,
+    )
 
 
 def _ready() -> bool:

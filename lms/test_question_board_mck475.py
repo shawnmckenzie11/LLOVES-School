@@ -19,6 +19,7 @@ import threading
 import unittest
 from pathlib import Path
 from urllib.parse import quote
+from test_support import pg_admin_url as _pg_admin_url
 
 LMS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = LMS_DIR.parent
@@ -725,9 +726,6 @@ class QuestionBoardSubmitLockTests(unittest.TestCase):
 
 
 
-def _pg_admin_url() -> str:
-    """Admin URL for a private presence database, or empty when unset."""
-    return os.environ.get("LIVE_PRESENCE_TEST_URL", "").strip()
 
 
 @unittest.skipUnless(_pg_admin_url(), "LIVE_PRESENCE_TEST_URL is not set")

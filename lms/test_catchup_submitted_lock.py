@@ -7,11 +7,11 @@ Seeded demo data only. Assertions do not print names, emails, codes, or ids.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from test_support import chrome_binary
 
 LMS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = LMS_DIR.parent
@@ -31,16 +31,15 @@ EVIDENCE = _evidence_dir()
 
 def _chrome() -> str:
     """Return a Chrome binary, or empty when this machine has none."""
-    for path in (
-        os.environ.get("LLOVES_E2E_CHROME", ""),
-        "/usr/bin/google-chrome",
-        "/usr/local/bin/google-chrome",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ):
-        if path and Path(path).is_file():
-            return path
-    return ""
+    return chrome_binary(
+        (
+            "/usr/bin/google-chrome",
+            "/usr/local/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ),
+        regular_file=True,
+    )
 
 
 class CatchupPageLayoutTests(unittest.TestCase):

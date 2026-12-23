@@ -775,7 +775,7 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(home.status_code, 200)
         page = home.get_data(as_text=True)
         self.assertIn(
-            '<script type="module" src="/static/staff_home.js"></script>', page
+            '<script type="module" src="/static/staff_home.js?v=', page
         )
         empty = self._card(page)
         self.assertIn("<span>Populate Class</span>", empty)
