@@ -27,7 +27,7 @@ This is **Google Cloud Console** work (APIs & Services), not Google Workspace Ad
 
 While **Testing**:
 
-- Add **Test users**: `solutions@mckenzian.com`, `rspercival10@gmail.com`, and every personal Gmail that should be able to click Sign in with Google.
+- Add **Test users**: `solutions@mckenzian.com`, `<staff-gmail>`, and every personal Gmail that should be able to click Sign in with Google.
 - Anyone not on that list sees Google’s “app hasn’t been verified” / access denied screen. That is Google, not ALC.
 
 Do **not** turn on “Google Workspace domain only” or pass `hd=` — that would block personal Gmail.

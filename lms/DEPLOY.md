@@ -47,13 +47,13 @@ APIs & Services → Credentials → the **Web application** client used by LLOVE
 - `http://127.0.0.1:8787/auth/google/callback` (keep)
 - `https://alc.mckenzian.com/auth/google/callback`
 
-Consent screen → **Test users** (while the app is in Testing): add `rspercival10@gmail.com` (and any other staff Gmail). Otherwise Google blocks sign-in before LLOVES sees them.
+Consent screen → **Test users** (while the app is in Testing): add the staff teacher's Gmail (and any other staff Gmail). Otherwise Google blocks sign-in before LLOVES sees them.
 
 Do not turn the consent screen **Internal**.
 
 ## After DNS + OAuth
 
-Production sqlite starts empty. Log in as IT (`solutions@mckenzian.com`) at https://alc.mckenzian.com → activate 2026–2027 S1 → register `rspercival10@gmail.com` → assign MCF3M.
+Production sqlite starts empty. Log in as IT (`solutions@mckenzian.com`) at https://alc.mckenzian.com → activate 2026–2027 S1 → register the staff teacher's Gmail → assign MCF3M.
 
 First Google login emails a 6-digit code. **Production requires that code on every staff/IT sign-in** (`FLASK_ENV=production`). Production never shows the code on the verify page. Set Resend or SMTP **secrets** before anyone needs login:
 
