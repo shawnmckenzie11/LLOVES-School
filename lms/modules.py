@@ -14,7 +14,6 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
 from paths import (
     REPO_ROOT,
@@ -525,75 +524,6 @@ def resolve_module_pack(
     return ModulePackPaths(None, empty / "unpacked", empty / "inventory.json", False)
 
 
-def imscc_path_for_code(
-    ontario_code: str,
-    offering_imscc: str | None,
-    *,
-    data_dir: Path | None = None,
-    offering_id: int | None = None,
-    instance_relpath: str | None = None,
-    library_id: int | None = None,
-    library_source: str | None = None,
-) -> Path | None:
-    """Resolve a cartridge path from the instance pack (not the git template).
-
-    Args:
-        ontario_code: Assigned course code.
-        offering_imscc: Relative or absolute path stored on the offering.
-        data_dir: LMS data volume.
-        offering_id: Offering primary key.
-        instance_relpath: Stored instance folder.
-
-    Returns:
-        Path if the file exists, else None.
-    """
-    pack = resolve_module_pack(
-        ontario_code,
-        offering_imscc,
-        data_dir=data_dir,
-        offering_id=offering_id,
-        instance_relpath=instance_relpath,
-        library_id=library_id,
-        library_source=library_source,
-    )
-    return pack.imscc if pack.imscc is not None and pack.imscc.is_file() else None
-
-
-def offering_has_imscc(
-    ontario_code: str,
-    offering_imscc: str | None,
-    *,
-    data_dir: Path | None = None,
-    offering_id: int | None = None,
-    instance_relpath: str | None = None,
-    library_id: int | None = None,
-    library_source: str | None = None,
-) -> bool:
-    """Return True when Modules/Syllabus already have a readable .imscc."""
-    pack = resolve_module_pack(
-        ontario_code,
-        offering_imscc,
-        data_dir=data_dir,
-        offering_id=offering_id,
-        instance_relpath=instance_relpath,
-        library_id=library_id,
-        library_source=library_source,
-    )
-    return pack.imscc is not None and pack.imscc.is_file()
-
-
-def unpacked_dir_for_code(
-    ontario_code: str, *, content_root: str | None = None
-) -> Path:
-    """Template unpacked tree (read-only). Not a live write target.
-
-    Args:
-        ontario_code: Course code.
-        content_root: Catalog ``content_root`` when known.
-    """
-    return template_pack_paths(ontario_code, content_root).unpacked
-
-
 def inventory_path_for_code(
     ontario_code: str, *, content_root: str | None = None
 ) -> Path:
@@ -914,35 +844,6 @@ def store_uploaded_module_pack(
     return dest
 
 
-def save_uploaded_module_pack(
-    file_storage: Any,
-    dest_root: Path,
-    *,
-    max_bytes: int | None = IMSCC_MAX_BYTES,
-) -> Path:
-    """Validate, store, unpack, and inventory a staff IMSCC upload.
-
-    Args:
-        file_storage: Werkzeug ``FileStorage`` from the upload form.
-        dest_root: Offering folder (``module_packs/<id>/``).
-        max_bytes: Optional size ceiling (``None`` = unlimited).
-
-    Returns:
-        Path to the stored ``course.imscc``.
-
-    Raises:
-        ValueError: Invalid type, size, or cartridge contents.
-    """
-    dest = store_uploaded_module_pack(
-        file_storage, dest_root, max_bytes=max_bytes
-    )
-    status = install_uploaded_module_pack(dest, dest_root)
-    if not status.get("ok"):
-        raise ValueError(status.get("error") or "Could not unpack that module pack.")
-    write_pack_status(dest_root, stage="done", detail="Module pack installed.")
-    return dest
-
-
 def load_inventory_file(path: Path) -> dict[str, Any] | None:
     """Load a module-nav ``inventory.json`` from disk.
 
@@ -956,53 +857,6 @@ def load_inventory_file(path: Path) -> dict[str, Any] | None:
     except (OSError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def load_inventory(ontario_code: str) -> dict[str, Any] | None:
-    """Load the git template ``inventory.json`` (not the live instance pack).
-
-    Args:
-        ontario_code: Course code.
-    """
-    return load_inventory_file(inventory_path_for_code(ontario_code))
-
-
-def module_nav(inventory: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten inventory modules into left-nav entries.
-
-    Args:
-        inventory: Parsed ``inventory.json``.
-    """
-    nav = []
-    for module in inventory.get("modules") or []:
-        items = []
-        for item in module.get("items") or []:
-            content_type = str(item.get("content_type") or "")
-            href = item.get("href")
-            kind = "page"
-            if content_type in {"Quizzes::Quiz", "Assignment", "DiscussionTopic"}:
-                kind = "placeholder"
-            elif content_type == "ContextModuleSubHeader":
-                kind = "header"
-            elif content_type == "Attachment" or (href and str(href).startswith("web_resources/")):
-                kind = "file"
-            items.append(
-                {
-                    "title": item.get("title") or "Untitled",
-                    "content_type": content_type,
-                    "href": href,
-                    "kind": kind,
-                    "identifier": item.get("identifier"),
-                }
-            )
-        nav.append(
-            {
-                "title": module.get("title") or "Module",
-                "identifier": module.get("identifier"),
-                "items": items,
-            }
-        )
-    return nav
 
 
 def rewrite_wiki_html(
@@ -1071,17 +925,3 @@ def placeholder_html(title: str, kind: str) -> str:
     )
 
 
-def safe_unpacked_file(unpacked: Path, rel: str) -> Path | None:
-    """Resolve a relative path inside the unpacked tree, or None if unsafe.
-
-    Args:
-        unpacked: Unpacked IMSCC root.
-        rel: URL path after the files prefix.
-    """
-    raw = unquote(rel or "").lstrip("/")
-    candidate = (unpacked / raw).resolve()
-    try:
-        candidate.relative_to(unpacked.resolve())
-    except ValueError:
-        return None
-    return candidate if candidate.is_file() else None

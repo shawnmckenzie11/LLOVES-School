@@ -90,29 +90,6 @@ def instance_relpath(
     return f"instances/{key}/{year}/{term}/{teacher_slug(teacher_id, section_index)}"
 
 
-def instance_root(
-    data_dir: Path,
-    code: str,
-    year: str,
-    term: str,
-    teacher_id: int,
-    section_index: int = 1,
-) -> Path:
-    """Absolute instance directory under ``data_dir``.
-
-    Args:
-        data_dir: LMS data volume (``/data`` on Fly, ``lms/data`` locally).
-        code: Ontario course code.
-        year: Label year segment.
-        term: Label term segment.
-        teacher_id: Staff ``users.id``.
-        section_index: 1-based section number for this teacher and code.
-    """
-    return Path(data_dir) / instance_relpath(
-        code, year, term, teacher_id, section_index
-    )
-
-
 def instance_root_from_relpath(data_dir: Path, relpath: str) -> Path:
     """Resolve a stored ``instance_relpath`` against the data volume.
 
@@ -375,46 +352,6 @@ def _move_tree(src: Path, dest: Path) -> None:
         src.rmdir()
     except OSError:
         shutil.rmtree(src, ignore_errors=True)
-
-
-def copy_pack_dir(src_pack: Path, dest_pack: Path) -> None:
-    """Copy IMSCC + unpacked + inventory from one pack folder to another.
-
-    Args:
-        src_pack: Source ``pack/`` directory.
-        dest_pack: Destination ``pack/`` directory.
-    """
-    if not src_pack.exists():
-        return
-    dest_pack.mkdir(parents=True, exist_ok=True)
-    for item in src_pack.iterdir():
-        target = dest_pack / item.name
-        if item.is_dir():
-            _copy_tree(item, target)
-        elif item.is_file():
-            _copy_file(item, target)
-
-
-def copy_template_into_pack(template: TemplatePackPaths, dest_pack: Path) -> Path | None:
-    """Copy a git template cartridge into an instance ``pack/`` (never writes git).
-
-    Args:
-        template: Read-only template paths.
-        dest_pack: Instance pack directory.
-
-    Returns:
-        Path to the copied ``course.imscc``, or None if the template has no IMSCC.
-    """
-    dest_pack.mkdir(parents=True, exist_ok=True)
-    copied: Path | None = None
-    if template.imscc is not None and template.imscc.is_file():
-        copied = dest_pack / "course.imscc"
-        _copy_file(template.imscc, copied)
-    if template.inventory.is_file():
-        _copy_file(template.inventory, dest_pack / "inventory.json")
-    if template.unpacked.is_dir():
-        _copy_tree(template.unpacked, dest_pack / "unpacked")
-    return copied
 
 
 def copy_syllabus_structure(

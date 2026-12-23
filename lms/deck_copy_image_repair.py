@@ -580,15 +580,3 @@ def format_deck_copy_image_report(
     return "\n".join(lines)
 
 
-def repair_summary(planned: DeckImageRepairPlan) -> dict[str, Any]:
-    """Return counts a test can assert without reading the report text.
-
-    Args:
-        planned: Plan from :func:`plan_deck_copy_image_repairs`.
-    """
-    return {
-        "rows": len(planned.repairs),
-        "file_pointers": sum(len(item.copies) for item in planned.repairs),
-        "tables": sorted({item.table for item in planned.repairs}),
-        "cross_course": len(planned.cross_course),
-    }

@@ -631,39 +631,6 @@ def _inject_stem_figure_html(fragment: str, img_html: str) -> str:
     return f"{text}<p>{img_html}</p>"
 
 
-def _prune_stem_duplicate_image_fields(
-    view: dict[str, Any],
-    stem_idents: set[str],
-) -> None:
-    """Drop ``image_url`` fields that duplicate figures already in stem HTML.
-
-    Args:
-        view: Display copy from :func:`describe_question_images`.
-        stem_idents: Image identities already shown in the stem.
-    """
-    urls = view.get("image_urls")
-    if isinstance(urls, list):
-        kept = [
-            url
-            for url in urls
-            if _image_identity(str(url or "")) not in stem_idents
-        ]
-        if kept:
-            view["image_urls"] = kept
-            view["image_url"] = kept[0]
-        else:
-            view.pop("image_urls", None)
-            view.pop("image_url", None)
-    elif view.get("image_url") and _image_identity(str(view.get("image_url") or "")) in stem_idents:
-        view.pop("image_url", None)
-    for key in ("image_src", "image_paths"):
-        if not view.get(key):
-            continue
-        refs = _iter_field_refs(view.get(key))
-        if refs and all(_image_identity(ref) in stem_idents for ref in refs):
-            view.pop(key, None)
-
-
 def _embed_orphan_stem_figures(
     view: dict[str, Any],
     course_code: str,
@@ -997,7 +964,6 @@ def describe_question_images(
     return view, _unique_missing(missing)
 
 
-
 def _choice_idents_from_view(view: dict[str, Any]) -> set[str]:
     """Collect image identities already used on choices."""
     found: set[str] = set()
@@ -1023,46 +989,6 @@ def _stem_idents_from_view(view: dict[str, Any]) -> set[str]:
         for src in _refs_from_html(str(view.get(key) or "")):
             found.add(_image_identity(src))
     return found
-
-
-def _prune_student_gallery_duplicates(
-    view: dict[str, Any],
-    stem_idents: set[str],
-    course_code: str,
-    *,
-    cache_root: Path | None,
-) -> None:
-    """Drop gallery fields that duplicate stem figures on a student card only.
-
-    Compares each gallery ref against stem ``<img>`` sources using resolved
-    public URLs, not only the raw stored string.
-    """
-
-    def stem_has_ref(ref: str) -> bool:
-        """True when the stem already shows this figure."""
-        candidates = {_image_identity(ref)}
-        url, _reason = _resolve_display_ref(course_code, ref, cache_root=cache_root)
-        if url:
-            candidates.add(_image_identity(url))
-        return any(ident in stem_idents for ident in candidates if ident)
-
-    urls = view.get("image_urls")
-    if isinstance(urls, list):
-        kept = [url for url in urls if not stem_has_ref(str(url or ""))]
-        if kept:
-            view["image_urls"] = kept
-            view["image_url"] = kept[0]
-        else:
-            view.pop("image_urls", None)
-            view.pop("image_url", None)
-    elif view.get("image_url") and stem_has_ref(str(view.get("image_url") or "")):
-        view.pop("image_url", None)
-    for key in ("image_src", "image_paths"):
-        if not view.get(key):
-            continue
-        refs = _iter_field_refs(view.get(key))
-        if refs and all(stem_has_ref(ref) for ref in refs):
-            view.pop(key, None)
 
 
 def prepare_student_question_images(
