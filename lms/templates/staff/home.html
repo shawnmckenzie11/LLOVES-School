@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Staff · {{ school_name }}</title>
-  <link rel="stylesheet" href="/static/lloves.css">
-  <link rel="stylesheet" href="/static/staff-shell.css">
+  <link rel="stylesheet" href="/static/lloves.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/staff-shell.css?v={{ static_asset_version }}">
   {% include "_sentry_browser.html" %}
 </head>
 <body class="staff-shell staff-home" data-user-id="{{ user.id }}"
@@ -284,12 +284,12 @@
   <form id="end-live-form" method="post" action="{{ url_for('staff_end_live_class', class_id=active_live_session.class_id) }}"></form>
   {% endif %}
   {% include "_legal_footer.html" %}
-  <script type="module" src="/static/staff_home.js"></script>
-  <script type="module" src="/static/staff_roster_names.js"></script>
-  <script type="module" src="/static/staff_celebration.js"></script>
+  <script type="module" src="/static/staff_home.js?v={{ static_asset_version }}"></script>
+  <script type="module" src="/static/staff_roster_names.js?v={{ static_asset_version }}"></script>
+  <script type="module" src="/static/staff_celebration.js?v={{ static_asset_version }}"></script>
   {# MCK-124: no What's new while any of this teacher's classes is live. #}
   {% if not whats_new_hold %}{% include "staff/_whats_new.html" %}{% endif %}
   {% if not whats_new_hold and classes %}{% include "staff/_tour.html" %}
-  {% else %}<script type="module" src="/static/onboarding_tour.js?v={{ sentry_release }}"></script>{% endif %}
+  {% else %}<script type="module" src="/static/onboarding_tour.js?v={{ static_asset_version }}"></script>{% endif %}
 </body>
 </html>

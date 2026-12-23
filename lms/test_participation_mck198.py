@@ -669,7 +669,7 @@ class CatchupTests(Base):
         self.assertNotIn("key", first)
         self.assertIn(">Avalanche<", html)  # codename at the top
         self.assertIn("/static/student-portal.css", html)
-        self.assertIn('src="/static/catchup.js"', html)
+        self.assertIn('src="/static/catchup.js?v=', html)
         self.assertFalse(any(q["answered"] for q in data["questions"]))
         self.assertNotIn("Ben", html)
         # Group items stay off the card. The feature script names team_draw.

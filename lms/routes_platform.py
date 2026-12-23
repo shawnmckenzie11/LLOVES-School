@@ -7,6 +7,7 @@ endpoint names match the routes that were registered on the app.
 from __future__ import annotations
 
 from routes_common import LaneBlueprint
+from sentry_wire import static_asset_version
 from app import (
     LMS_DIR,
     MGS_STATIC,
@@ -56,6 +57,13 @@ def register_platform(app, school, shared):
             response = send_from_directory(LMS_DIR / "static", filename)
         else:
             response = send_from_directory(MGS_STATIC, filename)
+        # MCK-657: cache for a year only when ?v= names the running release.
+        # Anything else, including relative ES module imports, stays no-cache.
+        version = (request.args.get("v") or "").strip()
+        if version and version == static_asset_version() and filename.endswith((".js", ".css")):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache"
         if filename.startswith("live-media/"):
             # Student home iframes these pages; keep them same-origin only.
             response.headers["X-Frame-Options"] = "SAMEORIGIN"

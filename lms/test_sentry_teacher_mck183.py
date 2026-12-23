@@ -596,10 +596,10 @@ class BrowserMetaTests(unittest.TestCase):
     def test_staff_pages_defer_student_pages_do_not(self) -> None:
         """Student and join pages load Sentry before their classic scripts."""
         staff = self.client.get("/staff").get_data(as_text=True)
-        self.assertIn('<script defer src="/static/sentry-live.js"></script>', staff)
+        self.assertIn('<script defer src="/static/sentry-live.js?v=', staff)
         landing = self.app.test_client().get("/").get_data(as_text=True)
-        self.assertIn('<script src="/static/sentry-live.js"></script>', landing)
-        self.assertIn('<script src="/static/vendor/sentry/bundle.tracing.min.js"></script>', landing)
+        self.assertIn('<script src="/static/sentry-live.js?v=', landing)
+        self.assertIn('<script src="/static/vendor/sentry/bundle.tracing.min.js?v=', landing)
         student = self.app.test_client()
         with student.session_transaction() as sess:
             sess["student_class_id"] = self.class_id
@@ -607,7 +607,7 @@ class BrowserMetaTests(unittest.TestCase):
             sess["student_codename"] = ROSTER[0]
         page = student.get("/student/mood").get_data(as_text=True)
         if "/static/sentry-live.js" in page:
-            self.assertNotIn('defer src="/static/sentry-live.js"', page)
+            self.assertNotIn('defer src="/static/sentry-live.js?v=', page)
 
     def test_dashboard_and_attendance_load_browser_sentry_with_tags(self) -> None:
         """Dashboard and A&P carry the SDK, setUser id, and tags."""

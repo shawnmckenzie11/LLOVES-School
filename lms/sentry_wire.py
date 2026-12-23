@@ -80,6 +80,40 @@ def environment_name() -> str:
     return "development"
 
 
+def static_asset_version() -> str:
+    """Cache-busting value for template JS/CSS URLs (MCK-657). Never empty.
+
+    The deploy SHA when the build set one, else SENTRY_RELEASE, else a short
+    digest of the served JS/CSS files so a changed file still gets a new URL
+    on a local run.
+    """
+    release = release_name()
+    if release:
+        return release
+    return _static_files_digest()
+
+
+_STATIC_DIGEST: str | None = None
+
+
+def _static_files_digest() -> str:
+    """Short digest of static JS/CSS names, sizes and mtimes. Computed once."""
+    global _STATIC_DIGEST
+    if _STATIC_DIGEST is None:
+        import hashlib
+
+        h = hashlib.sha1()
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent / "static"
+        for path in sorted(root.rglob("*")):
+            if path.suffix in (".js", ".css") and path.is_file():
+                st = path.stat()
+                h.update(f"{path.relative_to(root)}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+        _STATIC_DIGEST = h.hexdigest()[:12]
+    return _STATIC_DIGEST
+
+
 def release_name() -> str | None:
     """Return the deploy SHA used as the Sentry release.
 
@@ -2390,7 +2424,9 @@ def install_request_scope(app: Any, resolver: Callable[..., dict[str, Any]] | No
     @app.before_request
     def _sentry_tag_request() -> None:
         """Set the Sentry user (staff only) and the cheap tags."""
-        if not _active() or is_quiet_telemetry_path(request.path):
+        # MCK-657: static files do not read the session, so Flask does not
+        # add "Vary: Cookie" to them.
+        if not _active() or is_quiet_telemetry_path(request.path) or request.path.startswith("/static/"):
             return None
         import sentry_sdk
 

@@ -519,7 +519,7 @@ class AvatarRewardTests(unittest.TestCase):
         self.assertIn('id="avatar-reward"', html)
         self.assertIn('data-auto-open="1"', html)
         self.assertIn("Reward waiting", html)
-        self.assertIn('src="/static/avatar_reward.js"', html)
+        self.assertIn('src="/static/avatar_reward.js?v=', html)
 
     def test_removed_student_loses_rows_so_a_reused_id_gets_nothing(self) -> None:
         """Roster delete drops grant rows (SQLite can hand the id to someone new)."""

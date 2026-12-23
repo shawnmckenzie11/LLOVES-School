@@ -186,6 +186,7 @@ from sentry_wire import (  # noqa: E402
     note_busy_shed,
     report_swallowed,
     sentry_browser_context,
+    static_asset_version,
 )
 from artifact import (  # noqa: E402
     C2_TRANSFORM_MEDIA_URL,
@@ -1689,6 +1690,11 @@ def create_app(
     def inject_public_brand() -> dict[str, str]:
         """Expose ALC display names and McKenzian credit on every template."""
         return public_brand()
+
+    @app.context_processor
+    def inject_static_asset_version() -> dict[str, str]:
+        """Expose the non-empty ?v= value for template JS and CSS URLs."""
+        return {"static_asset_version": static_asset_version()}
 
     @app.context_processor
     def inject_sentry_browser() -> dict[str, str]:

@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ cls.section_code or cls.ontario_code or cls.course_code }} · {{ school_name }}</title>
-  <link rel="stylesheet" href="/static/lloves.css">
-  <link rel="stylesheet" href="/static/app.css">
-  <link rel="stylesheet" href="/static/staff-shell.css">
-  <link rel="stylesheet" href="/static/whiteboard_formative.css">
+  <link rel="stylesheet" href="/static/lloves.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/app.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/staff-shell.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/whiteboard_formative.css?v={{ static_asset_version }}">
   {% if tab == 'live' or tab == 'ap' %}
-  <link rel="stylesheet" href="/static/live_fix.css">
+  <link rel="stylesheet" href="/static/live_fix.css?v={{ static_asset_version }}">
   {% endif %}
 
   {% include "_sentry_browser.html" %}
@@ -142,7 +142,7 @@
       </aside>
       <iframe class="module-frame" id="module-frame" title="Module page"></iframe>
     </div>
-    <script type="module" src="/static/course_modules.js"></script>
+    <script type="module" src="/static/course_modules.js?v={{ static_asset_version }}"></script>
     {% elif tab in ['pages', 'assignments', 'quizzes', 'library'] %}
     <nav class="library-filters" aria-label="Content library">
       <a href="{{ url_for('staff_course', class_id=cls.id, tab='library') }}" class="{{ 'on' if library_kind == 'all' else '' }}">All</a>
@@ -157,7 +157,7 @@
       </aside>
       <iframe class="module-frame" id="catalog-frame" title="Component preview"></iframe>
     </div>
-    <script type="module" src="/static/course_catalog.js"></script>
+    <script type="module" src="/static/course_catalog.js?v={{ static_asset_version }}"></script>
     {% elif tab == 'question-banks' %}
     <div class="qbank-page bank-browser live-bank-browser" id="catalog-root"
          data-class-id="{{ cls.id }}"
@@ -268,7 +268,7 @@
       </form>
     </dialog>
     {% include "partials/question_editor.html" %}
-    <script type="module" src="/static/course_question_banks.js"></script>
+    <script type="module" src="/static/course_question_banks.js?v={{ static_asset_version }}"></script>
     {% elif tab == 'syllabus' %}
     <p class="hint">Click-to-place editor only (no sequential packer). Calendar is locked from Admin.</p>
     <p class="row-actions">
@@ -430,7 +430,7 @@
         </form>
         <ul id="live-fix-list" class="live-fix-list" aria-label="Flags this class"></ul>
       </dialog>
-      <script src="/static/live_fix.js"></script>
+      <script src="/static/live_fix.js?v={{ static_asset_version }}"></script>
 
       <section class="live-options-strip live-option-card" id="live-option-card" aria-label="Stage options" hidden>
         <div id="live-unlocks-strip" class="live-option-card-body live-unlocks-strip live-general-options">
@@ -1090,8 +1090,8 @@
         <button type="button" class="live-legacy-control" id="ap-names-back" data-track-nav="prev">← Prev</button>
       </div>
     </dialog>
-    <script type="module" src="/static/staff_ap.js"></script>
-    <script type="module" src="/static/formative_live_board.js"></script>
+    <script type="module" src="/static/staff_ap.js?v={{ static_asset_version }}"></script>
+    <script type="module" src="/static/formative_live_board.js?v={{ static_asset_version }}"></script>
     {% elif tab == 'lesson-slides' %}
     <div class="card lesson-slides-table-card" id="lesson-slides-root" data-class-id="{{ cls.id }}">
       <h2>Lesson Slides</h2>
@@ -1144,7 +1144,7 @@
         </div>
       </form>
     </dialog>
-    <script type="module" src="/static/staff_lesson_slides.js"></script>
+    <script type="module" src="/static/staff_lesson_slides.js?v={{ static_asset_version }}"></script>
     {% elif tab == 'ap' %}
     <div id="ap-root" data-class-id="{{ cls.id }}" data-ap-view="{{ ap_view }}" data-take="0" data-participate="0" data-live-session-id="">
       <div class="ap-tab-head">
@@ -1202,7 +1202,7 @@
         </dialog>
         {% endif %}
       </section>
-      <script src="/static/staff_begin_module.js"></script>
+      <script src="/static/staff_begin_module.js?v={{ static_asset_version }}"></script>
       {% endif %}
       <section id="live-fix-history" class="live-fix-history" data-class-id="{{ cls.id }}" hidden>
         <h2>Class reports</h2>
@@ -1295,8 +1295,8 @@
           </table>
         </div>
       </div>
-      <script type="module" src="/static/staff_attendance.js"></script>
-      <script type="module" src="/static/staff_attendance_take.js"></script>
+      <script type="module" src="/static/staff_attendance.js?v={{ static_asset_version }}"></script>
+      <script type="module" src="/static/staff_attendance_take.js?v={{ static_asset_version }}"></script>
       </section>
       <section class="ap-panel" id="ap-panel-feedback" data-ap-panel="feedback"{% if ap_view != 'feedback' %} hidden{% endif %}>
       <div id="feedback-root" data-class-id="{{ cls.id }}">
@@ -1397,7 +1397,7 @@
           </form>
         </dialog>
       </div>
-      <script type="module" src="/static/staff_feedback.js"></script>
+      <script type="module" src="/static/staff_feedback.js?v={{ static_asset_version }}"></script>
       </section>
       <section class="ap-panel" id="ap-panel-engagement" data-ap-panel="engagement"{% if ap_view != 'engagement' %} hidden{% endif %}>
       <div id="engagement-summary-root" data-class-id="{{ cls.id }}">
@@ -1417,12 +1417,12 @@
         </section>
         <p class="hint" id="engagement-summary-empty">{{ engagement_summary_empty_copy.text }}</p>
       </div>
-      <script type="module" src="/static/staff_engagement_summary.js"></script>
+      <script type="module" src="/static/staff_engagement_summary.js?v={{ static_asset_version }}"></script>
       </section>
       <section class="ap-panel" id="ap-panel-roster" data-ap-panel="roster"{% if ap_view == 'roster' %} data-loaded="1"{% else %} hidden{% endif %}>
       {% if ap_view == 'roster' %}
       {% include "staff/_ap_roster.html" %}
-      <script type="module" src="/static/staff_roster.js" data-roster-pins="1"></script>
+      <script type="module" src="/static/staff_roster.js?v={{ static_asset_version }}" data-roster-pins="1"></script>
       {% endif %}
       </section>
       <section class="ap-panel" id="ap-panel-participation" data-ap-panel="participation"{% if ap_view != 'participation' %} hidden{% endif %}>
@@ -1483,7 +1483,7 @@
           </div>
         </form>
       </dialog>
-      <script type="module" src="/static/staff_grades.js"></script>
+      <script type="module" src="/static/staff_grades.js?v={{ static_asset_version }}"></script>
       </section>
       <dialog id="live-fix-report" class="live-fix-report" aria-labelledby="live-fix-report-title">
         <h2 id="live-fix-report-title">End Class report</h2>
@@ -1494,8 +1494,8 @@
           <button type="button" id="live-fix-report-close">Close</button>
         </div>
       </dialog>
-      <script src="/static/live_fix.js"></script>
-      <script src="/static/staff_ap_tabs.js"></script>
+      <script src="/static/live_fix.js?v={{ static_asset_version }}"></script>
+      <script src="/static/staff_ap_tabs.js?v={{ static_asset_version }}"></script>
     </div>
     {% elif tab == 'gradebook' %}
     <div id="gradebook-root" data-class-id="{{ cls.id }}">
@@ -1561,7 +1561,7 @@
         <p id="gradebook-scheme-status" class="hint compact" hidden></p>
       </section>
     </div>
-    <script type="module" src="/static/staff_gradebook.js"></script>
+    <script type="module" src="/static/staff_gradebook.js?v={{ static_asset_version }}"></script>
     {% elif tab == 'expectations' %}
     <section class="card exp-panel">
       <h2>Curriculum expectations</h2>
@@ -1632,7 +1632,7 @@
       </section>
       {% endif %}
     </div>
-    <script type="module" src="/static/staff_portfolio.js"></script>
+    <script type="module" src="/static/staff_portfolio.js?v={{ static_asset_version }}"></script>
     {% elif tab == 'profiles' %}
     <section class="card ap-profiles-panel" id="ap-profiles-root" data-class-id="{{ cls.id }}">
       <h2>Action profiles</h2>
@@ -1677,7 +1677,7 @@
         <button type="button" class="secondary" id="ap-profiles-add-action">Add action</button>
       </div>
     </section>
-    <script type="module" src="/static/staff_ap_profiles.js"></script>
+    <script type="module" src="/static/staff_ap_profiles.js?v={{ static_asset_version }}"></script>
     {% endif %}
   </div>
   <div id="score-pop-layer" class="score-pop-layer" aria-hidden="true"></div>
