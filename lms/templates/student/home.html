@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% if codename %}{{ codename }} · {% endif %}Class · {{ school_name }}</title>
-  <link rel="stylesheet" href="/static/lloves.css">
-  <link rel="stylesheet" href="/static/student-portal.css">
-  <link rel="stylesheet" href="/static/live_fix.css">
-  <link rel="stylesheet" href="/static/whiteboard_formative.css">
+  <link rel="stylesheet" href="/static/lloves.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/student-portal.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/live_fix.css?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="/static/whiteboard_formative.css?v={{ static_asset_version }}">
 
   {% include "_sentry_browser.html" %}
   <script id="lloves-features" type="application/json">{{ teacher_features_json|safe }}</script>
@@ -243,10 +243,10 @@
       <p id="live-fix-student-status" class="live-fix-status" role="status"></p>
     </form>
   </dialog>
-  <script src="/static/live_fix.js"></script>
-  <script src="/static/student-visit-token.js"></script>
-  <script src="/static/student-live-session.js"></script>
-  <script type="module" src="/static/student-portal.js"></script>
+  <script src="/static/live_fix.js?v={{ static_asset_version }}"></script>
+  <script src="/static/student-visit-token.js?v={{ static_asset_version }}"></script>
+  <script src="/static/student-live-session.js?v={{ static_asset_version }}"></script>
+  <script type="module" src="/static/student-portal.js?v={{ static_asset_version }}"></script>
   {% include "student/_avatar_reward.html" %}
 </body>
 </html>

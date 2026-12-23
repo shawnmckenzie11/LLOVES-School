@@ -75,9 +75,9 @@ class EquationCssTests(unittest.TestCase):
         self.assertNotIn(".wb-equation-layer", student)
         for rule in (".wb-equation-layer", ".wb-equation-node", ".wb-equation-editor"):
             self.assertIn(rule, formative)
-        self.assertIn('href="/static/whiteboard_formative.css"', course)
-        self.assertIn('href="/static/whiteboard_formative.css"', catchup)
-        self.assertIn('href="/static/whiteboard_formative.css"', home)
+        self.assertIn('href="/static/whiteboard_formative.css?v=', course)
+        self.assertIn('href="/static/whiteboard_formative.css?v=', catchup)
+        self.assertIn('href="/static/whiteboard_formative.css?v=', home)
         self.assertIn("pointer-events: none", formative)
         self.assertIn(".wb-equation-node", formative)
         self.assertIn("pointer-events: auto", formative)

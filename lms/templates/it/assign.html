@@ -10,7 +10,7 @@
       Assign Course · {{ staff_member.display_name or staff_member.email }} · {{ school_name }}
     {% endif %}
   </title>
-  <link rel="stylesheet" href="/static/lloves.css">
+  <link rel="stylesheet" href="/static/lloves.css?v={{ static_asset_version }}">
   {% include "_sentry_browser.html" %}
 </head>
 <body>
@@ -141,8 +141,8 @@
   </div>
 
   {% if not replace_offering %}
-  <script src="/static/it_dashboard.js"></script>
+  <script src="/static/it_dashboard.js?v={{ static_asset_version }}"></script>
   {% endif %}
-  <script src="/static/module_pack_upload.js"></script>
+  <script src="/static/module_pack_upload.js?v={{ static_asset_version }}"></script>
 </body>
 </html>
