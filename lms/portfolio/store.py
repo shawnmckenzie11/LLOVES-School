@@ -154,23 +154,3 @@ def local_submissions_dir(
     return root / ".local-data" / "portfolio-submissions" / code / f"M{int(module_number)}"
 
 
-def load_module_portfolio(
-    course_code: str,
-    module_number: int,
-    cache_root: Path | None = None,
-) -> dict[str, Any] | None:
-    """Prefer locked exemplar for M1, else generated JSON.
-
-    Args:
-        course_code: Ontario code.
-        module_number: 1-based module index.
-        cache_root: Optional curriculum cache override.
-    """
-    if int(module_number) == 1:
-        locked = load_exemplar(course_code, 1)
-        if locked is not None:
-            return locked
-    generated = load_generated(course_code, module_number, cache_root=cache_root)
-    if generated is not None:
-        return generated
-    return load_exemplar(course_code, module_number)
