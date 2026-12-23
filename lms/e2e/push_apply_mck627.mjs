@@ -175,6 +175,20 @@ async function quiet(...seats) {
   }
 }
 
+/**
+ * MCK-659: wait until each phone has just made its periodic safety /state
+ * poll, so the next one is a full poll interval away and cannot land inside
+ * the turns window below (it did on #620 shard 3: mover 1, unchanged reply).
+ * Gives up after 25 s and lets the unchanged assertion decide.
+ */
+async function afterSafetyPoll(...seats) {
+  const start = seats.map((seat) => seat.state);
+  const t0 = Date.now();
+  while (Date.now() - t0 < 25000 && seats.some((seat, i) => seat.state === start[i])) {
+    await seats[0].page.waitForTimeout(50);
+  }
+}
+
 /** Run one phase; a failure is recorded with both phones' cards. */
 async function phase(name, fn) {
   try {
@@ -211,6 +225,8 @@ await phase("turns", async () => {
   // card over /state (greyed turn buttons). It is skipped now.
   report.turnButtonsLive = await mover.page.locator("[data-rank-turn]:not([disabled])").count();
   const spotsBefore = await watcher.page.locator("[data-rank-turns] li, [data-rank-turns] [data-spot]").allInnerTexts();
+  await afterSafetyPoll(a, b);
+  report.turnButtonsLive = await mover.page.locator("[data-rank-turn]:not([disabled])").count();
   const before = { [a.name]: a.state, [b.name]: b.state };
   const t0 = Date.now();
   await mover.page.locator("[data-rank-turn]").first().tap();

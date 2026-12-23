@@ -24,6 +24,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from test_support import chrome_binary, node_path
 
 LMS_DIR = Path(__file__).resolve().parent
 SCRIPT = LMS_DIR / "e2e" / "floating_card_mck184.mjs"
@@ -34,14 +35,18 @@ SEED_ITEM = next(row for row in SEED["items"] if row["id"] == "MCR3U-M1-inverse-
 
 
 def _chrome() -> str:
-    for path in (os.environ.get("LLOVES_E2E_CHROME", ""), "/usr/bin/google-chrome", "/usr/bin/chromium"):
-        if path and Path(path).exists():
-            return path
-    return ""
+    """Return a Chrome binary, or empty when this machine has none."""
+    return chrome_binary(
+        (
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+        ),
+        regular_file=False,
+    )
 
 
 def _node_path() -> str:
-    return os.environ.get("LLOVES_E2E_NODE_PATH", "").strip()
+    return node_path()
 
 
 def _ready() -> bool:

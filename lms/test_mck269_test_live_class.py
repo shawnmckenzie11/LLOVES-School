@@ -8,6 +8,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from test_support import pg_admin_url as _pg_admin_url
 
 LMS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LMS_DIR))
@@ -498,8 +499,6 @@ class TestLiveClassDeckIsolationTests(Base):
         self.assertEqual(real_media["stem"], "Real deck stem")
 
 
-def _pg_admin_url() -> str:
-    return (os.environ.get("LIVE_PRESENCE_TEST_URL") or "").strip()
 
 
 @unittest.skipUnless(_pg_admin_url(), "LIVE_PRESENCE_TEST_URL is not set")

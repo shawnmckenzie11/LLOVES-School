@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from test_support import chrome_binary, playwright_resolves_require
 
 LMS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = LMS_DIR.parent
@@ -592,29 +592,19 @@ class StudentOwnerResolveTests(_School):
 
 
 def _chrome() -> str:
-    """First Chrome binary on this machine, or an empty string."""
-    for path in (
-        os.environ.get("LLOVES_E2E_CHROME", ""),
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-    ):
-        if path and Path(path).exists():
-            return path
-    return ""
+    """Return a Chrome binary, or empty when this machine has none."""
+    return chrome_binary(
+        (
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+        ),
+        regular_file=False,
+    )
 
 
 def _playwright_ready() -> bool:
     """True when node, Chrome, and playwright-core can launch."""
-    if not (shutil.which("node") and _chrome()):
-        return False
-    node_path = os.environ.get("LLOVES_E2E_NODE_PATH", "/tmp/pw/node_modules")
-    probe = subprocess.run(
-        ["node", "-e", "require.resolve('playwright-core')"],
-        env={**os.environ, "NODE_PATH": node_path},
-        capture_output=True,
-        check=False,
-    )
-    return probe.returncode == 0
+    return playwright_resolves_require(_chrome())
 
 
 @unittest.skipUnless(_playwright_ready(), "node, Chrome, and playwright-core are required")

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from test_support import chrome_binary, node_env, playwright_resolves_from
 
 LMS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = LMS_DIR.parent
@@ -42,47 +43,24 @@ EVIDENCE = _evidence_dir()
 
 def _chrome() -> str:
     """Return a Chrome binary, or empty when this machine has none."""
-    for path in (
-        os.environ.get("LLOVES_E2E_CHROME", ""),
-        "/usr/bin/google-chrome",
-        "/usr/local/bin/google-chrome",
-        "/usr/bin/chromium",
-    ):
-        if path and Path(path).is_file():
-            return path
-    return ""
+    return chrome_binary(
+        (
+            "/usr/bin/google-chrome",
+            "/usr/local/bin/google-chrome",
+            "/usr/bin/chromium",
+        ),
+        regular_file=True,
+    )
 
 
 def _node_env() -> dict[str, str]:
     """Copy the process env, adding a playwright-core path when one is given."""
-    env = {**os.environ}
-    node_path = os.environ.get("LLOVES_E2E_NODE_PATH", "").strip()
-    if node_path:
-        env["NODE_PATH"] = node_path
-    return env
+    return node_env()
 
 
 def _playwright_ready() -> bool:
     """True when node can import playwright-core and Chrome is installed."""
-    if not (shutil.which("node") and _chrome()):
-        return False
-    probe = subprocess.run(
-        [
-            "node",
-            "--input-type=module",
-            "-e",
-            (
-                "import { createRequire } from 'node:module';"
-                "createRequire(process.cwd() + '/lms/e2e/board_toolbar_mck532_533.mjs')"
-                ".resolve('playwright-core');"
-            ),
-        ],
-        cwd=str(REPO_ROOT),
-        env=_node_env(),
-        capture_output=True,
-        check=False,
-    )
-    return probe.returncode == 0
+    return playwright_resolves_from(_chrome(), "board_toolbar_mck532_533.mjs")
 
 
 class BoardToolbarSourceTests(unittest.TestCase):

@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+from test_support import pg_admin_url as _pg_admin_url
 
 LMS_DIR = Path(__file__).resolve().parent
 REPO = LMS_DIR.parent
@@ -35,9 +36,6 @@ from app import create_app  # noqa: E402
 GAP_S = 1.15
 
 
-def _pg_admin_url() -> str:
-    """Postgres admin URL for presence tests, or empty when unset."""
-    return os.environ.get("LIVE_PRESENCE_TEST_URL", "").strip()
 
 
 class JoinLeaveProbe(unittest.TestCase):

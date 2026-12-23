@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from test_rank_challenge_mck171 import ChallengeHarness
+from test_support import pg_admin_url as _pg_admin_url
 
 LMS_DIR = Path(__file__).resolve().parent
 
@@ -289,8 +290,6 @@ class PresenceTests(TurnsHarness):
         self.assertEqual(self.school.live_student_poll_stamp(self.session_id, self.class_id), stamp)
 
 
-def _pg_admin_url() -> str:
-    return os.environ.get("LIVE_PRESENCE_TEST_URL", "").strip()
 
 
 class PostgresPresenceMixin:
