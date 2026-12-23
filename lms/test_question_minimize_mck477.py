@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +18,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from test_support import chrome_binary, playwright_resolves_from
 
 LMS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = LMS_DIR.parent
@@ -90,42 +90,19 @@ QUESTION_CASES: tuple[dict[str, Any], ...] = (
 
 def _chrome() -> str:
     """Return a Chrome binary, or empty when this machine has none."""
-    for path in (
-        os.environ.get("LLOVES_E2E_CHROME", ""),
-        "/usr/bin/google-chrome",
-        "/usr/local/bin/google-chrome",
-        "/usr/bin/chromium",
-    ):
-        if path and Path(path).is_file():
-            return path
-    return ""
+    return chrome_binary(
+        (
+            "/usr/bin/google-chrome",
+            "/usr/local/bin/google-chrome",
+            "/usr/bin/chromium",
+        ),
+        regular_file=True,
+    )
 
 
 def _playwright_ready() -> bool:
     """True when node can import playwright-core and Chrome is installed."""
-    if not (shutil.which("node") and _chrome()):
-        return False
-    env = {**os.environ}
-    node_path = os.environ.get("LLOVES_E2E_NODE_PATH", "").strip()
-    if node_path:
-        env["NODE_PATH"] = node_path
-    probe = subprocess.run(
-        [
-            "node",
-            "--input-type=module",
-            "-e",
-            (
-                "import { createRequire } from 'node:module';"
-                "createRequire(process.cwd() + '/lms/e2e/question_minimize_mck477.mjs')"
-                ".resolve('playwright-core');"
-            ),
-        ],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        check=False,
-    )
-    return probe.returncode == 0
+    return playwright_resolves_from(_chrome(), "question_minimize_mck477.mjs")
 
 
 class AlwaysSavedQuestionTests(unittest.TestCase):
