@@ -25,7 +25,7 @@ from paths import DEFAULT_IT_EMAIL  # noqa: E402
 
 LOCAL_DEV_IT_EMAIL = DEFAULT_IT_EMAIL.lower()
 LOCAL_DEV_SHAWN_EMAIL = "shawnmckenzie11.sm@gmail.com"
-LOCAL_DEV_STAFF_EMAIL = "rspercival10@gmail.com"
+LOCAL_DEV_STAFF_EMAIL = "local-staff@example.com"
 LOCAL_DEV_PICKER_EMAILS: tuple[str, ...] = (
     LOCAL_DEV_IT_EMAIL,
     LOCAL_DEV_SHAWN_EMAIL,
@@ -33,7 +33,7 @@ LOCAL_DEV_PICKER_EMAILS: tuple[str, ...] = (
 )
 LOCAL_DEV_STAFF: tuple[tuple[str, str], ...] = (
     (LOCAL_DEV_SHAWN_EMAIL, "Shawn"),
-    (LOCAL_DEV_STAFF_EMAIL, "R. Percival"),
+    (LOCAL_DEV_STAFF_EMAIL, "Local Staff"),
 )
 LOCAL_DEV_COURSE = "MCF3M"
 LOCAL_DEV_CODENAMES: tuple[str, ...] = ("Maple",)

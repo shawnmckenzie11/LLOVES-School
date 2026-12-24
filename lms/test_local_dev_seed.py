@@ -112,7 +112,7 @@ class LocalDevSeedTests(unittest.TestCase):
         self.assertEqual(home.status_code, 200)
 
     def test_staff_on_admin_picker_lands_in_staff_shell(self) -> None:
-        """Percival on the padlock picker is staff home, not a 403."""
+        """Local Staff on the padlock picker is staff home, not a 403."""
         rv = self.client.get(
             f"/auth/google/callback?portal=it&email={LOCAL_DEV_STAFF_EMAIL}&name=R",
             follow_redirects=False,

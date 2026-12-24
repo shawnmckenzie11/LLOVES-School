@@ -6,7 +6,7 @@
     {
       "name": "LMS dev server",
       "command": "LOCAL_DEV_LOGIN=1 ALLOW_DEV_VERIFICATION_CODE=1 HOST=0.0.0.0 FLASK_SECRET_KEY=dev-secret python3 lms/app.py",
-      "description": "Flask LMS on 0.0.0.0:8787 (Cursor Ports plug). Offline Google picker plus idempotent seed: IT solutions@, Shawn and Percival staff, 2026–2027 S1, one MCF3M demo class (Maple). ALLOW_DEV_VERIFICATION_CODE is unused while LOCAL_DEV_LOGIN skips 2SV; keep it so a missing skip still shows the code."
+      "description": "Flask LMS on 0.0.0.0:8787 (Cursor Ports plug). Offline Google picker plus idempotent seed: IT solutions@, Shawn and Local Staff, 2026–2027 S1, one MCF3M demo class (Maple). ALLOW_DEV_VERIFICATION_CODE is unused while LOCAL_DEV_LOGIN skips 2SV; keep it so a missing skip still shows the code."
     }
   ],
   "ports": [
