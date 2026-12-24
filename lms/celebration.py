@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import json
 import os
+import sqlite3
 import time
 import unicodedata
 import uuid

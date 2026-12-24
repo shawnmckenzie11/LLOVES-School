@@ -1769,6 +1769,17 @@ def create_app(
                 "Strict-Transport-Security",
                 "max-age=31536000; includeSubDomains",
             )
+        # MCK-662: an HTML page with no cache policy of its own must be
+        # revalidated, so a stale page cannot load an old cached entry script
+        # next to new modules after a deploy. Redirects and /static/* keep
+        # their current headers.
+        if (
+            response.mimetype == "text/html"
+            and "Cache-Control" not in response.headers
+            and not 300 <= response.status_code < 400
+            and not request.path.startswith("/static/")
+        ):
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
 
