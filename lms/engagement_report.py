@@ -14,8 +14,8 @@ Scope for the first release:
 * A drill-down of live versus catch-up answers, and a correctness
   *interface*: counts of keyed MC, numeric, and ranking-with-``rank_key``
   items. No item is marked right or wrong and no answer key is returned.
-* Next steps, the learning-skills grid, and the rubric highlight belong to
-  the next ticket and are not in this payload.
+* Next steps, the learning-skills grid, and the rubric highlight are also
+  computed here and never feed course marks.
 
 The contract says ``name``. That is the student's roster first name (in
 ALC, names and codenames are the same value). The payload never carries a
@@ -27,6 +27,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -38,6 +40,7 @@ try:
         load_rubric,
         weighted_score,
     )
+    from participation import BANDS, level_for, percent
     from participation_exclusion import toronto_datetime_from_ended_at
 except ImportError:  # pragma: no cover - package-style import
     from lms.engagement_rollup import GROUP_SHARE_SIGNALS, ITEM_SIGNALS, SIGNALS
@@ -47,6 +50,7 @@ except ImportError:  # pragma: no cover - package-style import
         load_rubric,
         weighted_score,
     )
+    from lms.participation import BANDS, level_for, percent
     from lms.participation_exclusion import toronto_datetime_from_ended_at
 
 #: Plan gate. ``FEATURE_REGISTRY`` has this key off, so Pro teachers only.
@@ -231,6 +235,8 @@ class RunInput:
         official_answered: Official participation earned (Explore adjusted
             score, including teacher bumps and vote or win bonuses).
         official_offered: Official participation denominator.
+        has_catchup_answer: At least one catch-up answer row exists for this
+            run. None uses the counted catch-up answers.
     """
 
     ref: str
@@ -245,6 +251,7 @@ class RunInput:
     keyed: Mapping[str, int] = field(default_factory=dict)
     official_answered: float = 0.0
     official_offered: int = 0
+    has_catchup_answer: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -386,6 +393,241 @@ def _official_number(value: float) -> float | int:
     return int(rounded) if rounded == int(rounded) else rounded
 
 
+@lru_cache(maxsize=1)
+def load_next_step_templates() -> dict[str, Any]:
+    """Versioned next-step templates shipped with the report."""
+    path = Path(__file__).with_name("engagement_next_steps.json")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _completed(run: RunInput) -> int:
+    """Individual opportunities answered in one run."""
+    return run.live_answered + run.catchup_answered
+
+
+def _used_catchup(run: RunInput) -> bool:
+    """True when the student has a catch-up answer row for this run."""
+    if run.has_catchup_answer is not None:
+        return run.has_catchup_answer
+    return run.catchup_answered > 0
+
+
+def _questions(n: int) -> str:
+    """A count of questions in words."""
+    return f"{n} question" if n == 1 else f"{n} questions"
+
+
+def _feedback(data: WeekInput, status: str) -> dict[str, Any]:
+    """Next steps, learning skills, and the participation rubric for one week."""
+    cfg = load_next_step_templates()
+    rules = cfg["rules"]
+    runs = list(data.runs)
+    steps: list[dict[str, Any]] = []
+
+    def add(rule_id: str, text: str, refs: list[str]) -> None:
+        """Append one evidence-backed step."""
+        if refs:
+            steps.append({
+                "tier": rules[rule_id]["tier"],
+                "rule_id": rule_id,
+                "text": text,
+                "evidence_refs": list(dict.fromkeys(refs)),
+            })
+
+    missed_catchup: list[RunInput] = []
+    incomplete: list[RunInput] = []
+    grouped: list[RunInput] = []
+    responsible: list[str] = []
+    organized: list[str] = []
+    independent: list[str] = []
+    collaborative: list[str] = []
+    initiative: list[str] = []
+    regulated: list[str] = []
+    any_group_action = False
+
+    for run in runs:
+        caught_up = _used_catchup(run)
+        answered = _completed(run)
+        rows = [
+            row for row in run.rollup_rows
+            if str(row.get("scope") or "student") == "student"
+        ]
+        group_offered = max(
+            (int(row.get("offered") or 0) for row in rows
+             if row.get("signal") in GROUP_ACTION_SIGNALS),
+            default=0,
+        )
+        group_actions = sum(
+            int(row.get("count") or 0) for row in rows
+            if row.get("signal") in GROUP_ACTION_SIGNALS
+        )
+        any_group_action = any_group_action or group_actions > 0
+
+        if run.attended is False and not caught_up:
+            missed_catchup.append(run)
+        if run.attended is True and run.individual_offered > 0:
+            organized.append(f"{run.ref}:individual")
+            if answered < run.individual_offered:
+                incomplete.append(run)
+
+        if run.attended is not None:
+            responsible.append(f"{run.ref}:attendance")
+        if caught_up:
+            responsible.append(f"{run.ref}:catch-up")
+            initiative.append(f"{run.ref}:catch-up")
+        if answered > 0 or any(
+            row.get("signal") == "individual_answer" and int(row.get("count") or 0) > 0
+            for row in rows
+        ):
+            independent.append(f"{run.ref}:individual")
+
+        # The rollup records group activity only while the student was present.
+        present_for_group = run.attended is True or (
+            run.attended is None and (group_offered > 0 or run.skipped > 0)
+        )
+        if present_for_group and (group_offered > 0 or run.skipped > 0):
+            grouped.append(run)
+            collaborative.append(f"{run.ref}:group")
+            if run.skipped > 0:
+                collaborative.append(f"{run.ref}:skip")
+        elif present_for_group and group_actions > 0:
+            collaborative.append(f"{run.ref}:group")
+
+        for signal in ("board", "artifact"):
+            if any(
+                row.get("signal") == signal and int(row.get("count") or 0) > 0
+                for row in rows
+            ):
+                initiative.append(f"{run.ref}:{signal}")
+        if run.attended is False and run.catchup_answered > 0:
+            regulated.append(f"{run.ref}:catch-up")
+
+    if int(data.catchup_in_window) > 0:
+        responsible.append("week:catch-up")
+        initiative.append("week:catch-up")
+
+    if status == STATUS_NOT_ENGAGED:
+        refs = [f"{run.ref}:attendance" for run in runs]
+        add("S0", rules["S0"]["text"], refs)
+        regulated = refs + regulated
+
+    if missed_catchup:
+        remaining = sum(
+            max(0, run.individual_offered - _completed(run)) for run in missed_catchup
+        )
+        rule = rules["S1"]
+        multiple = len(missed_catchup) > 1
+        if remaining:
+            template = rule["multiple"] if multiple else rule["text"]
+        else:
+            template = rule["multiple_no_questions"] if multiple else rule["no_questions"]
+        add(
+            "S1",
+            template.format(questions=_questions(remaining)),
+            [f"{run.ref}:attendance" for run in missed_catchup],
+        )
+
+    if incomplete:
+        attended = [run for run in runs if run.attended is True and run.individual_offered > 0]
+        answered = sum(min(_completed(run), run.individual_offered) for run in attended)
+        offered = sum(run.individual_offered for run in attended)
+        add(
+            "S2",
+            rules["S2"]["text"].format(
+                answered=answered,
+                offered=offered,
+                remaining=_questions(offered - answered),
+            ),
+            [f"{run.ref}:individual" for run in incomplete],
+        )
+
+    if grouped and not any_group_action:
+        skipped = [run for run in grouped if run.skipped > 0]
+        rule = rules["S3"]
+        add(
+            "S3",
+            rule["text"].format(skip_clause=rule["skip_clause"] if skipped else ""),
+            [f"{run.ref}:group" for run in grouped]
+            + [f"{run.ref}:skip" for run in skipped],
+        )
+
+    steps = steps[: int(cfg["max_steps"])]
+    lessons = {
+        run.ref: f"{run.label or 'Lesson'} ({run.ended_on})" for run in runs
+    }
+    evidence_names = {
+        "attendance": "attendance",
+        "catch-up": "catch-up",
+        "individual": "individual questions",
+        "group": "group work",
+        "skip": "teacher skip",
+    }
+    for step in steps:
+        step["evidence"] = [
+            f"{lessons[ref.split(':')[0]]}: {evidence_names[ref.split(':')[1]]}"
+            for ref in step["evidence_refs"]
+        ]
+
+    skills = [
+        {
+            "skill": name,
+            "related": bool(refs),
+            "evidence_refs": list(dict.fromkeys(refs)),
+        }
+        for name, refs in (
+            ("Responsibility", responsible),
+            ("Organization", organized),
+            ("Independent Work", independent),
+            ("Collaboration", collaborative),
+            ("Initiative", initiative),
+            ("Self-regulation", regulated),
+        )
+    ]
+
+    answered = sum(_completed(run) for run in runs)
+    offered = sum(run.individual_offered for run in runs)
+    pct = percent(answered, offered)
+    show = status not in (STATUS_NOT_ENGAGED, STATUS_INSUFFICIENT, STATUS_NOT_OFFERED)
+    highlighted = level_for(pct) if show and pct is not None else None
+    bands: list[dict[str, Any]] = []
+    upper: int | None = None
+    for index, (level, floor) in enumerate(BANDS):
+        bands.append({
+            "level": level,
+            "label": f"L{level}",
+            "range": f"{floor}–{100 if upper is None else upper}",
+            "highlighted": highlighted == level,
+        })
+        upper = floor - 1
+    bands.append({
+        "level": 0,
+        "label": "Below L1",
+        "range": f"<{BANDS[-1][1]}",
+        "highlighted": highlighted == 0,
+    })
+
+    return {
+        "next_steps": steps,
+        "next_steps_version": cfg["version"],
+        "tier3_placeholder": {
+            "tier": 3,
+            "rule_id": "S5",
+            "placeholder": True,
+            "text": rules["S5"]["text"],
+        },
+        "learning_skills": skills,
+        "participation_rubric": {
+            "answered": answered,
+            "offered": offered,
+            "percent": round(pct, 1) if pct is not None else None,
+            "level": highlighted,
+            "highlighted": highlighted is not None,
+            "bands": bands,
+            "feeds_course_marks": False,
+        },
+    }
+
+
 def build_weekly_report(
 
     data: WeekInput,
@@ -478,7 +720,7 @@ def build_weekly_report(
         for kind in keyed:
             keyed[kind] += int(run.keyed.get(kind, 0))
 
-    return {
+    report = {
         "schema_version": SCHEMA_VERSION,
         "scope": "student",
         "subject": {"student_id": int(data.student_id), "name": str(data.name or "")},
@@ -563,3 +805,5 @@ def build_weekly_report(
         },
         "generated_at": str(data.generated_at or ""),
     }
+    report.update(_feedback(data, status))
+    return report

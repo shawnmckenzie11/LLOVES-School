@@ -535,6 +535,7 @@ def weekly_report_for_class(
                     catchup_answered=_count_keys(ctx["deck"], catchup_keys, ctx["counted"]),
                     skipped=ctx["skips"].get(sid, 0),
                     keyed=ctx["keyed"],
+                    has_catchup_answer=bool(catchup_keys),
                     official_answered=official_n,
                     official_offered=official_of,
                 )

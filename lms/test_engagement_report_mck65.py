@@ -819,5 +819,207 @@ class LoaderTests(LoaderFixture, unittest.TestCase):
         self.assertEqual([p.run_key for p in keyed], [self.run_a])
 
 
+class NextStepsSkillsRubricTests(unittest.TestCase):
+    """MCK-545: next steps, learning skills, and the participation rubric."""
+
+    S0 = (
+        "Student has not attended live nor completed any catch up work to engage "
+        "with the module material. Please contact your teacher as soon as possible "
+        "to meet to discuss strategies for success."
+    )
+
+    def ids(self, report: dict) -> list[str]:
+        """Emitted rule ids."""
+        return [step["rule_id"] for step in report["next_steps"]]
+
+    def related(self, report: dict) -> set[str]:
+        """Skills marked as having related evidence."""
+        return {s["skill"] for s in report["learning_skills"] if s["related"]}
+
+    def test_not_engaged_gets_exact_first_step(self) -> None:
+        r = _build([_run(attended=False, individual_offered=3)])
+        self.assertEqual(self.ids(r), ["S0", "S1"])
+        self.assertEqual(r["next_steps"][0]["text"], self.S0)
+        self.assertIsNone(r["next_steps"][0]["tier"])
+        self.assertIsNone(r["quick"]["individual"]["level"])
+        self.assertFalse(r["participation_rubric"]["highlighted"])
+        self.assertIn("Self-regulation", self.related(r))
+
+    def test_missed_class_and_catchup(self) -> None:
+        r = _build([
+            _run(individual_offered=1, live_answered=1),
+            _run(ref="r2", attended=False, individual_offered=3),
+        ])
+        self.assertEqual(self.ids(r), ["S1"])
+        self.assertEqual(
+            r["next_steps"][0]["text"],
+            "Finish the catch-up questions for the class you missed (3 questions).",
+        )
+        self.assertEqual(r["next_steps"][0]["evidence_refs"], ["r2:attendance"])
+
+        opened = _build([
+            _run(individual_offered=1, live_answered=1),
+            _run(ref="r2", attended=False, individual_offered=3,
+                 catchup_answered=3, has_catchup_answer=True),
+        ])
+        self.assertNotIn("S1", self.ids(opened))
+        self.assertTrue({"Initiative", "Self-regulation"} <= self.related(opened))
+
+        unknown = _build([_run(attended=None, individual_offered=3)])
+        self.assertNotIn("S1", self.ids(unknown))
+        self.assertNotIn("S2", self.ids(unknown))
+
+    def test_incomplete_individual_work_only_for_attended_class(self) -> None:
+        r = _build([_run(individual_offered=5, live_answered=3)])
+        self.assertEqual(self.ids(r), ["S2"])
+        self.assertEqual(
+            r["next_steps"][0]["text"],
+            "You answered 3 of 5 questions. Try the remaining 2 questions on the catch-up link.",
+        )
+        done = _build([_run(individual_offered=5, live_answered=3, catchup_answered=2)])
+        self.assertNotIn("S2", self.ids(done))
+        absent = _build([_run(attended=False, individual_offered=5, catchup_answered=2)])
+        self.assertNotIn("S2", self.ids(absent))
+        empty = _build([_run(individual_offered=0)])
+        self.assertNotIn("S2", self.ids(empty))
+
+    def test_group_step_and_skips(self) -> None:
+        none = [_cell("group_vote", 0, 3), _cell("group_draft", 0, 3)]
+        plain = _build([_run(rollup_rows=none)])
+        self.assertEqual(self.ids(plain), ["S3"])
+        self.assertNotIn("skipped", plain["next_steps"][0]["text"])
+
+        skipped = _build([_run(rollup_rows=none, skipped=1)])
+        self.assertEqual(self.ids(skipped), ["S3"])
+        self.assertIn("the teacher skipped you", skipped["next_steps"][0]["text"])
+        self.assertIn("r1:skip", skipped["next_steps"][0]["evidence_refs"])
+        self.assertEqual(self.ids(_build([_run(skipped=1)])), ["S3"])
+
+        for signal in ("group_vote", "group_draft", "group_submit"):
+            with self.subTest(signal=signal):
+                answered = _build([
+                    _run(rollup_rows=none, skipped=1),
+                    _run(ref="r2", rollup_rows=[_cell(signal, 1, 2)]),
+                ])
+                self.assertNotIn("S3", self.ids(answered))
+
+        absent = _build([_run(attended=False, rollup_rows=none, skipped=1)])
+        self.assertNotIn("S3", self.ids(absent))
+
+    def test_order_limit_and_evidence(self) -> None:
+        runs = [
+            _run(individual_offered=3, live_answered=1,
+                 rollup_rows=[_cell("group_vote", 0, 2)]),
+            _run(ref="r2", attended=False, individual_offered=2),
+        ]
+        r = _build(runs)
+        self.assertEqual(self.ids(r), ["S1", "S2", "S3"])
+        self.assertEqual([s["tier"] for s in r["next_steps"]], [1, 2, 2])
+        self.assertEqual(r, _build(runs))
+        for case in (r, _build([_run(attended=False, individual_offered=2)]), _build([])):
+            self.assertLessEqual(len(case["next_steps"]), 3)
+            for step in case["next_steps"]:
+                self.assertIn(step["rule_id"], {"S0", "S1", "S2", "S3"})
+                self.assertTrue(step["evidence_refs"])
+                self.assertEqual(len(step["evidence"]), len(step["evidence_refs"]))
+        self.assertNotIn("teacher", r)
+        self.assertIsInstance(r["next_steps"], list)
+
+    def test_six_learning_skills(self) -> None:
+        empty = _build([])
+        self.assertEqual(
+            [s["skill"] for s in empty["learning_skills"]],
+            ["Responsibility", "Organization", "Independent Work",
+             "Collaboration", "Initiative", "Self-regulation"],
+        )
+        self.assertEqual(self.related(empty), set())
+
+        present = _build([_run()])
+        self.assertEqual(self.related(present), {"Responsibility"})
+        work = _build([_run(individual_offered=2, live_answered=1)])
+        self.assertEqual(
+            self.related(work),
+            {"Responsibility", "Organization", "Independent Work"},
+        )
+        group = _build([_run(rollup_rows=[_cell("group_vote", 1, 2), _cell("board", 1)])])
+        self.assertEqual(
+            self.related(group), {"Responsibility", "Collaboration", "Initiative"}
+        )
+        artifact = _build([_run(rollup_rows=[_cell("artifact", 1)])])
+        self.assertIn("Initiative", self.related(artifact))
+        earlier = _build([], catchup_in_window=1)
+        self.assertIn("Initiative", self.related(earlier))
+        self.assertNotIn("Self-regulation", self.related(earlier))
+
+    def test_rubric_matches_participation_bands(self) -> None:
+        import participation
+
+        cells = [_cell("individual_answer", 4, 5), _cell("board", 5, share=0.2),
+                 _cell("group_vote", 2, 3, share=0.5)]
+        for live, caught in ((0, 0), (49, 0), (50, 0), (30, 29), (60, 0),
+                             (69, 0), (60, 10), (79, 0), (70, 10), (100, 0)):
+            with self.subTest(live=live, caught=caught):
+                r = _build([_run(rollup_rows=cells, individual_offered=100,
+                                 live_answered=live, catchup_answered=caught)])
+                self.assertEqual(r["status"], ER.STATUS_SCORED)
+                pr = r["participation_rubric"]
+                expected = participation.level_for(participation.percent(live + caught, 100))
+                self.assertEqual(pr["level"], expected)
+                self.assertEqual(
+                    [b["level"] for b in pr["bands"] if b["highlighted"]], [expected]
+                )
+                self.assertIs(pr["feeds_course_marks"], False)
+        self.assertEqual(
+            [b["range"] for b in r["participation_rubric"]["bands"]],
+            ["80–100", "70–79", "60–69", "50–59", "<50"],
+        )
+
+    def test_insufficient_evidence_has_no_level_or_first_step(self) -> None:
+        cases = [
+            _build([_run(rollup_rows=[_cell("individual_answer", 1, 1)],
+                         individual_offered=1, live_answered=1)]),
+            _build([], catchup_in_window=2),
+        ]
+        for r in cases:
+            self.assertEqual(r["status"], ER.STATUS_INSUFFICIENT)
+            self.assertNotIn(self.S0, json.dumps(r))
+            self.assertFalse(r["participation_rubric"]["highlighted"])
+            self.assertFalse(any(b["highlighted"] for b in r["participation_rubric"]["bands"]))
+            self.assertIs(r["participation_rubric"]["feeds_course_marks"], False)
+
+    def test_tier_three_is_only_a_placeholder(self) -> None:
+        cells = [_cell("individual_answer", 4, 5), _cell("board", 5, share=0.2)]
+        plain = _build([_run(rollup_rows=cells, individual_offered=5, live_answered=4)])
+        keyed = _build([_run(rollup_rows=cells, individual_offered=5, live_answered=4,
+                            keyed={"mc": 3})])
+        self.assertTrue(keyed["tier3_placeholder"]["placeholder"])
+        self.assertEqual(keyed["tier3_placeholder"]["rule_id"], "S5")
+        self.assertNotIn("S5", self.ids(keyed))
+        self.assertEqual(plain["quick"], keyed["quick"])
+        self.assertEqual(plain["next_steps"], keyed["next_steps"])
+        self.assertEqual(
+            set(keyed["detail"]["correctness"]),
+            {"status", "keyed_item_count", "types"},
+        )
+
+
+class NextStepsLoaderTests(LoaderFixture, unittest.TestCase):
+    """MCK-545 against the database fixture."""
+
+    def test_loaded_runs_supply_evidence_and_distinct_answers(self) -> None:
+        aspen = self._report(self.aspen)
+        # Aspen missed run B; run E has no recorded attendance.
+        self.assertEqual([s["rule_id"] for s in aspen["next_steps"]], ["S1"])
+        self.assertEqual(aspen["next_steps"][0]["evidence_refs"], ["r2:attendance"])
+
+        self.assertEqual(aspen["participation_rubric"]["answered"], 3)
+
+        self._answer(self.run_b, "item:q1", self.aspen, "catchup", "2026-12-04T16:00:00")
+        caught = self._report(self.aspen)
+        self.assertNotIn("S1", [s["rule_id"] for s in caught["next_steps"]])
+
+        birch = self._report(self.birch)
+        self.assertIn("S3", [s["rule_id"] for s in birch["next_steps"]])
+
 if __name__ == "__main__":
     unittest.main()

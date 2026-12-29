@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "max_steps": 3,
+  "rules": {
+    "S0": {
+      "tier": null,
+      "text": "Student has not attended live nor completed any catch up work to engage with the module material. Please contact your teacher as soon as possible to meet to discuss strategies for success."
+    },
+    "S1": {
+      "tier": 1,
+      "text": "Finish the catch-up questions for the class you missed ({questions}).",
+      "multiple": "Finish the catch-up questions for the classes you missed ({questions}).",
+      "no_questions": "Review the material for the class you missed.",
+      "multiple_no_questions": "Review the material for the classes you missed."
+    },
+    "S2": {
+      "tier": 2,
+      "text": "You answered {answered} of {offered} questions. Try the remaining {remaining} on the catch-up link."
+    },
+    "S3": {
+      "tier": 2,
+      "text": "You were in class but did not choose an answer in group work{skip_clause}. Next group question, choose an answer (or ask the teacher if you cannot).",
+      "skip_clause": ", so your group could not finish until the teacher skipped you"
+    },
+    "S5": {
+      "tier": 3,
+      "text": "Content feedback is not available yet.",
+      "placeholder": true
+    }
+  }
+}

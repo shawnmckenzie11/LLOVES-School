@@ -22,6 +22,13 @@
     body.staff-shell .wr-detail ul { margin: .35rem 0 0 1rem; padding: 0; }
     body.staff-shell .wr-pro-card { max-width: 32rem; margin: 1.5rem 0; padding: 1.25rem 1.5rem; }
     body.staff-shell .wr-pro-card h2 { margin-top: 0; }
+    body.staff-shell .wr-feedback-row td { padding: .5rem .8rem; }
+    body.staff-shell .wr-feedback h3 { font-size: 1rem; margin: 1rem 0 .35rem; }
+    body.staff-shell .wr-feedback ol { margin: .35rem 0 .5rem 1.25rem; padding: 0; }
+    body.staff-shell .wr-chips { display: grid; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); gap: .5rem; }
+    body.staff-shell .wr-chip { border: 1px solid var(--border, #ddd); border-radius: .35rem; padding: .5rem; font-size: .9em; }
+    body.staff-shell .wr-related { background: rgba(127, 127, 127, .08); }
+    body.staff-shell .wr-highlight { border: 2px solid var(--accent, #2457a6); background: rgba(36, 87, 166, .1); }
     @media print { .no-print { display: none; } }
   </style>
 </head>
@@ -161,6 +168,57 @@
                 {% endfor %}
               </ul>
               {% endif %}
+            </details>
+          </td>
+        </tr>
+        <tr class="wr-feedback-row" data-testid="weekly-feedback">
+          <td colspan="5">
+            <details class="wr-detail wr-feedback">
+              <summary>Next steps, learning skills and participation rubric</summary>
+              <h3>Next steps</h3>
+              {% if r.next_steps %}
+              <ol data-testid="next-steps">
+                {% for step in r.next_steps %}
+                <li data-rule="{{ step.rule_id }}">
+                  {{ step.text }}
+                  <span class="wr-muted">Evidence: {{ step.evidence|join('; ') }}</span>
+                </li>
+                {% endfor %}
+              </ol>
+              {% else %}
+              <p class="wr-muted">No next steps for this week.</p>
+              {% endif %}
+              <p class="wr-muted">{{ r.tier3_placeholder.text }}</p>
+
+              <h3>Learning skills</h3>
+              <p class="wr-muted">Related evidence from this report, based on Growing Success. This is not an assessment of learning skills.</p>
+              <div class="wr-chips" data-testid="learning-skills">
+                {% for skill in r.learning_skills %}
+                <span class="wr-chip{% if skill.related %} wr-related{% endif %}" data-related="{{ 'true' if skill.related else 'false' }}">
+                  <strong>{{ skill.skill }}</strong><br>{{ 'Related evidence' if skill.related else 'No related evidence' }}
+                </span>
+                {% endfor %}
+              </div>
+
+              <h3>ALC participation rubric</h3>
+              <p class="wr-muted">Individual answers, live and catch-up. Does not feed course marks.</p>
+              {% set pr = r.participation_rubric %}
+              {% if pr.highlighted %}
+              <p>{{ pr.answered }} of {{ pr.offered }} answered ({{ '%g'|format(pr.percent) }}%)</p>
+              {% elif r.status == 'insufficient_evidence' %}
+              <p class="wr-muted">Not enough evidence to highlight a band.</p>
+              {% elif r.status == 'not_engaged' %}
+              <p class="wr-muted">No participation band for this week.</p>
+              {% else %}
+              <p class="wr-muted">No individual participation to show for this week.</p>
+              {% endif %}
+              <div class="wr-chips" data-testid="participation-rubric">
+                {% for band in pr.bands %}
+                <span class="wr-chip{% if band.highlighted %} wr-highlight{% endif %}"{% if band.highlighted %} data-highlighted="true"{% endif %}>
+                  <strong>{{ band.label }}</strong><br>{{ band.range }}%{% if band.highlighted %}<br><strong>Current band</strong>{% endif %}
+                </span>
+                {% endfor %}
+              </div>
             </details>
           </td>
         </tr>
