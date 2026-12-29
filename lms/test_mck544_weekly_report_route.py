@@ -93,6 +93,22 @@ class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
         self.assertNotIn("Draft level", html)
         self.assertNotIn("(draft level)", html)
 
+    def test_owner_sees_next_steps_skills_and_rubric(self) -> None:
+        """MCK-545: the three sections render on the teacher page only."""
+        html = self.client.get(self.url()).get_data(as_text=True)
+        self.assertEqual(html.count('data-testid="weekly-feedback"'), 3)
+        self.assertEqual(html.count('data-testid="learning-skills"'), 3)
+        self.assertEqual(html.count('data-testid="participation-rubric"'), 3)
+        self.assertEqual(html.count('data-highlighted="true"'), 1)
+        for skill in ("Responsibility", "Organization", "Independent Work",
+                      "Collaboration", "Initiative", "Self-regulation"):
+            self.assertIn(skill, html)
+        self.assertIn("Does not feed course marks.", html)
+        self.assertIn('data-rule="S0"', html)
+        self.assertIn('data-rule="S3"', html)
+        self.assertIn("your group could not finish until the teacher skipped you", html)
+
+
     def test_page_is_one_server_render_with_no_client_fetch_or_storage(self) -> None:
         html = self.client.get(self.url()).get_data(as_text=True)
         for banned in ("fetch(", "XMLHttpRequest", "localStorage", "sessionStorage", "<script src"):
@@ -314,6 +330,8 @@ class WeeklyReportRouteTests(base.LoaderFixture, unittest.TestCase):
         """No raw answered/offered fallback; official 0 is a dash and 'not recorded'."""
         html = self.client.get(self.url()).get_data(as_text=True)
         body = html[html.find("<tbody>"):html.find("</tbody>")]
+        # MCK-545 adds a separate rubric section; this checks the summary rows.
+        body = re.sub(r'<tr class="wr-feedback-row".*?</tr>', "", body, flags=re.S)
         self.assertNotIn("/4 answered", html)
         self.assertNotIn("/3 answered", html)
         self.assertIsNone(

@@ -166,6 +166,52 @@ class SessionCodeUnitTests(unittest.TestCase):
         for fine in ("AB2C", "QR7K", "MXPW", "Z3RT", "HB2C", "GA2Y", "NQGR"):
             self.assertFalse(is_offensive_code(fine), fine)
 
+    def test_additional_blocked_fragments_are_offensive(self) -> None:
+        """MCK-127: additional fragments and their look-alike readings."""
+        for bad in ("FCUK", "NGGS", "NGGZ", "TRNY", "SPAZ", "GYP", "SKANK", "CUCK",
+                    "PERV", "SPUNK", "KUM", "KVM", "N66S", "5PAZ", "fcuk"):
+            with self.subTest(code=bad):
+                self.assertTrue(is_offensive_code(bad))
+
+    def test_embedded_blocked_words_are_repicked_at_every_length(self) -> None:
+        """MCK-127: substring filtering applies to every generated length."""
+        cases = {
+            4: ["FCUK"],
+            5: ["AFCUK", "FCUKA"],
+            6: ["XSKANK", "SKANKX", "AFCUKA"],
+            8: ["AAFCUKAA", "XXSKANKX"],
+        }
+        active = {4: 0, 5: SESSION_CODE_GROW_AT_ACTIVE[4], 6: SESSION_CODE_GROW_AT_ACTIVE[5],
+                  8: SESSION_CODE_GROW_AT_ACTIVE[5]}
+        for length, bad_codes in cases.items():
+            for bad in bad_codes:
+                with self.subTest(length=length, code=bad):
+                    self.assertEqual(len(bad), length)
+                    self.assertTrue(session_code_charset_ok(bad))
+                    good = "B" * (length - 1) + "2"
+                    self.assertFalse(is_offensive_code(good))
+                    tried: list[int] = []
+
+                    def make(n: int) -> str:
+                        """Block every shorter pick, then reject one pick at the target length."""
+                        tried.append(n)
+                        if length == 8 and tried.count(8) <= 1 and n == 6:
+                            return "AFCUKA"
+                        if sum(1 for t in tried if t == length) == 1:
+                            return bad
+                        return good
+
+                    seen: list[str] = []
+                    picked = pick_session_code(
+                        lambda c: seen.append(c) or False,
+                        active[length],
+                        generate=make,
+                    )
+                    self.assertEqual(picked, good)
+                    self.assertEqual(seen, [good])
+                    earlier = [6] * (2 * SESSION_CODE_TRIES_PER_LENGTH) if length == 8 else []
+                    self.assertEqual(tried, earlier + [length, length])
+
     def test_normalize_accepts_supported_lengths(self) -> None:
         self.assertEqual(normalize_live_access_code(" ab2c "), "AB2C")
         self.assertEqual(normalize_live_access_code("ab 2c"), "AB2C")
