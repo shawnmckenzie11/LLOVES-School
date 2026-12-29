@@ -707,15 +707,6 @@ def _run_module_slot(school: Any, class_id: int, run_key: str) -> tuple[str, str
     return str(row["live_module"] or "").strip().upper(), str(row["live_slot"] or "").strip().upper()
 
 
-def _clamp_official_participation(earned: float, offered: int) -> tuple[float, int]:
-    """Keep earned within ``0..offered`` for one official total."""
-    offered_n = max(0, int(offered))
-    earned_n = max(0.0, float(earned))
-    if offered_n > 0 and earned_n > offered_n:
-        earned_n = float(offered_n)
-    return earned_n, offered_n
-
-
 def _group_run_participation_totals(
     school: Any, class_id: int, run_key: str, student_id: int
 ) -> tuple[float, int]:
