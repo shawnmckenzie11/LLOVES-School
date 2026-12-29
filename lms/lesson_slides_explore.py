@@ -804,8 +804,6 @@ def run_report_participation_totals(
         ge, go = _group_run_participation_totals(school, cid, key, sid)
         earned = school._as_participation_count(float(earned) + ge)
         offered_n += int(go)
-        earned_n, offered_n = _clamp_official_participation(float(earned), offered_n)
-        return school._as_participation_count(earned_n), int(offered_n)
     return school._as_participation_count(earned), int(offered_n)
 
 
@@ -872,7 +870,6 @@ def live_chip_participation_totals(
         ge, go = _parse_tier1_parts(str(card.get("group_engagement") or "0/0"))
         earned += ge
         offered += go
-        return _clamp_official_participation(earned, offered)
     return earned, offered
 
 
@@ -1009,11 +1006,7 @@ def official_run_participation(
     )
     if report is not None:
         cell_delta = run_graded_cell_participation_delta(cells, qs, sid, credit_in_base=False)
-        earned = max(0.0, float(report[0]) + cell_delta)
-        offered = int(report[1])
-        if include_group:
-            earned, offered = _clamp_official_participation(earned, offered)
-        return earned, offered
+        return max(0.0, float(report[0]) + cell_delta), int(report[1])
     part_n = 0.0
     part_of = 0
     for q in qs:
@@ -1265,7 +1258,7 @@ def live_explore_payload(school: Any, session_id: int) -> dict[str, Any]:
         return hit[1]
     with school._lock:
         session = school.conn.execute(
-            "SELECT class_id FROM live_class_sessions WHERE id = ?", (sid,)
+            "SELECT class_id, run_key FROM live_class_sessions WHERE id = ?", (sid,)
         ).fetchone()
     if session is None:
         raise ExploreError("Session not found", 404)
@@ -1304,7 +1297,13 @@ def live_explore_payload(school: Any, session_id: int) -> dict[str, Any]:
                 score_of += 1
                 score_n += int(correct)
             cells.append({"participated": answer is not None, "correct": correct})
-        part_n, part_of = live_chip_participation_totals(school, cid, sid, student)
+        run_key = str(session["run_key"] or "").strip()
+        include_group = (
+            school.run_participation_include_group(cid, run_key) if run_key else True
+        )
+        part_n, part_of = live_chip_participation_totals(
+            school, cid, sid, student, include_group=include_group
+        )
         students.append(
             {
                 "student_id": student,

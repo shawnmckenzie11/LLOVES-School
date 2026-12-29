@@ -90,9 +90,10 @@ def resolved_class_group_counts(conn: sqlite3.Connection, class_id: int) -> bool
 def official_include_group_for_run(settings_json: Any) -> bool:
     """Whether official participation includes group for one ended run.
 
-    Missing stamp keeps legacy individual-only math.
+    A missing stamp keeps pre-MCK-232 math: the chip counted group credit.
+    Only an explicit ``group_counts: false`` stamp turns group off.
     """
     stamped = run_include_group(settings_json)
     if stamped is None:
-        return False
+        return True
     return bool(stamped)

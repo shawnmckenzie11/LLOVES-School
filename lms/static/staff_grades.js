@@ -102,11 +102,12 @@ async function refresh() {
  */
 function paint(data) {
   latest = data;
-  const groupCountsOn = data?.participation_group_counts !== false;
+  const groupCountsOn = data?.participation_group_filter_enabled !== false;
+  const classGroupCountsOn = data?.participation_group_counts !== false;
   const settingsLine = document.getElementById("ap-participation-settings-line");
   if (settingsLine instanceof HTMLElement) {
     const lessonUrl = `/staff/class/${classId}?tab=lesson-slides`;
-    const label = groupCountsOn
+    const label = classGroupCountsOn
       ? "Group work counts in participation."
       : "Group work does not count in participation.";
     settingsLine.innerHTML = `${label} <a href="${lessonUrl}">Change on Lesson Slides</a>`;

@@ -84,6 +84,24 @@ class ParticipationSettingsApiTests(unittest.TestCase):
         )
         self.assertEqual(extra.status_code, 400)
 
+
+    def test_group_filter_follows_unstamped_runs_not_class_switch(self) -> None:
+        teacher_id = int(self.school.get_user_by_email(LOCAL_DEV_SHAWN_EMAIL)["id"])
+        live = self.school.start_live_class_session(self.class_id, teacher_id)
+        run_key = str(live["run_key"])
+        self.school.end_live_class_session(int(live["id"]))
+        self.school.conn.execute(
+            "DELETE FROM participation_run_settings WHERE class_id = ? AND run_key = ?",
+            (self.class_id, run_key),
+        )
+        self.school.conn.commit()
+        self.school.set_class_participation_group_counts(
+            self.class_id, False, user_id=teacher_id
+        )
+        grid = self.school.participation_week_grid(self.class_id)
+        self.assertFalse(grid["participation_group_counts"])
+        self.assertTrue(grid["participation_group_filter_enabled"])
+
     def test_lesson_slides_page_has_switch(self) -> None:
         html = self.client.get(
             f"/staff/class/{self.class_id}?tab=lesson-slides"
@@ -92,34 +110,134 @@ class ParticipationSettingsApiTests(unittest.TestCase):
         self.assertIn("Show rules", html)
 
 
-class OfficialTotalsGoldenTests(Base):
-    """Ended runs without stamps keep individual-only official math."""
+class UnstampedLegacyGoldenTests(Base):
+    """Ended runs without stamps keep main-era chip math (group credit included)."""
 
-    def _official_snapshot(self) -> dict[str, tuple[float, int]]:
-        out: dict[str, tuple[float, int]] = {}
-        with self.school._lock:
-            runs = self.school.conn.execute(
+    def _strip_run_stamp(self, run_key: str) -> None:
+        self.school.conn.execute(
+            "DELETE FROM participation_run_settings WHERE class_id = ? AND run_key = ?",
+            (self.class_id, run_key),
+        )
+        self.school.conn.commit()
+
+    def _session_id(self, run_key: str) -> int:
+        row = self.school.conn.execute(
+            "SELECT id FROM live_class_sessions WHERE class_id = ? AND run_key = ? ORDER BY id DESC LIMIT 1",
+            (self.class_id, run_key),
+        ).fetchone()
+        return int(row["id"])
+
+    def _seed_group_activity(self, run_key: str, student_id: int) -> None:
+        """Group MC plus a ranking row stored as 2/1 (bonus within group cap)."""
+        session_id = self._session_id(run_key)
+        stamp = "2026-10-13T09:30:00"
+        self.school.record_engagement_event(
+            "item.offered",
+            session_id=session_id,
+            class_id=self.class_id,
+            item_ref="group-mc",
+            payload={"mode": "group"},
+        )
+        rows = (
+            ("item:group-mc", 1.0, 1, "group_mc"),
+            ("item:group-rank", 2.0, 1, "group_rank"),
+        )
+        for qkey, earned, possible, kind in rows:
+            self.school.conn.execute(
                 """
-                SELECT DISTINCT run_key FROM live_class_sessions
-                WHERE class_id = ? AND ended_at IS NOT NULL AND TRIM(ended_at) != ''
+                INSERT INTO group_engagement (
+                    class_id, run_key, question_key, student_id, earned, possible,
+                    source, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'live', ?)
                 """,
-                (self.class_id,),
-            ).fetchall()
-        for row in runs:
-            key = str(row["run_key"] or "").strip()
-            if not key:
-                continue
-            for sid in self.students:
-                out[f"{key}:{sid}"] = explore.official_run_participation(
-                    self.school, self.class_id, key, sid
-                )
-        return out
+                (self.class_id, run_key, qkey, student_id, earned, possible, stamp),
+            )
+            self.school.conn.execute(
+                """
+                INSERT INTO group_engagement_items (
+                    class_id, run_key, question_key, live_module, live_slot,
+                    item_json, prompt_kind, offered_at
+                ) VALUES (?, ?, ?, 'M1', 'C1', '{}', ?, ?)
+                """,
+                (self.class_id, run_key, qkey, kind, stamp),
+            )
+        self.school.conn.commit()
 
-    def test_migration_leaves_legacy_official_totals_unchanged(self) -> None:
-        self.run_class("M1", "C1", individual=2, group=0, answers={self.students[0]: 1})
-        before = self._official_snapshot()
+    def test_unstamped_run_matches_chip_explore_and_weekly(self) -> None:
+        from features import set_feature_override
+
+        set_feature_override(
+            self.school, int(self.teacher["id"]), "weekly_engagement_report", True
+        )
+        run_key = self.run_class(
+            "M1",
+            "C1",
+            individual=1,
+            group=1,
+            answers={self.students[0]: 1},
+            wipe=False,
+            ended_iso="2026-10-13T10:00:00",
+        )
+        sid = self.students[0]
+        self._seed_group_activity(run_key, sid)
+        self._strip_run_stamp(run_key)
+        self.school.set_class_participation_group_counts(
+            self.class_id, False, user_id=int(self.teacher["id"])
+        )
+        self.assertTrue(self.school.run_participation_include_group(self.class_id, run_key))
+
+        chip = explore.run_chip_participation_totals(self.school, self.class_id, run_key, sid)
+        self.assertIsNotNone(chip)
+        earned, offered = chip
+        self.assertGreaterEqual(float(earned), 2.0)
+        self.assertGreaterEqual(int(offered), 2)
+
+        official = explore.official_run_participation(self.school, self.class_id, run_key, sid)
+        self.assertEqual(official, chip)
+
+        payload = explore.explore_payload(self.school, self.class_id, run_key)
+        student = next(s for s in payload["students"] if s["student_id"] == sid)
+        self.assertEqual(float(student["participation"]["n"]), float(earned))
+        self.assertEqual(int(student["participation"]["of"]), int(offered))
+
+        from engagement_report_data import weekly_report_for_student
+
+        with self.app.app_context():
+            report = weekly_report_for_student(
+                self.school,
+                self.class_id,
+                sid,
+                week="2026-10-13",
+                enforce_plan=False,
+            )
+        self.assertIsNotNone(report)
+        per_run = report["detail"]["per_run"]
+        self.assertTrue(per_run)
+        run_row = per_run[0]
+        official_block = run_row["individual"]["official"]
+        self.assertEqual(float(official_block["answered"]), float(earned))
+        self.assertEqual(int(official_block["offered"]), int(offered))
+
+    def test_schema_boot_does_not_change_unstamped_totals(self) -> None:
+        run_key = self.run_class(
+            "M2",
+            "C1",
+            individual=1,
+            group=1,
+            answers={self.students[0]: 1},
+            wipe=False,
+            ended_iso="2026-10-14T10:00:00",
+        )
+        self._seed_group_activity(run_key, self.students[0])
+        self._strip_run_stamp(run_key)
+        sid = self.students[0]
+        before = explore.official_run_participation(
+            self.school, self.class_id, run_key, sid
+        )
         self.school._ensure_participation_class_settings_schema()
-        after = self._official_snapshot()
+        after = explore.official_run_participation(
+            self.school, self.class_id, run_key, sid
+        )
         self.assertEqual(before, after)
 
 

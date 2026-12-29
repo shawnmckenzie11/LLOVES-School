@@ -51500,6 +51500,30 @@ class SchoolDB(LovesDB):
         with self._lock:
             return resolved_class_group_counts(self.conn, int(class_id))
 
+
+
+    def participation_group_filter_enabled(self, class_id: int) -> bool:
+        """Whether the Participation tab Group slice should be selectable.
+
+        Follows each run's Start stamp: unstamped runs keep legacy group
+        credit; only all-stamped-OFF runs disable the filter.
+        """
+        cid = int(class_id)
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT DISTINCT run_key FROM live_class_sessions
+                WHERE class_id = ? AND TRIM(COALESCE(run_key, '')) != ''
+                """,
+                (cid,),
+            ).fetchall()
+        if not rows:
+            return True
+        for row in rows:
+            key = str(row["run_key"] or "").strip()
+            if self.run_participation_include_group(cid, key):
+                return True
+        return False
     def set_class_participation_group_counts(
         self, class_id: int, group_counts: bool, *, user_id: int | None
     ) -> bool:
@@ -51552,16 +51576,14 @@ class SchoolDB(LovesDB):
         return text or None
 
     def run_participation_include_group(self, class_id: int, run_key: str) -> bool:
-        """Official participation scope for one run (legacy runs are individual-only)."""
+        """Official participation scope for one run (no stamp = legacy chip with group)."""
         try:
             from participation_class_settings import official_include_group_for_run
         except ImportError:
             from lms.participation_class_settings import official_include_group_for_run
 
         raw = self.participation_run_settings_json(class_id, run_key)
-        if raw is None:
-            return False
-        return official_include_group_for_run(raw)
+        return official_include_group_for_run(raw if raw is not None else "")
 
     def _write_participation_run_stamp_unlocked(
         self, class_id: int, run_key: str, *, group_counts: bool
@@ -54982,6 +55004,13 @@ class SchoolDB(LovesDB):
             )
             self.conn.execute(
                 f"""
+                DELETE FROM participation_run_settings
+                WHERE class_id = ? AND run_key IN ({key_ph})
+                """,
+                key_params,
+            )
+            self.conn.execute(
+                f"""
                 DELETE FROM participation_answers
                 WHERE class_id = ? AND run_key IN ({key_ph})
                   AND source IN ('vote_bonus', 'win_bonus')
@@ -57147,6 +57176,7 @@ class SchoolDB(LovesDB):
             "participation_cell_changes",
             "participation_runs",
             "group_engagement",
+            "participation_run_settings",
         ):
             cur = self.conn.execute(
                 f"DELETE FROM {table} WHERE class_id = ? AND run_key = ?",
@@ -58347,6 +58377,23 @@ class SchoolDB(LovesDB):
                     ),
                 )
                 session_id = int(cur.lastrowid)
+                run_row = self.conn.execute(
+                    "SELECT run_key FROM live_class_sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                run_key = str(run_row["run_key"] or "").strip() if run_row else ""
+                if run_key:
+                    try:
+                        from participation_class_settings import resolved_class_group_counts
+                    except ImportError:
+                        from lms.participation_class_settings import (
+                            resolved_class_group_counts,
+                        )
+
+                    resolved = resolved_class_group_counts(self.conn, int(class_id))
+                    self._write_participation_run_stamp_unlocked(
+                        int(class_id), run_key, group_counts=resolved
+                    )
             except BaseException:
                 if self.conn.in_transaction:
                     self.conn.execute("ROLLBACK")
@@ -58423,20 +58470,6 @@ class SchoolDB(LovesDB):
         session_id = new_id
         session_row = self.get_live_session(session_id)
         assert session_row is not None
-        run_key = str(session_row.get("run_key") or "").strip()
-        if run_key:
-            try:
-                from participation_class_settings import resolved_class_group_counts
-            except ImportError:
-                from lms.participation_class_settings import resolved_class_group_counts
-
-            with self._lock:
-                resolved = resolved_class_group_counts(self.conn, int(class_id))
-                self._write_participation_run_stamp_unlocked(
-                    int(class_id), run_key, group_counts=resolved
-                )
-                if self.conn.in_transaction:
-                    self.conn.commit()
         # A reused id may carry another run's saved floor and tape.
         seq_floor = max(seq_floor, self.stored_seq_floor(session_id=session_id))
         self._purge_session_news(session_id)
@@ -62772,6 +62805,9 @@ class SchoolDB(LovesDB):
             ).items()
         }
         payload["participation_group_counts"] = self.class_participation_group_counts(
+            class_id
+        )
+        payload["participation_group_filter_enabled"] = self.participation_group_filter_enabled(
             class_id
         )
         payload["ok"] = True
