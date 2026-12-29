@@ -711,7 +711,7 @@ def _clamp_official_participation(earned: float, offered: int) -> tuple[float, i
     """Keep earned within ``0..offered`` for one official total."""
     offered_n = max(0, int(offered))
     earned_n = max(0.0, float(earned))
-    if offered_n >= 0 and earned_n > offered_n:
+    if offered_n > 0 and earned_n > offered_n:
         earned_n = float(offered_n)
     return earned_n, offered_n
 
@@ -804,8 +804,9 @@ def run_report_participation_totals(
         ge, go = _group_run_participation_totals(school, cid, key, sid)
         earned = school._as_participation_count(float(earned) + ge)
         offered_n += int(go)
-    earned_n, offered_n = _clamp_official_participation(float(earned), offered_n)
-    return school._as_participation_count(earned_n), int(offered_n)
+        earned_n, offered_n = _clamp_official_participation(float(earned), offered_n)
+        return school._as_participation_count(earned_n), int(offered_n)
+    return school._as_participation_count(earned), int(offered_n)
 
 
 def _parse_tier1_parts(text: str) -> tuple[float, int]:
@@ -871,7 +872,8 @@ def live_chip_participation_totals(
         ge, go = _parse_tier1_parts(str(card.get("group_engagement") or "0/0"))
         earned += ge
         offered += go
-    return _clamp_official_participation(earned, offered)
+        return _clamp_official_participation(earned, offered)
+    return earned, offered
 
 
 def run_chip_participation_totals(
@@ -1000,19 +1002,18 @@ def official_run_participation(
     if chip_totals is not None:
         earned, offered = chip_totals
         cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
-        earned_n, offered_n = _clamp_official_participation(
-            max(0.0, float(earned) + cell_delta), int(offered)
-        )
-        return earned_n, offered_n
+        # Vote bonuses can push earned above the tier-1 offered count; match the chip.
+        return max(0.0, float(earned) + cell_delta), int(offered)
     report = run_report_participation_totals(
         school, class_id, run_key, sid, include_group=include_group
     )
     if report is not None:
         cell_delta = run_graded_cell_participation_delta(cells, qs, sid, credit_in_base=False)
-        earned_n, offered_n = _clamp_official_participation(
-            max(0.0, float(report[0]) + cell_delta), int(report[1])
-        )
-        return earned_n, offered_n
+        earned = max(0.0, float(report[0]) + cell_delta)
+        offered = int(report[1])
+        if include_group:
+            earned, offered = _clamp_official_participation(earned, offered)
+        return earned, offered
     part_n = 0.0
     part_of = 0
     for q in qs:

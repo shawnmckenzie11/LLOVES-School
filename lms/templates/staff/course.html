@@ -1113,18 +1113,22 @@
           <span class="hint compact" id="ls-participation-setting-status" role="status" aria-live="polite" hidden></span>
         </div>
         <p class="hint compact">Group multiple choice, numeric, poll, ranking, and Show Your Work boards can count when this is on.</p>
-        <details class="ls-participation-rules">
-          <summary>Show rules — 3 group question types</summary>
+        <div class="ls-participation-rules">
+          <button type="button" class="ap-mod-pill ls-participation-rules-toggle" id="ls-participation-rules-toggle" aria-expanded="false" aria-controls="ls-participation-rules-panel">
+            Show rules — 3 group question types
+          </button>
+          <div id="ls-participation-rules-panel" class="ls-participation-rules-panel" hidden>
           <table class="ls-participation-rules-table">
             <thead><tr><th>Group question</th><th>Counts when</th><th>Points</th></tr></thead>
             <tbody>
               <tr><td>Multiple choice, numeric, poll</td><td>Your team sends; you were present</td><td>1 each</td></tr>
-              <tr><td>Ranking</td><td>Team sends; all correct without Check our ranking</td><td>2/1 shown</td></tr>
+              <tr><td>Group ranking</td><td>Team sends; all correct without Check our ranking</td><td>2/1 shown</td></tr>
               <tr><td>Show Your Work board</td><td>You add ink, text, or an equation on a live board</td><td>1 each</td></tr>
             </tbody>
           </table>
           <p class="hint compact">Skipped = 0/1 · Catch-up max 1/1 · Manual +1 always counts.</p>
-        </details>
+          </div>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="ls-run-table" id="ls-run-table">

@@ -594,8 +594,21 @@ function bindParticipationGroupCounts() {
   });
 }
 
+/** Toggle the read-only group rules panel. */
+function bindParticipationRules() {
+  const btn = document.getElementById("ls-participation-rules-toggle");
+  const panel = document.getElementById("ls-participation-rules-panel");
+  if (!(btn instanceof HTMLButtonElement) || !(panel instanceof HTMLElement)) return;
+  btn.addEventListener("click", () => {
+    const open = btn.getAttribute("aria-expanded") === "true";
+    btn.setAttribute("aria-expanded", open ? "false" : "true");
+    panel.hidden = open;
+  });
+}
+
 if (root && classId) {
   bindAutoCloseDays();
   bindParticipationGroupCounts();
+  bindParticipationRules();
   loadTable().catch(() => {});
 }
