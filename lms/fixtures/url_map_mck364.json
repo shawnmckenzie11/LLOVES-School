@@ -485,6 +485,14 @@
       "api_lesson_slides_catchup_auto_close"
     ],
     [
+      "/api/classes/<int:class_id>/lesson-slides/participation-group-counts",
+      [
+        "OPTIONS",
+        "POST"
+      ],
+      "api_lesson_slides_participation_group_counts"
+    ],
+    [
       "/api/classes/<int:class_id>/lesson-slides/entries/delete",
       [
         "OPTIONS",
