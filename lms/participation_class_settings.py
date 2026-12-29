@@ -87,13 +87,9 @@ def resolved_class_group_counts(conn: sqlite3.Connection, class_id: int) -> bool
     return bool(int(row["group_counts"] or 0))
 
 
-def official_include_group_for_run(settings_json: Any) -> bool:
-    """Whether official participation includes group for one ended run.
-
-    A missing stamp keeps pre-MCK-232 math: the chip counted group credit.
-    Only an explicit ``group_counts: false`` stamp turns group off.
-    """
-    stamped = run_include_group(settings_json)
-    if stamped is None:
-        return True
-    return bool(stamped)
+def official_include_group_for_run(settings_json: Any) -> bool | None:
+    """Tri-state group scope from a run stamp, or ``None`` when unstamped (legacy)."""
+    text = str(settings_json or "").strip()
+    if not text:
+        return None
+    return run_include_group(settings_json)

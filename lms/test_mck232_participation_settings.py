@@ -184,7 +184,7 @@ class UnstampedLegacyGoldenTests(Base):
         self.school.set_class_participation_group_counts(
             self.class_id, False, user_id=int(self.teacher["id"])
         )
-        self.assertTrue(self.school.run_participation_include_group(self.class_id, run_key))
+        self.assertIsNone(self.school.run_participation_include_group(self.class_id, run_key))
 
         chip = explore.run_chip_participation_totals(self.school, self.class_id, run_key, sid)
         self.assertIsNotNone(chip)
@@ -217,6 +217,71 @@ class UnstampedLegacyGoldenTests(Base):
         official_block = run_row["individual"]["official"]
         self.assertEqual(float(official_block["answered"]), float(earned))
         self.assertEqual(int(official_block["offered"]), int(offered))
+
+
+    def test_unstamped_wiped_session_counts_individual_only(self) -> None:
+        """Legacy run with no live session row: report path stays individual-only."""
+        import json
+
+        run_key = "run-wiped-legacy"
+        sid = self.students[0]
+        at = "2026-10-13T10:00:00"
+        c = self.school.conn
+        c.execute(
+            "INSERT INTO participation_runs (class_id, run_key, is_real, auto_is_real, discarded) "
+            "VALUES (?, ?, 1, 1, 0)",
+            (self.class_id, run_key),
+        )
+        for qkey in ("item:o1", "item:o2"):
+            c.execute(
+                """
+                INSERT INTO participation_items (
+                    class_id, run_key, live_module, live_slot, question_key,
+                    item_json, prompt_kind, offered_at
+                ) VALUES (?, ?, 'M1', 'C1', ?, ?, 'mc', ?)
+                """,
+                (self.class_id, run_key, qkey, json.dumps({"key": "B"}), at),
+            )
+            c.execute(
+                """
+                INSERT INTO participation_answers (
+                    class_id, run_key, live_module, question_key, student_id,
+                    source, answer_json, answered_at
+                ) VALUES (?, ?, 'M1', ?, ?, 'live', '{}', ?)
+                """,
+                (self.class_id, run_key, qkey, sid, at),
+            )
+        c.execute(
+            """
+            INSERT INTO group_engagement (
+                class_id, run_key, question_key, student_id, earned, possible,
+                source, recorded_at
+            ) VALUES (?, ?, 'item:group-mc', ?, 1, 1, 'live', ?)
+            """,
+            (self.class_id, run_key, sid, at),
+        )
+        c.execute(
+            """
+            INSERT INTO group_engagement_items (
+                class_id, run_key, question_key, live_module, live_slot,
+                item_json, prompt_kind, offered_at
+            ) VALUES (?, ?, 'item:group-mc', 'M1', 'C1', '{}', 'group_mc', ?)
+            """,
+            (self.class_id, run_key, at),
+        )
+        c.commit()
+        self.school.set_class_participation_group_counts(
+            self.class_id, False, user_id=int(self.teacher["id"])
+        )
+        self.assertIsNone(self.school.run_participation_include_group(self.class_id, run_key))
+        self.assertIsNone(explore.run_chip_participation_totals(self.school, self.class_id, run_key, sid))
+
+        official = explore.official_run_participation(self.school, self.class_id, run_key, sid)
+        self.assertEqual(official, (2.0, 2))
+        report = explore.run_report_participation_totals(
+            self.school, self.class_id, run_key, sid, include_group=False
+        )
+        self.assertEqual(official, report)
 
     def test_schema_boot_does_not_change_unstamped_totals(self) -> None:
         run_key = self.run_class(

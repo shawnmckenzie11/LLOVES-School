@@ -51521,7 +51521,7 @@ class SchoolDB(LovesDB):
             return True
         for row in rows:
             key = str(row["run_key"] or "").strip()
-            if self.run_participation_include_group(cid, key):
+            if self.run_participation_include_group(cid, key) is not False:
                 return True
         return False
     def set_class_participation_group_counts(
@@ -51575,15 +51575,17 @@ class SchoolDB(LovesDB):
         text = str(row["settings_json"] or "").strip()
         return text or None
 
-    def run_participation_include_group(self, class_id: int, run_key: str) -> bool:
-        """Official participation scope for one run (no stamp = legacy chip with group)."""
+    def run_participation_include_group(self, class_id: int, run_key: str) -> bool | None:
+        """Official participation scope: ``None`` unstamped, else the Start stamp."""
         try:
             from participation_class_settings import official_include_group_for_run
         except ImportError:
             from lms.participation_class_settings import official_include_group_for_run
 
         raw = self.participation_run_settings_json(class_id, run_key)
-        return official_include_group_for_run(raw if raw is not None else "")
+        if raw is None:
+            return None
+        return official_include_group_for_run(raw)
 
     def _write_participation_run_stamp_unlocked(
         self, class_id: int, run_key: str, *, group_counts: bool
