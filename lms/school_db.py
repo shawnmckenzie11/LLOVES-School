@@ -3023,6 +3023,7 @@ class LovesDB:
             self._ensure_live_session_identity_schema()
             self._ensure_test_live_class_schema()
             self._ensure_catchup_auto_close_schema()
+            self._ensure_participation_class_settings_schema()
             self._ensure_catchup_closed_at()
             self._ensure_live_item_schema()
             self._ensure_group_engagement_schema()
@@ -6045,6 +6046,15 @@ class LovesDB:
             )
             """
         )
+
+    def _ensure_participation_class_settings_schema(self) -> None:
+        """Per-class group participation switch and per-run Start stamps (MCK-232)."""
+        try:
+            from participation_class_settings import ensure_schema
+        except ImportError:
+            from lms.participation_class_settings import ensure_schema
+
+        ensure_schema(self.conn)
         cols = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(catchup_links)")
         }
@@ -9489,6 +9499,8 @@ class LovesDB:
             "catchup_pin_failures",
             "catchup_pin_unlocks",
             "class_catchup_settings",
+            "class_participation_settings",
+            "participation_run_settings",
             "live_board_assignments",
             "lesson_slide_decks",
             "lesson_slides_latest",
@@ -51478,6 +51490,108 @@ class SchoolDB(LovesDB):
                 self.conn.commit()
         return parsed
 
+    def class_participation_group_counts(self, class_id: int) -> bool:
+        """Whether new runs should count group work (default ON when no row)."""
+        try:
+            from participation_class_settings import resolved_class_group_counts
+        except ImportError:
+            from lms.participation_class_settings import resolved_class_group_counts
+
+        with self._lock:
+            return resolved_class_group_counts(self.conn, int(class_id))
+
+    def set_class_participation_group_counts(
+        self, class_id: int, group_counts: bool, *, user_id: int | None
+    ) -> bool:
+        """Save the class group-participation switch for runs that start later."""
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT revision FROM class_participation_settings WHERE class_id = ?",
+                (int(class_id),),
+            ).fetchone()
+            revision = int(cur["revision"] or 0) + 1 if cur is not None else 1
+            self.conn.execute(
+                """
+                INSERT INTO class_participation_settings (
+                    class_id, group_counts, updated_by, updated_at, revision
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(class_id) DO UPDATE SET
+                    group_counts = excluded.group_counts,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at,
+                    revision = excluded.revision
+                """,
+                (
+                    int(class_id),
+                    1 if group_counts else 0,
+                    int(user_id) if user_id is not None else None,
+                    _now(),
+                    revision,
+                ),
+            )
+            if self.conn.in_transaction:
+                self.conn.commit()
+        return bool(group_counts)
+
+    def participation_run_settings_json(self, class_id: int, run_key: str) -> str | None:
+        """Stored Start stamp for one run, or ``None`` for legacy math."""
+        key = str(run_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT settings_json FROM participation_run_settings
+                WHERE class_id = ? AND run_key = ?
+                """,
+                (int(class_id), key),
+            ).fetchone()
+        if row is None:
+            return None
+        text = str(row["settings_json"] or "").strip()
+        return text or None
+
+    def run_participation_include_group(self, class_id: int, run_key: str) -> bool:
+        """Official participation scope for one run (legacy runs are individual-only)."""
+        try:
+            from participation_class_settings import official_include_group_for_run
+        except ImportError:
+            from lms.participation_class_settings import official_include_group_for_run
+
+        raw = self.participation_run_settings_json(class_id, run_key)
+        if raw is None:
+            return False
+        return official_include_group_for_run(raw)
+
+    def _write_participation_run_stamp_unlocked(
+        self, class_id: int, run_key: str, *, group_counts: bool
+    ) -> None:
+        """Insert the Start stamp once per ``run_key``. Caller holds the lock."""
+        try:
+            from participation_class_settings import encode_run_stamp
+        except ImportError:
+            from lms.participation_class_settings import encode_run_stamp
+
+        key = str(run_key or "").strip()
+        if not key:
+            return
+        existing = self.conn.execute(
+            """
+            SELECT 1 FROM participation_run_settings
+            WHERE class_id = ? AND run_key = ?
+            """,
+            (int(class_id), key),
+        ).fetchone()
+        if existing is not None:
+            return
+        self.conn.execute(
+            """
+            INSERT INTO participation_run_settings (class_id, run_key, settings_json, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (int(class_id), key, encode_run_stamp(group_counts=bool(group_counts)), _now()),
+        )
+
     def set_lesson_slides_catchup_open(
         self,
         class_id: int,
@@ -58309,6 +58423,20 @@ class SchoolDB(LovesDB):
         session_id = new_id
         session_row = self.get_live_session(session_id)
         assert session_row is not None
+        run_key = str(session_row.get("run_key") or "").strip()
+        if run_key:
+            try:
+                from participation_class_settings import resolved_class_group_counts
+            except ImportError:
+                from lms.participation_class_settings import resolved_class_group_counts
+
+            with self._lock:
+                resolved = resolved_class_group_counts(self.conn, int(class_id))
+                self._write_participation_run_stamp_unlocked(
+                    int(class_id), run_key, group_counts=resolved
+                )
+                if self.conn.in_transaction:
+                    self.conn.commit()
         # A reused id may carry another run's saved floor and tape.
         seq_floor = max(seq_floor, self.stored_seq_floor(session_id=session_id))
         self._purge_session_news(session_id)
@@ -62643,6 +62771,9 @@ class SchoolDB(LovesDB):
                 class_id, omit_empty=True
             ).items()
         }
+        payload["participation_group_counts"] = self.class_participation_group_counts(
+            class_id
+        )
         payload["ok"] = True
         return payload
 

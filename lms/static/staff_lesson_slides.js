@@ -436,6 +436,60 @@ function paintAutoCloseDays(days) {
 }
 
 /**
+ * Paint the group participation switch from the table payload.
+ * @param {boolean} enabled
+ * @returns {void}
+ */
+function paintParticipationGroupCounts(enabled) {
+  const input = document.getElementById("ls-participation-group-counts");
+  if (!(input instanceof HTMLInputElement)) return;
+  input.checked = Boolean(enabled);
+}
+
+/**
+ * Save whether group work counts in official participation.
+ * @param {HTMLInputElement} input
+ * @returns {Promise<void>}
+ */
+async function saveParticipationGroupCounts(input) {
+  const status = document.getElementById("ls-participation-setting-status");
+  const wanted = Boolean(input.checked);
+  const revert = !wanted;
+  if (status) {
+    status.hidden = false;
+    status.classList.remove("error");
+    status.textContent = "Saving…";
+  }
+  try {
+    const res = await fetch(`/api/classes/${classId}/lesson-slides/participation-group-counts`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_counts: wanted }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      input.checked = revert;
+      if (status) {
+        status.classList.add("error");
+        status.textContent = String(data.error || "Could not save.");
+      }
+      return;
+    }
+    input.checked = Boolean(data.group_counts);
+    if (status) {
+      status.textContent = "Saved — applies to classes you start from now on";
+    }
+  } catch {
+    input.checked = revert;
+    if (status) {
+      status.classList.add("error");
+      status.textContent = "Could not save.";
+    }
+  }
+}
+
+/**
  * Save the auto-close setting. Existing classes keep their window.
  * @param {HTMLInputElement} input
  * @returns {Promise<void>}
@@ -501,6 +555,7 @@ async function loadTable() {
     }
     tableRows = Array.isArray(data.rows) ? data.rows : [];
     paintAutoCloseDays(data.catchup_auto_close_days);
+    paintParticipationGroupCounts(data.participation_group_counts !== false);
     if (status) status.hidden = true;
     paintTable();
   } catch {
@@ -530,7 +585,17 @@ function bindAutoCloseDays() {
   });
 }
 
+/** Wire autosave for the group participation switch. */
+function bindParticipationGroupCounts() {
+  const input = document.getElementById("ls-participation-group-counts");
+  if (!(input instanceof HTMLInputElement)) return;
+  input.addEventListener("change", () => {
+    saveParticipationGroupCounts(input).catch(() => {});
+  });
+}
+
 if (root && classId) {
   bindAutoCloseDays();
+  bindParticipationGroupCounts();
   loadTable().catch(() => {});
 }

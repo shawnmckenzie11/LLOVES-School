@@ -7493,6 +7493,34 @@ def register_live(app, school, shared):
         return response
 
     @bp.route(
+        "/api/classes/<int:class_id>/lesson-slides/participation-group-counts",
+        methods=["POST"],
+    )
+    @login_required
+    def api_lesson_slides_participation_group_counts(class_id: int):
+        """Save whether group questions count in official participation."""
+        denied = _require_class_staff(class_id)
+        if denied:
+            return denied
+        user = current_user()
+        if user is None or not school.teacher_owns_class(int(user["id"]), class_id):
+            return jsonify({"ok": False, "error": "Forbidden."}), 403
+        body = request.get_json(silent=True) or {}
+        if set(body.keys()) - {"group_counts"}:
+            return jsonify({"ok": False, "error": "Unknown field."}), 400
+        if "group_counts" not in body:
+            return jsonify({"ok": False, "error": "Missing group_counts."}), 400
+        raw = body.get("group_counts")
+        if not isinstance(raw, bool):
+            return jsonify({"ok": False, "error": "group_counts must be true or false."}), 400
+        saved = school.set_class_participation_group_counts(
+            class_id, bool(raw), user_id=int(user["id"])
+        )
+        response = jsonify({"ok": True, "group_counts": saved})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @bp.route(
         "/api/classes/<int:class_id>/lesson-slides/catchup-auto-close",
         methods=["POST"],
     )
