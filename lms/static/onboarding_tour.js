@@ -29,11 +29,6 @@ export const PAGES = {
       copy: "<b>Find questions.</b> Open the <b>Question Bank</b> to browse ready-made questions and polls.",
     },
     {
-      id: "test_toggle",
-      selector: '[aria-label="Test or Live class"]',
-      copy: "Switch to <b>Test</b> so this run doesn't go in your gradebook.",
-    },
-    {
       id: "run_live",
       selector: "a.course-action-live",
       text: "Run Live Class",
@@ -91,7 +86,6 @@ const STATUSES = ["active", "paused", "skipped", "done"];
 const HREF_KEYS = {
   set_class: "tourDashboard",
   question_bank: "tourNav",
-  test_toggle: "tourDashboard",
   run_live: "tourDashboard",
   publish: "tourLiveHref",
   watch_answers: "tourLiveHref",
@@ -110,31 +104,11 @@ export function tourKey(userId) {
 }
 
 /**
- * Whether this live run was chosen as Test.
- *
- * TODO(MCK-269): Test/Live is chosen at the date step. The page passes
- * that field through as ``data-tour-run-type``. Until the field exists the
- * value is empty and the live-class spotlight still runs. An explicit Live
- * value skips those steps.
- *
- * @param {string|null|undefined} value
- * @returns {boolean|null} true when Test, false when Live, null when unknown
- */
-export function liveRunIsTest(value) {
-  const raw = String(value || "").trim().toLowerCase();
-  if (raw === "test") return true;
-  if (raw === "live") return false;
-  return null;
-}
-
-/**
- * Steps for one page. An explicit Live run has no live-class spotlight.
+ * Steps for one page.
  * @param {string} page
- * @param {string} [runType]
  * @returns {TourStep[]}
  */
-export function stepsFor(page, runType) {
-  if (page === "live" && liveRunIsTest(runType) === false) return [];
+export function stepsFor(page) {
   return (PAGES[page] || []).slice();
 }
 
@@ -177,7 +151,6 @@ export function blankState(over = {}) {
     focus: over.focus || "",
     done: { ...(over.done || {}) },
     checklist,
-    liveTest: over.liveTest || null,
   };
 }
 
@@ -212,7 +185,6 @@ export function readTour(storage, userId) {
         hidden: Boolean(checklist.hidden),
         toast: Boolean(checklist.toast),
       },
-      liveTest: data.liveTest && typeof data.liveTest === "object" ? data.liveTest : null,
     });
   }
   if (data.status === "done" || data.status === "skipped") {
@@ -246,7 +218,6 @@ export function writeTour(storage, userId, state) {
       hidden: Boolean(checklist.hidden),
       toast: Boolean(checklist.toast),
     },
-    liveTest: state.liveTest || null,
   };
   try {
     storage.setItem(tourKey(userId), JSON.stringify(payload));
@@ -408,7 +379,7 @@ export function planSpotlight(args) {
     const loc = locate(args.focus);
     if (loc) return { mode: "step", id: args.focus, n: loc.index + 1, total: loc.total };
   }
-  const steps = stepsFor(args.page, args.runType);
+  const steps = stepsFor(args.page);
   if (!steps.length) return { mode: "off" };
   const first = steps[0];
   if (!done[first.id] && controls[first.id] === "absent" && args.noCourseCard && args.page === "dashboard") {
@@ -744,7 +715,7 @@ export function initTour(env) {
       opened = "";
       return opened;
     }
-    const wanted = new Set(stepsFor(page, body.dataset.tourRunType).map((step) => step.id));
+    const wanted = new Set(stepsFor(page).map((step) => step.id));
     if (state.focus) wanted.add(state.focus);
     const controls = {};
     const els = {};
@@ -758,7 +729,6 @@ export function initTour(env) {
     const noCourseCard = !(doc.querySelector && doc.querySelector(".course-card"));
     let plan = planSpotlight({
       page,
-      runType: body.dataset.tourRunType,
       done: state.done,
       controls,
       focus: state.focus,
@@ -773,7 +743,6 @@ export function initTour(env) {
       }
       plan = planSpotlight({
         page,
-        runType: body.dataset.tourRunType,
         done: state.done,
         controls,
         focus: "",

@@ -135,7 +135,6 @@ from local_test_login import (  # noqa: E402
     enforce_local_test_login,
     register_local_test_login,
 )
-from onboarding_tour import tour_run_type  # noqa: E402
 from school_db import (  # noqa: E402
     stamp_parts_text,
     STAFF_2FA_MODE_LABELS,
