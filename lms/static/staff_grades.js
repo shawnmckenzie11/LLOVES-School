@@ -106,7 +106,7 @@ function paint(data) {
   const settingsLine = document.getElementById("ap-participation-settings-line");
   if (settingsLine instanceof HTMLElement) {
     const lessonUrl = `/staff/class/${classId}?tab=lesson-slides`;
-  const label = groupCountsOn
+    const label = groupCountsOn
       ? "Group work counts in participation."
       : "Group work does not count in participation.";
     settingsLine.innerHTML = `${label} <a href="${lessonUrl}">Change on Lesson Slides</a>`;
