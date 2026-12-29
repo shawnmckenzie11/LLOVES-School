@@ -707,8 +707,24 @@ def _run_module_slot(school: Any, class_id: int, run_key: str) -> tuple[str, str
     return str(row["live_module"] or "").strip().upper(), str(row["live_slot"] or "").strip().upper()
 
 
-def run_report_participation_totals(
+def _group_run_participation_totals(
     school: Any, class_id: int, run_key: str, student_id: int
+) -> tuple[float, int]:
+    """Persisted group engagement totals for one student on one run."""
+    fracs = school.group_engagement_fractions(
+        int(class_id), run_key=str(run_key), omit_empty=False
+    )
+    text = fracs.get(int(student_id), "0/0")
+    return _parse_tier1_parts(str(text))
+
+
+def run_report_participation_totals(
+    school: Any,
+    class_id: int,
+    run_key: str,
+    student_id: int,
+    *,
+    include_group: bool | None = None,
 ) -> tuple[float | int, int] | None:
     """Weekly-report-style participation for one run (bonuses included).
 
@@ -730,6 +746,9 @@ def run_report_participation_totals(
         return None
     cid = int(class_id)
     sid = int(student_id)
+    if include_group is None:
+        stamp = school.run_participation_include_group(cid, key)
+        include_group = stamp is True
     session_ids = _live_session_ids_for_run(school, cid, key)
     offered = school.participation_run_offered(
         cid, key, include_individual=True, include_group=False
@@ -772,7 +791,12 @@ def run_report_participation_totals(
     # Per-run Explore matches the in-class chip: individual engagement and vote
     # bonuses only, not course-column board poll credit (see module card).
     earned = school._as_participation_count(total)
-    return earned, int(offered)
+    offered_n = int(offered)
+    if include_group:
+        ge, go = _group_run_participation_totals(school, cid, key, sid)
+        earned = school._as_participation_count(float(earned) + ge)
+        offered_n += int(go)
+    return school._as_participation_count(earned), int(offered_n)
 
 
 def _parse_tier1_parts(text: str) -> tuple[float, int]:
@@ -814,7 +838,12 @@ def _live_session_ids_for_run(school: Any, class_id: int, run_key: str) -> list[
 
 
 def live_chip_participation_totals(
-    school: Any, class_id: int, live_session_id: int, student_id: int
+    school: Any,
+    class_id: int,
+    live_session_id: int,
+    student_id: int,
+    *,
+    include_group: bool = True,
 ) -> tuple[float, int]:
     """In-class chip for one student on one live session: individual plus group.
 
@@ -829,7 +858,7 @@ def live_chip_participation_totals(
     """
     card = school._live_student_card(int(class_id), int(live_session_id), int(student_id))
     earned, offered = _parse_tier1_parts(str(card.get("tier1") or "0/0"))
-    if card.get("group_activity"):
+    if include_group and card.get("group_activity"):
         ge, go = _parse_tier1_parts(str(card.get("group_engagement") or "0/0"))
         earned += ge
         offered += go
@@ -861,9 +890,13 @@ def run_chip_participation_totals(
         return None
     sid = int(student_id)
     cid = int(class_id)
+    stamp = school.run_participation_include_group(cid, str(run_key))
+    include_group_chip = stamp is not False
     best: tuple[float, int] | None = None
     for live_session_id in session_ids:
-        earned, offered = live_chip_participation_totals(school, cid, live_session_id, sid)
+        earned, offered = live_chip_participation_totals(
+            school, cid, live_session_id, sid, include_group=include_group_chip
+        )
         if best is None or offered > best[1] or (offered == best[1] and earned > best[0]):
             best = (earned, offered)
     return best if best is not None else (0.0, 0)
@@ -954,12 +987,16 @@ def official_run_participation(
         cells = read_run_cells(
             school, class_id, run_key, student_ids=[sid], questions=qs
         )
+    stamp = school.run_participation_include_group(int(class_id), str(run_key))
     chip_totals = run_chip_participation_totals(school, class_id, run_key, sid)
     if chip_totals is not None:
         earned, offered = chip_totals
         cell_delta = run_graded_cell_participation_delta(cells, qs, sid)
+        # Vote bonuses can push earned above the tier-1 offered count; match the chip.
         return max(0.0, float(earned) + cell_delta), int(offered)
-    report = run_report_participation_totals(school, class_id, run_key, sid)
+    report = run_report_participation_totals(
+        school, class_id, run_key, sid, include_group=stamp is True
+    )
     if report is not None:
         cell_delta = run_graded_cell_participation_delta(cells, qs, sid, credit_in_base=False)
         return max(0.0, float(report[0]) + cell_delta), int(report[1])
@@ -1214,7 +1251,7 @@ def live_explore_payload(school: Any, session_id: int) -> dict[str, Any]:
         return hit[1]
     with school._lock:
         session = school.conn.execute(
-            "SELECT class_id FROM live_class_sessions WHERE id = ?", (sid,)
+            "SELECT class_id, run_key FROM live_class_sessions WHERE id = ?", (sid,)
         ).fetchone()
     if session is None:
         raise ExploreError("Session not found", 404)
@@ -1253,7 +1290,14 @@ def live_explore_payload(school: Any, session_id: int) -> dict[str, Any]:
                 score_of += 1
                 score_n += int(correct)
             cells.append({"participated": answer is not None, "correct": correct})
-        part_n, part_of = live_chip_participation_totals(school, cid, sid, student)
+        run_key = str(session["run_key"] or "").strip()
+        stamp = (
+            school.run_participation_include_group(cid, run_key) if run_key else None
+        )
+        include_group = stamp is not False if run_key else True
+        part_n, part_of = live_chip_participation_totals(
+            school, cid, sid, student, include_group=include_group
+        )
         students.append(
             {
                 "student_id": student,

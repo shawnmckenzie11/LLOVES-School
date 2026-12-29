@@ -1102,6 +1102,33 @@
         <span class="hint compact" id="ls-catchup-days-status" hidden></span>
       </form>
       <p class="hint compact">Counted from when the live class ended. Classes that already ended keep their current window. Closing catch-up blocks access and keeps student answers.</p>
+      <div class="ls-participation-setting" id="ls-participation-setting">
+        <div class="ls-participation-switch-row">
+          <label class="ls-switch" for="ls-participation-group-counts">
+            <input type="checkbox" id="ls-participation-group-counts" name="group_counts" checked>
+            <span class="ls-switch-ui" aria-hidden="true"></span>
+            <span class="ls-switch-label">Count group work in participation</span>
+          </label>
+          <span class="hint compact" id="ls-participation-setting-status" role="status" aria-live="polite" hidden></span>
+        </div>
+        <p class="hint compact">Group multiple choice, numeric, poll, ranking, and Show Your Work boards can count when this is on.</p>
+        <div class="ls-participation-rules">
+          <button type="button" class="ap-mod-pill ls-participation-rules-toggle" id="ls-participation-rules-toggle" aria-expanded="false" aria-controls="ls-participation-rules-panel">
+            Show rules — 3 group question types
+          </button>
+          <div id="ls-participation-rules-panel" class="ls-participation-rules-panel" hidden>
+          <table class="ls-participation-rules-table">
+            <thead><tr><th>Group question</th><th>Counts when</th><th>Points</th></tr></thead>
+            <tbody>
+              <tr><td>Multiple choice, numeric, poll</td><td>Your team sends; you were present</td><td>1 each</td></tr>
+              <tr><td>Group ranking</td><td>Team sends; all correct without Check our ranking</td><td>2/1 shown</td></tr>
+              <tr><td>Show Your Work board</td><td>You add ink, text, or an equation on a live board</td><td>1 each</td></tr>
+            </tbody>
+          </table>
+          <p class="hint compact">Skipped = 0/1 · Catch-up max 1/1 · Manual +1 always counts.</p>
+          </div>
+        </div>
+      </div>
       <div class="table-wrap">
         <table class="ls-run-table" id="ls-run-table">
           <thead>
@@ -1453,6 +1480,7 @@
             </div>
           </div>
         </div>
+        <p class="hint compact ap-participation-settings-line" id="ap-participation-settings-line" hidden></p>
         <select id="ap-display-mode-select" class="ap-mod-sync" aria-hidden="true" tabindex="-1">
           <option value="points">Points</option>
           <option value="fraction">Fraction</option>

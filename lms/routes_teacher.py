@@ -5692,13 +5692,15 @@ def register_teacher(app, school, shared):
             return denied
         sort = request.args.get("sort") or "az"
         try:
-            return jsonify(
+            resp = jsonify(
                 school.participation_week_grid(
                     class_id,
                     sort=sort,
                     include_test_students=_include_test_students(),
                 )
             )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
         except Exception as exc:  # noqa: BLE001
             return _json_error(exc)
 

@@ -769,6 +769,7 @@ def build_lesson_slides_table(school: Any, class_id: int) -> dict[str, Any]:
         "ok": True,
         "course": course,
         "catchup_auto_close_days": school.catchup_auto_close_days(cid),
+        "participation_group_counts": school.class_participation_group_counts(cid),
         "rows": rows,
     }
 

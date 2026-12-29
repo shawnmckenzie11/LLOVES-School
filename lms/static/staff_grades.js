@@ -102,6 +102,17 @@ async function refresh() {
  */
 function paint(data) {
   latest = data;
+  const groupCountsOn = data?.participation_group_filter_enabled !== false;
+  const classGroupCountsOn = data?.participation_group_counts !== false;
+  const settingsLine = document.getElementById("ap-participation-settings-line");
+  if (settingsLine instanceof HTMLElement) {
+    const lessonUrl = `/staff/class/${classId}?tab=lesson-slides`;
+    const label = classGroupCountsOn
+      ? "Group work counts in participation."
+      : "Group work does not count in participation.";
+    settingsLine.innerHTML = `${label} <a href="${lessonUrl}">Change on Lesson Slides</a>`;
+    settingsLine.hidden = false;
+  }
   const modeSelect = document.getElementById("ap-display-mode-select");
   if (modeSelect instanceof HTMLSelectElement) modeSelect.value = displayMode;
   const slice = !includeIndividual && includeGroup
@@ -115,10 +126,28 @@ function paint(data) {
     btn.setAttribute("aria-pressed", on ? "true" : "false");
   });
   document.querySelectorAll("[data-slice]").forEach((btn) => {
-    const on = btn.getAttribute("data-slice") === slice;
+    const sliceName = btn.getAttribute("data-slice") || "";
+    const isGroup = sliceName === "group";
+    const disabled = isGroup && !groupCountsOn;
+    if (disabled) {
+      btn.setAttribute("disabled", "disabled");
+      btn.setAttribute("title", "Group work is off for this class. Turn it on from Lesson Slides.");
+      btn.classList.add("is-disabled");
+    } else {
+      btn.removeAttribute("disabled");
+      btn.removeAttribute("title");
+      btn.classList.remove("is-disabled");
+    }
+    const on = !disabled && sliceName === slice;
     btn.classList.toggle("is-on", on);
     btn.setAttribute("aria-pressed", on ? "true" : "false");
   });
+  if (!groupCountsOn && !includeIndividual && includeGroup) {
+    includeIndividual = true;
+    includeGroup = false;
+    localStorage.setItem(includeIndividualKey, "1");
+    localStorage.setItem(includeGroupKey, "0");
+  }
   renderSheet(data);
   requestAnimationFrame(scrollCurrentModuleIntoView);
 }
@@ -593,6 +622,7 @@ document.querySelectorAll("[data-display]").forEach((btn) => {
 
 document.querySelectorAll("[data-slice]").forEach((btn) => {
   btn.addEventListener("click", () => {
+    if (btn.hasAttribute("disabled")) return;
     setSlice(String(btn.getAttribute("data-slice") || "all"));
   });
 });
