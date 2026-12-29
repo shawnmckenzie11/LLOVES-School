@@ -118,7 +118,6 @@ from app import (
     student_url_with_token,
     syllabus_mod,
     threading,
-    tour_run_type,
     url_for,
     wizard_defaults,
     wrap_page,
@@ -1891,8 +1890,7 @@ def register_teacher(app, school, shared):
     ) -> dict[str, Any]:
         """Template values for the spotlight tour and Getting started checklist.
 
-        ``tour_run_type`` stays empty until MCK-269 stores Test or Live on
-        the session. Show-me links are blank when the teacher has no class.
+        Show-me links are blank when the teacher has no class.
         Who is offered the tour stays in ``_tour_offer``.
 
         Args:
@@ -1919,7 +1917,6 @@ def register_teacher(app, school, shared):
             "tour_roster": int(roster),
             "tour_live": live_session is not None,
             "tour_block": bool(block),
-            "tour_run_type": tour_run_type(live_session),
             "tour_session": str((live_session or {}).get("id") or ""),
             "tour_dashboard": url_for("staff_home"),
             "tour_nav": url_for("staff_course", class_id=first) if first else "",

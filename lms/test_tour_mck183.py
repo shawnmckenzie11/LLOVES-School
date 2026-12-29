@@ -76,7 +76,6 @@ class TourPageTests(unittest.TestCase):
         for line in (
             "Click <b>Populate Class</b> to add your roster.",
             "<b>Find questions.</b> Open the <b>Question Bank</b> to browse ready-made questions and polls.",
-            "Switch to <b>Test</b> so this run doesn't go in your gradebook.",
             "Click <b>Run Live Class</b>. Share the join code with your students.",
             "<b>Ask a quick question.</b> Pick a question and click <b>Publish</b>.",
             "<b>Answers show up here.</b> Each one counts toward participation.",
@@ -93,6 +92,9 @@ class TourPageTests(unittest.TestCase):
         self.assertNotIn('data-task="test_live"', html)
         self.assertEqual(len(re.findall(r'<li data-task="', html)), 4)
         self.assertNotIn("test_live", script)
+        self.assertNotIn("test_toggle", script)
+        self.assertNotIn("Test or Live class", script)
+        self.assertNotIn("data-tour-run-type", html)
 
     def test_help_contact_env(self) -> None:
         self._teacher_with_class()
@@ -160,22 +162,12 @@ class TourPageTests(unittest.TestCase):
         self.assertNotIn("Take the tour again", html)
         self.assertIn("Get help", html)
 
-    def test_run_type_helper_degrades_until_mck269(self) -> None:
-        """Missing Test/Live field is unknown. A real value is passed through."""
-        from onboarding_tour import tour_run_type
-
-        self.assertEqual(tour_run_type(None), "")
-        self.assertEqual(tour_run_type({"id": 4, "status": "active"}), "")
-        self.assertEqual(tour_run_type({"run_type": "test"}), "test")
-        self.assertEqual(tour_run_type({"start_run_mode": "Live"}), "live")
-        self.assertEqual(tour_run_type({"session_run_type": "nope"}), "")
-
     def test_course_pages_carry_the_tour_shell(self) -> None:
         """Live class, Attendance, and Question Bank get the checklist."""
         class_id, = self._teacher_with_class()
         live = self.client.get(f"/staff/class/{class_id}?tab=live").get_data(as_text=True)
         self.assertIn('data-tour-page="live"', self._body(live))
-        self.assertIn('data-tour-run-type=""', self._body(live))
+        self.assertNotIn("data-tour-run-type", self._body(live))
         self.assertIn('id="onb-check"', live)
         ap = self.client.get(
             f"/staff/class/{class_id}?tab=ap&view=attendance"
@@ -236,46 +228,35 @@ const out = {};
     collapsed: saved.checklist.collapsed,
     count: tour.checklistCount(saved.done),
   };
-  const unknownEnd = tour.applySignals(saved, { liveEnded: true, runType: "", live: true, now: "t5" });
-  out.unknownNoTick = tour.checklistCount(unknownEnd.done) === 4 && unknownEnd.liveTest == null;
-  const liveEnd = tour.applySignals(part, { liveEnded: true, runType: "live", live: true, now: "t5" });
-  out.liveNoTick = tour.checklistCount(liveEnd.done) === 3 && liveEnd.liveTest == null && liveEnd.status !== "done";
-  const started = tour.applySignals(part, { runType: "test", live: true, session: "9", now: "t6" });
-  out.started = started.liveTest;
-  const ended = tour.applySignals(started, { liveEnded: true, runType: "test", live: true, session: "9", now: "t7" });
-  out.ended = {
-    count: tour.checklistCount(ended.done),
-    run: Boolean(ended.done.run_live),
-    end: Boolean(ended.done.end_live),
-    status: ended.status,
-  };
-  out.kinds = [tour.liveRunIsTest(""), tour.liveRunIsTest("test"), tour.liveRunIsTest("live")];
+  const liveEnd = tour.applySignals(part, { liveEnded: true, live: true, now: "t5" });
+  out.liveNoTick = tour.checklistCount(liveEnd.done) === 3 && liveEnd.status !== "done"
+    && !liveEnd.done.run_live && !liveEnd.done.end_live;
   const click = tour.completeStep(rostered, "run_live", "t8");
   out.clickKeepsChecklist = Boolean(click.done.run_live) && tour.checklistCount(click.done) === 1;
   const replay = tour.replayPage(click, "dashboard");
   out.replay = { run: replay.done.run_live || "", populate: Boolean(replay.done.populate), status: replay.status };
   out.skip = tour.skipTour(fresh).checklist.collapsed && tour.skipTour(fresh).status;
   const noCard = tour.planSpotlight({
-    page: "dashboard", runType: "", done: {}, noCourseCard: true,
-    controls: { set_class: "absent", question_bank: "absent", test_toggle: "absent", run_live: "absent" },
+    page: "dashboard", done: {}, noCourseCard: true,
+    controls: { set_class: "absent", question_bank: "absent", run_live: "absent" },
   });
   out.empty = noCard.mode;
   const skipped = tour.planSpotlight({
-    page: "dashboard", runType: "", done: { set_class: "t" }, noCourseCard: false,
-    controls: { question_bank: "absent", test_toggle: "skip", run_live: "ready" },
+    page: "dashboard", done: { set_class: "t" }, noCourseCard: false,
+    controls: { question_bank: "absent", run_live: "ready" },
   });
   out.planRun = skipped;
   const waiting = tour.planSpotlight({
-    page: "live", runType: "", done: {},
+    page: "live", done: {},
     controls: { publish: "wait", watch_answers: "wait", end_live: "ready" },
   });
   out.wait = waiting;
-  const explicitLive = tour.planSpotlight({
-    page: "live", runType: "live", done: {},
+  const liveReady = tour.planSpotlight({
+    page: "live", done: {},
     controls: { publish: "ready", end_live: "ready" },
   });
-  out.noLiveSteps = explicitLive.mode;
-  out.defaultTest = tour.stepsFor("live", "").map((step) => step.id);
+  out.liveReady = liveReady.id;
+  out.liveSteps = tour.stepsFor("live").map((step) => step.id);
   tour.writeTour(storage, "5", saved);
   out.roundTrip = tour.readTour(storage, "5").status;
 }
@@ -405,7 +386,7 @@ function memory() {
   const storage = memory();
   const doc = makeDoc({
     userId: "5", tourOffer: "1", tourPage: "dashboard", tourRoster: "1",
-    tourLive: "0", tourBlock: "0", tourRunType: "", tourSession: "",
+    tourLive: "0", tourBlock: "0", tourSession: "",
     tourDashboard: "/staff", tourNav: "/staff/class/7", tourAp: "/staff/class/7?tab=ap&view=attendance",
     tourLiveHref: "/staff/class/7?tab=live",
   }, catalog);
@@ -530,7 +511,7 @@ function memory() {
   };
   const doc = makeDoc({
     userId: "5", tourOffer: "1", tourPage: "ap", tourView: "attendance", tourRoster: "2",
-    tourLive: "0", tourBlock: "0", tourRunType: "live", tourSession: "9",
+    tourLive: "0", tourBlock: "0", tourSession: "9",
     tourDashboard: "/staff", tourNav: "/staff/class/7",
     tourAp: "/staff/class/7?tab=ap&view=attendance",
     tourLiveHref: "/staff/class/7?tab=live",
@@ -552,6 +533,46 @@ function memory() {
   out.finishRows = doc.rows.map((row) => (
     `${row.getAttribute("data-task")}:${row.classList.contains("is-done") ? "done" : "open"}`
   ));
+}
+{
+  const publish = new El();
+  publish.textContent = "Publish";
+  const answers = new El();
+  const end = new El();
+  end.textContent = "End Class";
+  const catalog = {
+    "button[data-publish-live-item]": [publish],
+    ".live-question-progress": [answers],
+    '[aria-label="End Class"]': [end],
+  };
+  const storage = memory();
+  storage.setItem("alc-onboarding:5", JSON.stringify({
+    version: 2, status: "active", page: "dashboard", step: "test_toggle",
+    focus: "", done: { populate: "t1" },
+    liveTest: { session: "9", started: "t1", kind: "test" },
+  }));
+  // A saved pointer to the retired step is ignored.
+  const doc = makeDoc({
+    userId: "5", tourOffer: "1", tourPage: "live", tourRoster: "1",
+    tourLive: "0", tourBlock: "0",
+  }, catalog);
+  const timers = [];
+  const win = {
+    location: { href: "http://127.0.0.1:8787/staff/class/7?tab=live", pathname: "/staff/class/7", search: "" },
+    CustomEvent: CE, matchMedia: () => ({ matches: false }), innerWidth: 1280, addEventListener() {},
+  };
+  out.liveOpened = tour.initTour({
+    document: doc, window: win, storage, now: () => "t2",
+    schedule: (fn) => { timers.push(fn); return timers.length; }, cancel() {},
+  });
+  out.liveCount = doc.count.textContent;
+  out.liveLit = publish.classList.contains("onb-spotlight");
+  for (const fn of doc.listeners.click || []) fn({ target: publish });
+  out.liveSecond = answers.classList.contains("onb-spotlight") ? doc.count.textContent : "";
+  for (const fn of timers.splice(0)) fn();
+  out.liveThird = end.classList.contains("onb-spotlight") ? doc.count.textContent : "";
+  for (const fn of doc.listeners.click || []) fn({ target: end });
+  out.liveFinished = doc.root.hidden && JSON.parse(storage.getItem("alc-onboarding:5")).done;
 }
 process.stdout.write(JSON.stringify(out));
 """
@@ -575,7 +596,7 @@ class TourScriptTests(unittest.TestCase):
             raise AssertionError(done.stderr or done.stdout)
         cls.out = json.loads(done.stdout)
 
-    def test_state_checklist_and_test_run_helper(self) -> None:
+    def test_state_and_checklist(self) -> None:
         o = self.out
         self.assertIsNone(o["garbage"])
         self.assertEqual(o["oldSkip"]["status"], "skipped")
@@ -592,14 +613,7 @@ class TourScriptTests(unittest.TestCase):
         self.assertTrue(o["saved"]["toast"])
         self.assertTrue(o["saved"]["collapsed"])
         self.assertEqual(o["saved"]["count"], 4)
-        self.assertTrue(o["unknownNoTick"])
         self.assertTrue(o["liveNoTick"])
-        self.assertIsNone(o["started"])
-        self.assertEqual(o["ended"]["count"], 3)
-        self.assertFalse(o["ended"]["run"])
-        self.assertFalse(o["ended"]["end"])
-        self.assertNotEqual(o["ended"]["status"], "done")
-        self.assertEqual(o["kinds"], [None, True, False])
         self.assertTrue(o["clickKeepsChecklist"])
         self.assertEqual(o["replay"]["run"], "")
         self.assertTrue(o["replay"]["populate"])
@@ -607,16 +621,16 @@ class TourScriptTests(unittest.TestCase):
         self.assertEqual(o["skip"], "skipped")
         self.assertEqual(o["empty"], "empty")
         self.assertEqual(o["planRun"]["id"], "run_live")
-        self.assertEqual(o["planRun"]["n"], 4)
+        self.assertEqual(o["planRun"]["n"], 3)
         self.assertEqual(o["wait"]["waiting"], "publish")
-        self.assertEqual(o["noLiveSteps"], "off")
-        self.assertEqual(o["defaultTest"], ["publish", "watch_answers", "end_live"])
+        self.assertEqual(o["liveReady"], "publish")
+        self.assertEqual(o["liveSteps"], ["publish", "watch_answers", "end_live"])
         self.assertEqual(o["roundTrip"], "done")
 
     def test_spotlight_click_skip_pause_and_narrow(self) -> None:
         o = self.out
         self.assertEqual(o["opened"], "run_live")
-        self.assertEqual(o["count"], "Step 4 of 4")
+        self.assertEqual(o["count"], "Step 3 of 3")
         self.assertIn("Run Live Class", o["copy"])
         self.assertTrue(o["lit"])
         self.assertEqual(o["taskCount"], 4)
@@ -664,6 +678,18 @@ class TourScriptTests(unittest.TestCase):
             "attendance:done",
             "participation:done",
         ])
+
+    def test_live_page_spotlight_renders_and_advances(self) -> None:
+        """The live page shows Publish, the answers, then End Class."""
+        o = self.out
+        self.assertEqual(o["liveOpened"], "publish")
+        self.assertEqual(o["liveCount"], "Step 1 of 3")
+        self.assertTrue(o["liveLit"])
+        self.assertEqual(o["liveSecond"], "Step 2 of 3")
+        self.assertEqual(o["liveThird"], "Step 3 of 3")
+        self.assertTrue(o["liveFinished"])
+        for step in ("publish", "watch_answers", "end_live"):
+            self.assertTrue(o["liveFinished"][step])
 
     def test_whats_new_waits_for_the_tour(self) -> None:
         o = self.out
